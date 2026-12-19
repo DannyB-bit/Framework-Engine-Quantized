@@ -215,7 +215,7 @@ Tested on **`MacBookPro14,2`** (`i5-7267U` **2C/4T**, **8 GiB LPDDR3**, `64 MB e
 | `x86_64` `AVX2+FMA+F16C` (macOS) | Clean (`-std=c11`, `0` warnings) | **Verified live** (`40L` + `MTP K=4` `100%` accept `2/2`, `2.962 tok/s` post-refactor, `3.968 tok/s` peak, `27L` Vision) |
 | `SCALAR-C11` (`SCALAR=1` / auto non-AVX2) | Clean (`-std=c11`, `0` warnings) | **Verified live** parity vs `AVX2` (`<= 1e-5`) |
 | macOS `Metal` (`qmxy_metal.m` + `i8`) | Clean (`0` warnings) | **Verified live** on Intel Iris Plus 650 (`0..3.10e-6` across `C=256/2048/8192, K=1/4/8`, 40L `--gpu force`) |
-| NVIDIA `CUDA` (`qmxy_gpu_cuda.cu` warp32 + `__dp4a`) | Clean (`nvcc -O3` + `-rpath`) | **Verified live** on Kaggle Tesla T4 (`FP32` `2.26e-6`, `I8 K=4` `2.38e-7`, `VQ4` `1.43e-6`; v3 coalesced `__dp4a` verification queued) |
+| NVIDIA `CUDA` (`qmxy_gpu_cuda.cu` warp32 + `__dp4a`) | Clean (`nvcc -O3` + `-rpath`) | **Verified live** on Kaggle **Tesla T4** (`14.9 GiB`): **`FP32` `0.0882 ms` (`48.3 GB/s`, `7.85×` vs naive v2, `max_err=1.79e-6`)**, **`16384×2048` `51.8 GB/s`**, **`I8 K=4 __dp4a` `0.277 ms` incl. H2D+D2H (`2.38e-7`)**, `VQ4` `2.62e-6` (`CUDA_V3_VERIFY_PASS`) |
 | `ARM64` `NEON` + `Accelerate`/AMX + `Metal` | Clean cross-compile (`Mach-O arm64`) | Not yet tested on physical M-series Mac |
 | **Windows 10/11** (`build_windows.ps1` / `CMakeLists.txt`) | Source-complete (`_WIN32` native Win32) | Not yet compiled/run on physical Windows PC |
 | **Android / Termux / NDK** (`build_android.sh`) | Source-complete (`ARM64 NEON`, LMK-aware) | Not yet compiled/run on physical Android device |
