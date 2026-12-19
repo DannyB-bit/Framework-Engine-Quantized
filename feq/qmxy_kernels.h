@@ -93,6 +93,11 @@ void  qmxy_parallel_run(int num_threads, qmxy_range_fn fn, void *ctx);
 float qmxy_rvq92_dot_row(const uint8_t *row, size_t cols, const float (*cb)[8], const float *x_rot);
 void  qmxy_rvq92_matvec_mt(const uint8_t *W, size_t out_rows, size_t cols,
                            const float (*cb)[8], const float *x_rot, float *y_out, int num_threads);
+// L1d-resident antipodal dual-codebook RVQ92_sym10 (92 B/256w, 2.875 bpw, 13.72 dB OOS):
+// cb1, cb2 are 1024x8D float32 (32 KiB each); bit 10 of each 11-bit index is sign (1 => -1.0f).
+void  qmxy_rvq92_init_sym10(const float (*cb1)[8], const float (*cb2)[8]);
+void  qmxy_rvq92_sym10_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K,
+                                const float *const *x_rot_k, float *const *y_k);
 
 // Real 4096-byte-aligned NVMe pread MoE Expert LRU Cache (NO stubs, NO dummy zeros!)
 typedef struct qmxy_expert_lru qmxy_expert_lru_t;

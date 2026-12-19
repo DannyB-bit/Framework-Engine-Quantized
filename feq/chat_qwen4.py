@@ -38,8 +38,9 @@ def resolve_paths(weights_dir: Path) -> dict[str, Path]:
         "dea":  _resolve_sub(weights_dir, "engram_a", "engram_a/engram_q8_part_a"),
         "deb":  _resolve_sub(weights_dir, "engram_b", "engram_b/engram_q8_part_b"),
         "mtp":  _resolve_sub(weights_dir, "mtp_bhdr", "mtp_bhdr/qmxy_mtp_bhdr"),
-        "vq4":  _resolve_sub(weights_dir, "vq4_experts", "vq4_experts/qmxy_vq4_256_experts"),
-        "vis":  _resolve_sub(weights_dir, "vision", "vision/qmxy_vision"),
+        "vq4":   _resolve_sub(weights_dir, "vq4_experts", "vq4_experts/qmxy_vq4_256_experts"),
+        "rvq92": _resolve_sub(weights_dir, "rvq92_experts"),
+        "vis":   _resolve_sub(weights_dir, "vision", "vision/qmxy_vision"),
     }
 
 IM_END = 248046
@@ -76,7 +77,9 @@ def stream_reply(tok: SimpleBPE, prompt_ids: list[int], args, paths: dict[str, P
         "--mtp-top-k", "2",
         "--mtp-min-margin", "1.5",
     ]
-    if not args.exact_q4:
+    if getattr(args, "rvq92", False):
+        cmd += ["--rvq92-dir", str(paths["rvq92"])]
+    elif not args.exact_q4:
         cmd += ["--vq4-dir", str(paths["vq4"]), "--vq4-bits", str(args.bits)]
     if image_patches:
         cmd += ["--vision-dir", str(paths["vis"]), "--image-patches", image_patches]
@@ -158,8 +161,9 @@ def main():
     ap.add_argument("--lru-mb", type=int, default=None, help="Expert LRU RAM cap in MiB (auto-sized by default)")
     ap.add_argument("--gen", type=int, default=512, help="Max new tokens per reply")
     ap.add_argument("--bits", type=int, choices=[4, 5, 7], default=None, help="VQ4 u-table bits: 5=balanced, 4=faster, 7=sharpest (auto by default)")
-    ap.add_argument("--exact-q4", action="store_true", default=None, help="Use pure Q4_256 experts instead of VQ4_256")
-    ap.add_argument("--vq4", action="store_true", help="Force VQ4_256 experts even when auto-tune would pick Q4_256")
+    ap.add_argument("--exact-q4", action="store_true", default=None, help="Use pure Q4_256 experts (requires --full download)")
+    ap.add_argument("--rvq92", action="store_true", default=None, help="Use RVQ92_sym10 (2.88 bpw, 13.72 dB) middle-tier experts (requires --rvq92 download)")
+    ap.add_argument("--vq4", action="store_true", help="Force VQ4_256 experts even when auto-tune would pick Q4_256/RVQ92")
     ap.add_argument("--mtp-k", type=int, default=None, help="MTP speculative draft window 1..8 (auto=8)")
     ap.add_argument("--threads", type=int, default=None, help="Compute threads 1..32 (auto by default)")
     ap.add_argument("--io-threads", type=int, default=None, help="NVMe I/O queue depth 1..32 (auto by default)")
@@ -183,14 +187,17 @@ def main():
     user_locked_lru = args.lru_mb is not None
     user_locked_bits = args.bits is not None
     user_locked_exact = args.exact_q4 is not None
+    user_locked_rvq92 = args.rvq92 is not None
     hw_info = None
     auto_banner = ""
     if not args.no_auto:
         info = recommend_config(weights_dir, retune=args.retune)
         rec = info["recommended"]
         hw_info = info["hw"]
+        if args.rvq92 is None:
+            args.rvq92 = (not args.vq4 and not args.exact_q4 and rec.get("expert_tier") == "rvq92")
         if args.exact_q4 is None:
-            args.exact_q4 = False if args.vq4 else rec["exact_q4"]
+            args.exact_q4 = False if (args.vq4 or args.rvq92) else rec["exact_q4"]
         if args.bits is None:
             args.bits = rec["bits"]
         if args.lru_mb is None:
@@ -245,15 +252,17 @@ def main():
         hw_now["total_ram_mib"] = total_m
         hw_now["avail_ram_mib"] = avail_m
         dyn = recommend_config(weights_dir, hw=hw_now, allow_bench=False)["recommended"]
-        old_lru, old_bits, old_exact = args.lru_mb, args.bits, args.exact_q4
+        old_lru, old_bits, old_exact, old_rvq = args.lru_mb, args.bits, args.exact_q4, args.rvq92
         if not user_locked_lru:
             args.lru_mb = dyn["lru_mb"]
         if not user_locked_bits:
             args.bits = dyn["bits"]
+        if not user_locked_rvq92 and not user_locked_exact and not args.vq4:
+            args.rvq92 = (dyn.get("expert_tier") == "rvq92")
         if not user_locked_exact and not args.vq4:
-            args.exact_q4 = dyn["exact_q4"]
-        if show_stats and (abs(args.lru_mb - old_lru) >= 200 or args.bits != old_bits or args.exact_q4 != old_exact):
-            t_lbl = "Q4_256" if args.exact_q4 else f"VQ4 u{args.bits}"
+            args.exact_q4 = False if args.rvq92 else dyn["exact_q4"]
+        if show_stats and (abs(args.lru_mb - old_lru) >= 200 or args.bits != old_bits or args.exact_q4 != old_exact or args.rvq92 != old_rvq):
+            t_lbl = "Q4_256" if args.exact_q4 else ("RVQ92_sym10" if args.rvq92 else f"VQ4 u{args.bits}")
             print(f"\033[2m  [dyn] live free RAM {avail_m/1024:.2f} GiB -> resized LRU {old_lru} -> {args.lru_mb} MiB ({t_lbl})\033[0m", flush=True)
 
     def run_turn(msg: str, img_path: str | None = None):
@@ -282,7 +291,7 @@ def main():
         run_turn(args.once, args.image)
         return
 
-    tier = "Q4_256 (exact)" if args.exact_q4 else f"VQ4_256 u{args.bits}"
+    tier = "Q4_256 (exact)" if args.exact_q4 else ("RVQ92_sym10 (13.72 dB)" if args.rvq92 else f"VQ4_256 u{args.bits}")
     if auto_banner:
         print(f"\033[2m{auto_banner}\033[0m")
     print(f"Qwen4-35B-A3B local chat (+VISION) | {tier} | LRU={args.lru_mb} MiB | T={args.threads} | QD={args.io_threads} | MTP K={args.mtp_k} | think={'on' if think else 'off'}")

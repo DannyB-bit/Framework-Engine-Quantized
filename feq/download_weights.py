@@ -23,6 +23,7 @@ def main() -> None:
     ap.add_argument("--repo-id", default=os.environ.get("HF_REPO_ID", DEFAULT_REPO))
     ap.add_argument("--weights-dir", default=os.environ.get("QWEN4_ANYWHERE_DIR", str(Path(__file__).resolve().parent.parent / "weights")))
     ap.add_argument("--full", action="store_true", help="Also download optional 15.23 GiB exact Q4_256 experts (--exact-q4)")
+    ap.add_argument("--rvq92", action="store_true", help="Also download optional 10.78 GiB RVQ92_sym10 middle-tier experts (--rvq92)")
     args = ap.parse_args()
 
     try:
@@ -45,14 +46,22 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     # snapshot_download places repo folder weights/* into <local_dir>/weights/
     local_root = out_dir.parent if out_dir.name == "weights" else out_dir
+    patterns = list(CORE_PATTERNS)
+    if args.rvq92:
+        patterns.append("weights/rvq92_experts/*")
     ignore = [] if args.full else ["weights/q4_256/experts/*"]
-    label = "FULL (~44.8 GiB)" if args.full else "CORE multimodal (~29.6 GiB)"
+    parts = ["CORE (~29.6 GiB)"]
+    if args.rvq92:
+        parts.append("RVQ92_sym10 (~10.8 GiB)")
+    if args.full:
+        parts.append("EXACT Q4_256 (~15.2 GiB)")
+    label = " + ".join(parts)
     print(f"==> Downloading {label} from {args.repo_id} -> {local_root / 'weights'}", flush=True)
     print("    (Resumable: safe to interrupt with Ctrl-C and re-run anytime.)", flush=True)
     snapshot_download(
         repo_id=args.repo_id,
         local_dir=str(local_root),
-        allow_patterns=CORE_PATTERNS,
+        allow_patterns=patterns,
         ignore_patterns=ignore,
     )
     print(f"==> Weights ready at {local_root / 'weights'}", flush=True)

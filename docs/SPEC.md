@@ -70,6 +70,27 @@ To turn every cold MoE expert miss into **1 single DMA/NVMe read** instead of 2�
 
 ---
 
+## 3b. `RVQ92_sym10` (`92 bytes / 256 weights`, `2.875 bpw`) — Middle Tier
+
+2-stage residual vector quantization with **antipodal dual `1024 × 8D` codebooks** (`cb1` coarse + `cb2` residual, each `32 KiB` = L1d-cache resident), norm²-weighted k-means, coordinate-descent **`peel4`**, and joint closed-form `2×2` least-squares `(s1, s2)`. On strict held-out `Qwen4-35B-A3B` experts (`40` experts × `5` layers `L01/L10/L20/L30/L39`): **`13.721 dB` OOS** (`cos = 0.97854`), beating `Q3_0_FWHT` (`112 B`, `13.258 dB`) by **`+0.463 dB`** in `18%` fewer bytes and `VQ4_256` (`66 B`, `10.162 dB`) by **`+3.559 dB`**.
+
+| Offset | Size | Type | Meaning |
+| ---: | ---: | :--- | :--- |
+| `0..1` | `2 B` | `fp16` | Stage-1 scale $s_1$ (joint `2×2` LS-fitted). |
+| `2..3` | `2 B` | `fp16` | Stage-2 residual scale $s_2$ (joint `2×2` LS-fitted). |
+| `4..47` | `44 B` | `uint8[4][11]` | `32` packed `11`-bit indices (4 groups of 8 indices in 11 bytes, LSB-first). Each code `c`: bit `10` is sign (`1 → -1`, `0 → +1`), bits `0..9` index `cb1[c & 0x3FF]` (`1024 × 8` `float32`). |
+| `48..91` | `44 B` | `uint8[4][11]` | Same `32 × 11`-bit packing indexing residual codebook `cb2[c & 0x3FF]`. |
+
+- **Reference codebooks (`feq/codebooks/`):**
+  - `rvq92_cb1_sym10_1024x8_f32.bin` (`32,768 B`, SHA-256: `e2bd6b5a7c5481aff73b2678463f1a0ce4081473ac9318931463b15b3c69d60d`)
+  - `rvq92_cb2_sym10_1024x8_f32.bin` (`32,768 B`, SHA-256: `60343f80e3b2a8e6bd066ec727d45322d2fa45a0b9f90de9590bb0b685bb8cd0`)
+- **Contiguous single-`pread()` expert layout (`layer_XX.rvq92`):**
+  - `gate_up = 8,192 × 92 = 753,664 B` (`184 × 4,096 B` exact)
+  - `down    = 4,096 × 92 = 376,832 B` (`92 × 4,096 B` exact)
+  - `pair    = 1,130,496 B` (`276 × 4,096 B` exact) × `256` experts = `289,406,976 B` per file (`40` layers = **`10.781 GiB`**)
+
+---
+
 ## 4. `Q8_row` (Embeddings & Lazy Vision Tower)
 
 Used where quantization noise hurts small vocab/patch manifolds (e.g., ViT linear layers, token embeddings):

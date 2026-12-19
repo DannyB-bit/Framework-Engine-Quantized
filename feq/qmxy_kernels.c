@@ -1403,6 +1403,99 @@ void qmxy_rvq92_matvec_mt(const uint8_t *W, size_t out_rows, size_t cols,
     q4_ctx_t ctx = { W, out_rows, cols, NULL, NULL, NULL, x_rot, cb, y_out };
     qmxy_parallel_run((out_rows < 64) ? 1 : num_threads, rvq_slice_fn, &ctx);
 }
+
+// ---- Antipodal Dual-Codebook RVQ92_sym10 (32 KiB x 2 L1d-resident, 13.721 dB OOS!) ----
+static QMXY_ALIGN(32) float g_rvq_cb1_sym10[1024][8];
+static QMXY_ALIGN(32) float g_rvq_cb2_sym10[1024][8];
+
+void qmxy_rvq92_init_sym10(const float (*cb1)[8], const float (*cb2)[8]) {
+    memcpy(g_rvq_cb1_sym10, cb1, sizeof(g_rvq_cb1_sym10));
+    memcpy(g_rvq_cb2_sym10, cb2, sizeof(g_rvq_cb2_sym10));
+}
+
+static inline __m256 rvq_load_sym10(const float (*cb)[8], uint32_t code) {
+    __m256 v = _mm256_load_ps(cb[code & 0x3FFu]);
+    __m256 sgn = _mm256_castsi256_ps(_mm256_set1_epi32((int)((code & 0x400u) << 21)));
+    return _mm256_xor_ps(v, sgn);
+}
+
+void qmxy_rvq92_sym10_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K,
+                               const float *const *x_rot_k, float *const *y_k) {
+    size_t n_blk = cols / 256, row_b = n_blk * QMXY_RVQ92_BYTES;
+    if (K < 1) return;
+    if (K > 8) K = 8;
+    if (K == 1) {
+        const float *x0 = x_rot_k[0];
+        float *y0 = y_k[0];
+        for (size_t r = 0; r < out_rows; r++) {
+            const uint8_t *row = W + r * row_b;
+            float acc = 0.0f;
+            for (size_t b = 0; b < n_blk; b++) {
+                const uint8_t *g = row + b * QMXY_RVQ92_BYTES;
+                float s1 = _cvtsh_ss(*(const uint16_t *)g);
+                float s2 = _cvtsh_ss(*(const uint16_t *)(g + 2));
+                __m256 a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps();
+                const uint8_t *p1 = g + 4, *p2 = g + 48;
+                for (int c = 0; c < 4; c++) {
+                    uint32_t i1[8], i2[8];
+                    unpack8_11bit(p1 + c * 11, i1);
+                    unpack8_11bit(p2 + c * 11, i2);
+                    const float *xc = x0 + b * 256 + c * 64;
+                    for (int k = 0; k < 8; k++) {
+                        __m256 xv = _mm256_loadu_ps(xc + k * 8);
+                        a1 = _mm256_fmadd_ps(rvq_load_sym10(g_rvq_cb1_sym10, i1[k]), xv, a1);
+                        a2 = _mm256_fmadd_ps(rvq_load_sym10(g_rvq_cb2_sym10, i2[k]), xv, a2);
+                    }
+                }
+                acc += hsum_ps_256(_mm256_fmadd_ps(_mm256_set1_ps(s1), a1, _mm256_mul_ps(_mm256_set1_ps(s2), a2)));
+            }
+            y0[r] = acc;
+        }
+        return;
+    }
+    for (size_t r = 0; r < out_rows; r++) {
+        const uint8_t *row = W + r * row_b;
+        float acc[8] = {0};
+        for (size_t b = 0; b < n_blk; b++) {
+            const uint8_t *g = row + b * QMXY_RVQ92_BYTES;
+            float s1 = _cvtsh_ss(*(const uint16_t *)g);
+            float s2 = _cvtsh_ss(*(const uint16_t *)(g + 2));
+            __m256 vs1 = _mm256_set1_ps(s1), vs2 = _mm256_set1_ps(s2);
+            uint32_t i1[32], i2[32];
+            const uint8_t *p1 = g + 4, *p2 = g + 48;
+            for (int c = 0; c < 4; c++) {
+                unpack8_11bit(p1 + c * 11, i1 + c * 8);
+                unpack8_11bit(p2 + c * 11, i2 + c * 8);
+            }
+            for (int t0 = 0; t0 < K; t0 += 4) {
+                int kn = (K - t0 < 4) ? (K - t0) : 4;
+                __m256 a1_0 = _mm256_setzero_ps(), a2_0 = _mm256_setzero_ps();
+                __m256 a1_1 = _mm256_setzero_ps(), a2_1 = _mm256_setzero_ps();
+                __m256 a1_2 = _mm256_setzero_ps(), a2_2 = _mm256_setzero_ps();
+                __m256 a1_3 = _mm256_setzero_ps(), a2_3 = _mm256_setzero_ps();
+                const float *xp0 = x_rot_k[t0] + b * 256;
+                const float *xp1 = (kn > 1) ? x_rot_k[t0 + 1] + b * 256 : xp0;
+                const float *xp2 = (kn > 2) ? x_rot_k[t0 + 2] + b * 256 : xp0;
+                const float *xp3 = (kn > 3) ? x_rot_k[t0 + 3] + b * 256 : xp0;
+                for (int k = 0; k < 32; k++) {
+                    __m256 c1 = rvq_load_sym10(g_rvq_cb1_sym10, i1[k]);
+                    __m256 c2 = rvq_load_sym10(g_rvq_cb2_sym10, i2[k]);
+                    int o = k * 8;
+                    __m256 v0 = _mm256_loadu_ps(xp0 + o);
+                    a1_0 = _mm256_fmadd_ps(c1, v0, a1_0); a2_0 = _mm256_fmadd_ps(c2, v0, a2_0);
+                    if (kn > 1) { __m256 v1 = _mm256_loadu_ps(xp1 + o); a1_1 = _mm256_fmadd_ps(c1, v1, a1_1); a2_1 = _mm256_fmadd_ps(c2, v1, a2_1); }
+                    if (kn > 2) { __m256 v2 = _mm256_loadu_ps(xp2 + o); a1_2 = _mm256_fmadd_ps(c1, v2, a1_2); a2_2 = _mm256_fmadd_ps(c2, v2, a2_2); }
+                    if (kn > 3) { __m256 v3 = _mm256_loadu_ps(xp3 + o); a1_3 = _mm256_fmadd_ps(c1, v3, a1_3); a2_3 = _mm256_fmadd_ps(c2, v3, a2_3); }
+                }
+                acc[t0] += hsum_ps_256(_mm256_fmadd_ps(vs1, a1_0, _mm256_mul_ps(vs2, a2_0)));
+                if (kn > 1) acc[t0 + 1] += hsum_ps_256(_mm256_fmadd_ps(vs1, a1_1, _mm256_mul_ps(vs2, a2_1)));
+                if (kn > 2) acc[t0 + 2] += hsum_ps_256(_mm256_fmadd_ps(vs1, a1_2, _mm256_mul_ps(vs2, a2_2)));
+                if (kn > 3) acc[t0 + 3] += hsum_ps_256(_mm256_fmadd_ps(vs1, a1_3, _mm256_mul_ps(vs2, a2_3)));
+            }
+        }
+        for (int t = 0; t < K; t++) y_k[t][r] = acc[t];
+    }
+}
 #else
 #include "qmxy_kernels_portable.c"
 #endif // QMXY_HAVE_AVX2

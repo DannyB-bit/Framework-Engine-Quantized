@@ -208,8 +208,10 @@ typedef struct {
     uint16_t *kv_k[Q4_NUM_LAYERS], *kv_v[Q4_NUM_LAYERS];
     size_t max_ctx, seq_pos;
 
-    int use_vq4;
+    int expert_mode; // 0 = Q4_256, 1 = VQ4_256, 2 = RVQ92_sym10
     QMXY_ALIGN(32) float vq4_lut[128][4];
+    QMXY_ALIGN(32) float rvq_cb1[1024][8];
+    QMXY_ALIGN(32) float rvq_cb2[1024][8];
 
     uint8_t *cca_hot_gu[Q4_NUM_LAYERS][Q4_NUM_EXPERTS];
     uint8_t *cca_hot_dn[Q4_NUM_LAYERS][Q4_NUM_EXPERTS];
@@ -649,18 +651,19 @@ static void full_attn_batch_impl(const eng_t *e, const uint8_t *wq, const uint8_
 
 typedef struct {
     int n_tasks;
-    uint8_t is_vq4[64];
+    uint8_t exp_mode[64];
     const uint8_t *gu[64], *dn[64];
     int nu[64], tk[64][MAX_K];
     float tw[64][MAX_K];
     int8_t (*xq)[8192]; float (*xsc)[32]; int32_t (*xsum)[32];
+    float (*xrot)[8192];
     float acc[32][MAX_K][Q4_HIDDEN];
 } moe_b256_ctx_t;
 
 static void moe_b256_worker(int tid, int nt, void *v) {
     moe_b256_ctx_t *mb = (moe_b256_ctx_t *)v;
     QMXY_ALIGN(32) float gu_o[MAX_K][1024];
-    QMXY_ALIGN(32) float er[512];
+    QMXY_ALIGN(32) float er_k[MAX_K][512];
     QMXY_ALIGN(32) float dno[MAX_K][Q4_HIDDEN];
     QMXY_ALIGN(32) int8_t dxq[MAX_K][512];
     QMXY_ALIGN(32) float d_xsc_t8[2 * 8];
@@ -668,29 +671,40 @@ static void moe_b256_worker(int tid, int nt, void *v) {
     QMXY_ALIGN(32) float g_xsc_t8[8 * 8];
     QMXY_ALIGN(32) int32_t g_xsum_t8[8 * 8];
     const int8_t *g_xqk[MAX_K], *d_xqk[MAX_K];
+    const float *g_xrk[MAX_K], *d_xrk[MAX_K];
     float *gu_p[MAX_K], *dn_p[MAX_K];
     for (int u = tid; u < mb->n_tasks; u += nt) {
         int nu = mb->nu[u];
+        uint8_t em = mb->exp_mode[u];
         for (int m = 0; m < nu; m++) {
             int t = mb->tk[u][m];
-            g_xqk[m] = mb->xq[t]; gu_p[m] = gu_o[m]; dn_p[m] = dno[m];
+            g_xqk[m] = mb->xq[t];
+            g_xrk[m] = mb->xrot ? mb->xrot[t] : NULL;
+            gu_p[m] = gu_o[m]; dn_p[m] = dno[m];
             for (int b = 0; b < 8; b++) { g_xsc_t8[b * 8 + m] = mb->xsc[t][b]; g_xsum_t8[b * 8 + m] = mb->xsum[t][b]; }
         }
-        if (mb->is_vq4[u]) {
+        if (em == 2) {
+            qmxy_rvq92_sym10_batch_1t(mb->gu[u], 1024, Q4_HIDDEN, nu, g_xrk, gu_p);
+        } else if (em == 1) {
             qmxy_vq4_u32_batch_1t(mb->gu[u], 1024, Q4_HIDDEN, nu, g_xqk, g_xsc_t8, g_xsum_t8, gu_p);
         } else {
             qmxy_q4_256_matvec_batch_1t(mb->gu[u], 1024, Q4_HIDDEN, nu, g_xqk, g_xsc_t8, g_xsum_t8, gu_p);
         }
         for (int m = 0; m < nu; m++) {
-            qmxy_silu_mul_vec(er, gu_o[m], gu_o[m] + 512, 512);
-            qmxy_fwht_rows_inplace(er, 512);
-            float xs[2]; int32_t xm[2];
-            qmxy_quantize_x_q4_256(er, 512, dxq[m], xs, xm);
-            d_xqk[m] = dxq[m];
-            d_xsc_t8[m] = xs[0]; d_xsc_t8[8 + m] = xs[1];
-            d_xsum_t8[m] = xm[0]; d_xsum_t8[8 + m] = xm[1];
+            qmxy_silu_mul_vec(er_k[m], gu_o[m], gu_o[m] + 512, 512);
+            qmxy_fwht_rows_inplace(er_k[m], 512);
+            d_xrk[m] = er_k[m];
+            if (em != 2) {
+                float xs[2]; int32_t xm[2];
+                qmxy_quantize_x_q4_256(er_k[m], 512, dxq[m], xs, xm);
+                d_xqk[m] = dxq[m];
+                d_xsc_t8[m] = xs[0]; d_xsc_t8[8 + m] = xs[1];
+                d_xsum_t8[m] = xm[0]; d_xsum_t8[8 + m] = xm[1];
+            }
         }
-        if (mb->is_vq4[u]) {
+        if (em == 2) {
+            qmxy_rvq92_sym10_batch_1t(mb->dn[u], Q4_HIDDEN, 512, nu, d_xrk, dn_p);
+        } else if (em == 1) {
             qmxy_vq4_u32_batch_1t(mb->dn[u], Q4_HIDDEN, 512, nu, d_xqk, d_xsc_t8, d_xsum_t8, dn_p);
         } else {
             qmxy_q4_256_matvec_batch_1t(mb->dn[u], Q4_HIDDEN, 512, nu, d_xqk, d_xsc_t8, d_xsum_t8, dn_p);
@@ -712,6 +726,7 @@ static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][
     int top_i[MAX_K][8]; float top_w[MAX_K][8];
     int u_ids[64], n_u = 0;
 
+    static QMXY_ALIGN(32) float exp_rot[MAX_K][8192];
     static QMXY_ALIGN(32) int8_t rxq[MAX_K][8192];
     static QMXY_ALIGN(32) float rxsc[MAX_K][32];
     static QMXY_ALIGN(32) int32_t rxsum[MAX_K][32];
@@ -719,6 +734,7 @@ static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][
     for (int t = 0; t < K; t++) {
         memcpy(rot[t], x[t], Q4_HIDDEN * sizeof(float));
         qmxy_fwht_rows_inplace(rot[t], Q4_HIDDEN);
+        if (e->expert_mode == 2) memcpy(exp_rot[t], rot[t], Q4_HIDDEN * sizeof(float));
         qmxy_quantize_x_q4_256(rot[t], Q4_HIDDEN, rxq[t], rxsc[t], rxsum[t]);
         for (int b = 0; b < 8; b++) { xsc_t8[b * 8 + t] = rxsc[t][b]; xsum_t8[b * 8 + t] = rxsum[t][b]; }
         xqk[t] = rxq[t]; s_all[t] = sg[t]; s_all[8 + t] = su[t]; s_all[16 + t] = shg[t]; sho_p[t] = sho[t];
@@ -795,12 +811,12 @@ static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][
             int eid = u_ids[u], nu = 0;
             for (int t = 0; t < K; t++) for (int k = 0; k < 8; k++) if (top_i[t][k] == eid) { mb.tk[n_t][nu] = t; mb.tw[n_t][nu] = top_w[t][k]; nu++; break; }
             mb.gu[n_t] = gu_ptrs[u]; mb.dn[n_t] = dn_ptrs[u]; mb.nu[n_t] = nu;
-            mb.is_vq4[n_t] = is_cca[u] ? 0 : (uint8_t)e->use_vq4;
+            mb.exp_mode[n_t] = is_cca[u] ? 0 : (uint8_t)e->expert_mode;
             n_t++;
         }
         if (n_t > 0) {
             double tc0 = now_s();
-            mb.n_tasks = n_t; mb.xq = rxq; mb.xsc = rxsc; mb.xsum = rxsum;
+            mb.n_tasks = n_t; mb.xq = rxq; mb.xsc = rxsc; mb.xsum = rxsum; mb.xrot = (e->expert_mode == 2) ? exp_rot : NULL;
             int wnt = (n_t < e->num_threads) ? n_t : e->num_threads;
             for (int tid = 0; tid < wnt; tid++) memset(mb.acc[tid], 0, (size_t)K * Q4_HIDDEN * sizeof(float));
             qmxy_parallel_run(wnt, moe_b256_worker, &mb);
@@ -823,7 +839,7 @@ static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][
                     int eid = u_ids[u], nu = 0;
                     for (int t = 0; t < K; t++) for (int k = 0; k < 8; k++) if (top_i[t][k] == eid) { mb.tk[n_t][nu] = t; mb.tw[n_t][nu] = top_w[t][k]; nu++; break; }
                     mb.gu[n_t] = gu_ptrs[u]; mb.dn[n_t] = dn_ptrs[u]; mb.nu[n_t] = nu;
-                    mb.is_vq4[n_t] = (uint8_t)e->use_vq4;
+                    mb.exp_mode[n_t] = (uint8_t)e->expert_mode;
                     n_t++;
                 }
             }
@@ -836,7 +852,7 @@ static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][
                     int eid = u_ids[u], nu = 0;
                     for (int t = 0; t < K; t++) for (int k = 0; k < 8; k++) if (top_i[t][k] == eid) { mb.tk[n_t][nu] = t; mb.tw[n_t][nu] = top_w[t][k]; nu++; break; }
                     mb.gu[n_t] = gu_ptrs[u]; mb.dn[n_t] = dn_ptrs[u]; mb.nu[n_t] = nu;
-                    mb.is_vq4[n_t] = (uint8_t)e->use_vq4;
+                    mb.exp_mode[n_t] = (uint8_t)e->expert_mode;
                     n_t++;
                     // Sweep any siblings that completed during wait
                     for (int j = idx + 1; j < async_n; j++) {
@@ -847,7 +863,7 @@ static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][
                             int ej = u_ids[uj], nuj = 0;
                             for (int t = 0; t < K; t++) for (int k = 0; k < 8; k++) if (top_i[t][k] == ej) { mb.tk[n_t][nuj] = t; mb.tw[n_t][nuj] = top_w[t][k]; nuj++; break; }
                             mb.gu[n_t] = gu_ptrs[uj]; mb.dn[n_t] = dn_ptrs[uj]; mb.nu[n_t] = nuj;
-                            mb.is_vq4[n_t] = (uint8_t)e->use_vq4;
+                            mb.exp_mode[n_t] = (uint8_t)e->expert_mode;
                             n_t++;
                         }
                     }
@@ -856,7 +872,7 @@ static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][
             }
             if (n_t > 0) {
                 double tc0 = now_s();
-                mb.n_tasks = n_t; mb.xq = rxq; mb.xsc = rxsc; mb.xsum = rxsum;
+                mb.n_tasks = n_t; mb.xq = rxq; mb.xsc = rxsc; mb.xsum = rxsum; mb.xrot = (e->expert_mode == 2) ? exp_rot : NULL;
                 int wnt = (n_t < e->num_threads) ? n_t : e->num_threads;
                 for (int tid = 0; tid < wnt; tid++) memset(mb.acc[tid], 0, (size_t)K * Q4_HIDDEN * sizeof(float));
                 qmxy_parallel_run(wnt, moe_b256_worker, &mb);
@@ -875,10 +891,10 @@ static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][
             double tw0 = now_s(); if (!c_hit[c] && qmxy_lru_wait_item(e->lru, c) != 0) exit(17); lru_w += now_s() - tw0;
             int u = cold_pos[32 + c], eid = u_ids[u], nu = 0;
             for (int t = 0; t < K; t++) for (int k = 0; k < 8; k++) if (top_i[t][k] == eid) { mb.tk[n_t][nu] = t; mb.tw[n_t][nu] = top_w[t][k]; nu++; break; }
-            mb.gu[n_t] = c_gu[c]; mb.dn[n_t] = c_dn[c]; mb.nu[n_t] = nu; mb.is_vq4[n_t] = (uint8_t)e->use_vq4; n_t++;
+            mb.gu[n_t] = c_gu[c]; mb.dn[n_t] = c_dn[c]; mb.nu[n_t] = nu; mb.exp_mode[n_t] = (uint8_t)e->expert_mode; n_t++;
         }
         double tc0 = now_s();
-        mb.n_tasks = n_t; mb.xq = rxq; mb.xsc = rxsc; mb.xsum = rxsum; int wnt = (n_t < e->num_threads) ? n_t : e->num_threads;
+        mb.n_tasks = n_t; mb.xq = rxq; mb.xsc = rxsc; mb.xsum = rxsum; mb.xrot = (e->expert_mode == 2) ? exp_rot : NULL; int wnt = (n_t < e->num_threads) ? n_t : e->num_threads;
         for (int tid = 0; tid < wnt; tid++) memset(mb.acc[tid], 0, (size_t)K * Q4_HIDDEN * sizeof(float));
         qmxy_parallel_run(wnt, moe_b256_worker, &mb);
         for (int tid = 0; tid < wnt; tid++) for (int t = 0; t < K; t++) for (int i = 0; i < Q4_HIDDEN; i++) out[t][i] += mb.acc[tid][t][i];
@@ -1070,10 +1086,10 @@ static int mtp_step(eng_t *e, const float *prev_h, int tok_in, size_t pos, int w
         int bi = 0; float bv = -1.0f;
         for (int i = 0; i < 256; i++) if (rlogits[i] > bv) { bv = rlogits[i]; bi = i; }
         mb.gu[k] = m->exp_gu + (size_t)bi * Q4_256_GU_EXP; mb.dn[k] = m->exp_dn + (size_t)bi * Q4_256_DN_EXP;
-        mb.nu[k] = 1; mb.tk[k][0] = 0; mb.tw[k][0] = bv; mb.is_vq4[k] = 0; ws += bv; rlogits[bi] = -1.0f;
+        mb.nu[k] = 1; mb.tk[k][0] = 0; mb.tw[k][0] = bv; mb.exp_mode[k] = 0; ws += bv; rlogits[bi] = -1.0f;
     }
     for (int k = 0; k < ku; k++) mb.tw[k][0] /= (ws > 1e-12f ? ws : 1.0f);
-    mb.n_tasks = ku; mb.xq = mxq; mb.xsc = mxsc; mb.xsum = mxsum;
+    mb.n_tasks = ku; mb.xq = mxq; mb.xsc = mxsc; mb.xsum = mxsum; mb.xrot = NULL;
     int wnt = (ku < e->num_threads) ? ku : e->num_threads;
     for (int tid = 0; tid < wnt; tid++) memset(mb.acc[tid][0], 0, Q4_HIDDEN * sizeof(float));
     qmxy_parallel_run(wnt, moe_b256_worker, &mb);
@@ -1097,7 +1113,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     const char *dir_256 = argv[1], *dir_a = argv[2], *dir_ea = argv[3], *dir_eb = argv[4];
-    const char *tok_str = "9707", *vq4_dir = NULL, *mtp_dir = NULL, *cca_hot = NULL, *vision_dir = NULL, *img_patches = NULL, *gpu_mode = "auto";
+    const char *tok_str = "9707", *vq4_dir = NULL, *rvq92_dir = NULL, *mtp_dir = NULL, *cca_hot = NULL, *vision_dir = NULL, *img_patches = NULL, *gpu_mode = "auto";
     size_t lru_mb = 1200, max_ctx = 4096;
     int gen_n = 64, threads = 4, io_threads = 4, mtp_k = 1, bhdr_k = 8, main_bhdr_k = 0, mtp_top_k = 4, cca_hot_k = 0, vq4_bits = 7, prefetch_k = 0;
     float min_margin = 0.0f;
@@ -1109,6 +1125,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--threads") && i+1<argc) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--io-threads") && i+1<argc) io_threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--vq4-dir") && i+1<argc) vq4_dir = argv[++i];
+        else if (!strcmp(argv[i], "--rvq92-dir") && i+1<argc) rvq92_dir = argv[++i];
         else if (!strcmp(argv[i], "--vq4-bits") && i+1<argc) vq4_bits = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--prefetch-k") && i+1<argc) prefetch_k = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--vision-dir") && i+1<argc) vision_dir = argv[++i];
@@ -1266,14 +1283,28 @@ int main(int argc, char **argv) {
         printf("CCA hot core pinned: %d Q4_256 experts (%.1f MiB RAM)\n", eng.cca_hot_loaded, (double)eng.cca_hot_loaded*(Q4_256_GU_EXP+Q4_256_DN_EXP)/1048576.0);
     }
 
-    if (vq4_dir) {
-        eng.use_vq4 = 1;
+    if (rvq92_dir) {
+        eng.expert_mode = 2;
+        snprintf(p, sizeof(p), "%s/rvq92_cb1_sym10_1024x8_f32.bin", rvq92_dir);
+        FILE *f1 = fopen(p, "rb");
+        if (!f1 || fread(eng.rvq_cb1, 1, sizeof(eng.rvq_cb1), f1) != sizeof(eng.rvq_cb1)) { if (f1) fclose(f1); fprintf(stderr, "ERROR: Missing RVQ92 cb1 at %s\n", p); return 6; }
+        fclose(f1);
+        snprintf(p, sizeof(p), "%s/rvq92_cb2_sym10_1024x8_f32.bin", rvq92_dir);
+        FILE *f2 = fopen(p, "rb");
+        if (!f2 || fread(eng.rvq_cb2, 1, sizeof(eng.rvq_cb2), f2) != sizeof(eng.rvq_cb2)) { if (f2) fclose(f2); fprintf(stderr, "ERROR: Missing RVQ92 cb2 at %s\n", p); return 6; }
+        fclose(f2);
+        qmxy_rvq92_init_sym10(eng.rvq_cb1, eng.rvq_cb2);
+        eng.lru = qmxy_lru_create_single(rvq92_dir, "%s/layer_%02d.rvq92", 40, 256, 8192ULL*92ULL, 4096ULL*92ULL, lru_mb * 1048576ULL);
+        printf("EXPERT TIER: RVQ92_sym10 (92 B/256w, 2.875 bpw, 13.72 dB OOS, 2x32 KiB L1d cb, %d LRU slots in %zu MiB)\n", qmxy_lru_slot_count(eng.lru), lru_mb);
+    } else if (vq4_dir) {
+        eng.expert_mode = 1;
         snprintf(p, sizeof(p), "%s/vq4_lut_128x4_f32.bin", vq4_dir);
         FILE *lf = fopen(p, "rb"); if (!lf) return 6; fread(eng.vq4_lut, 1, sizeof(eng.vq4_lut), lf); fclose(lf);
         qmxy_vq4_init_u32_lut_bits(eng.vq4_lut, vq4_bits);
         eng.lru = qmxy_lru_create_single(vq4_dir, "%s/layer_%02d.vq4", 40, 256, 8192ULL*66ULL, 4096ULL*66ULL, lru_mb * 1048576ULL);
         printf("EXPERT TIER: VQ4_256 + 1KiB u%d_maddubs (%d LRU slots in %zu MiB, prefetch_k=%d)\n", vq4_bits, qmxy_lru_slot_count(eng.lru), lru_mb, prefetch_k);
     } else {
+        eng.expert_mode = 0;
         snprintf(p, sizeof(p), "%s/experts", dir_256);
         eng.lru = qmxy_lru_create_single(p, "%s/layer_%02d.q4_256", 40, 256, Q4_256_GU_EXP, Q4_256_DN_EXP, lru_mb * 1048576ULL);
         printf("EXPERT TIER: Q4_256_FWHT single-file 4K-aligned (1,597,440 B/exp, %d LRU slots in %zu MiB)\n", qmxy_lru_slot_count(eng.lru), lru_mb);
@@ -1337,7 +1368,7 @@ int main(int argc, char **argv) {
     // Fast K=8 batched prefill (when VQ4 or large LRU, use ch=4 for Q4_256 LRU safety)
     static float out_h[MAX_K][Q4_HC_DIM];
     double tp0 = now_s(); int next_tok = -1; float l1_val = 0;
-    int pch_max = eng.use_vq4 ? 8 : 4;
+    int pch_max = (eng.expert_mode > 0) ? 8 : 4;
     int mtp_img_cursor = 0;
     for (int i = 0; i < n_prompt; ) {
         int rem = n_prompt - i, ch = rem >= pch_max ? pch_max : rem, wl = (i + ch == n_prompt);

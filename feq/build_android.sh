@@ -16,12 +16,14 @@ WEIGHTS_DIR="${QWEN4_ANYWHERE_DIR:-${ROOT_DIR}/weights}"
 CROSS_ARM64=0
 NO_CHAT=0
 FULL_MODE=0
+RVQ92_MODE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --cross-arm64) CROSS_ARM64=1; shift ;;
     --no-chat) NO_CHAT=1; shift ;;
     --full) FULL_MODE=1; shift ;;
+    --rvq92) RVQ92_MODE=1; shift ;;
     --weights-dir) WEIGHTS_DIR="$2"; shift 2 ;;
     *) shift ;;
   esac
@@ -52,6 +54,9 @@ PYTHON="${PYTHON:-python3}"
 DL_ARGS=("--repo-id" "${REPO_ID}" "--weights-dir" "${WEIGHTS_DIR}")
 if [[ "${FULL_MODE}" -eq 1 ]]; then
   DL_ARGS+=("--full")
+fi
+if [[ "${RVQ92_MODE}" -eq 1 ]]; then
+  DL_ARGS+=("--rvq92")
 fi
 "${PYTHON}" "${SCRIPT_DIR}/download_weights.py" "${DL_ARGS[@]}"
 

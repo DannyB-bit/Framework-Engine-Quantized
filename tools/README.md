@@ -7,6 +7,7 @@ This folder turns **any** open-weight model into the **FEQ (Framework, Engine & 
 | Tool | Works On | Purpose |
 | :--- | :--- | :--- |
 | [`feq_quantize.py`](feq_quantize.py) | **Any model** (zero-dep pure Python self-test + `numpy`/`safetensors` CLI) | Encodes & decodes `FWHT-256`, **`Q4_256_FWHT`** (`130 B/256w`, LS-fitted FP16 scale), **`VQ4_256`** (`66 B/256w` + `128×4` LUT), and **`Q8_row`**, printing exact **SNR (dB)**, **cosine similarity**, and **max abs error**. |
+| [`export_rvq92_sym10.py`](export_rvq92_sym10.py) | Any MoE (`2× GPU` FP16 Tensor Cores) | Exports **`RVQ92_sym10`** (`92 B/256w`, `2.875 bpw`, `13.721 dB` OOS on `Qwen4-35B-A3B`) using dual `32 KiB` L1d-resident antipodal `1024×8D` codebooks (`feq/codebooks/`), `peel4`, and joint `2×2` LS. |
 | [`feq_repack_q4_256.c`](feq_repack_q4_256.c) | Any `Q4_0_FWHT` pack | High-speed AVX2/C repacker converting `144 B/256w` (`8` scales) → **`130 B/256w`** (`1` LS-fitted FP16 scale, saves `~200 MiB` on dense backbones). |
 | [`export_vision_q8row.py`](export_vision_q8row.py) | ViT / multimodal towers (HTTP Range streaming) | Streams only `model.visual.*` BF16 tensors from Hugging Face without downloading the full checkpoint and emits a `Q8_row` vision pack (`39.92 dB` SNR on `Qwen4-35B-A3B`). |
 | [`QWEN4_EXPORT_PROVENANCE.md`](QWEN4_EXPORT_PROVENANCE.md) | Reference model | Full Kaggle export recipes and SHA-256 checksums for the `Qwen4-35B-A3B` reference build. |

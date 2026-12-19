@@ -613,3 +613,54 @@ void qmxy_rvq92_matvec_mt(const uint8_t *W, size_t out_rows, size_t cols,
     p_ctx_t c = { W, out_rows, cols, NULL, NULL, NULL, x_rot, cb, y_out };
     qmxy_parallel_run((out_rows < 64) ? 1 : num_threads, p_rvq_slice, &c);
 }
+
+static QMXY_ALIGN(32) float gp_rvq_cb1_sym10[1024][8];
+static QMXY_ALIGN(32) float gp_rvq_cb2_sym10[1024][8];
+
+void qmxy_rvq92_init_sym10(const float (*cb1)[8], const float (*cb2)[8]) {
+    memcpy(gp_rvq_cb1_sym10, cb1, sizeof(gp_rvq_cb1_sym10));
+    memcpy(gp_rvq_cb2_sym10, cb2, sizeof(gp_rvq_cb2_sym10));
+}
+
+void qmxy_rvq92_sym10_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K,
+                               const float *const *x_rot_k, float *const *y_k) {
+    size_t n_blk = cols / 256, row_b = n_blk * QMXY_RVQ92_BYTES;
+    if (K < 1) return;
+    if (K > 8) K = 8;
+    for (size_t r = 0; r < out_rows; r++) {
+        const uint8_t *row = W + r * row_b;
+        float acc[8] = {0};
+        for (size_t b = 0; b < n_blk; b++) {
+            const uint8_t *bp = row + b * QMXY_RVQ92_BYTES;
+            uint16_t h1, h2; memcpy(&h1, bp, 2); memcpy(&h2, bp + 2, 2);
+            float s1 = qmxy_f16_to_f32(h1), s2 = qmxy_f16_to_f32(h2);
+            float a1[8] = {0}, a2[8] = {0};
+            for (int g = 0; g < 32; g++) {
+                uint32_t k1 = p_rvq_unpack11(bp + 4, g);
+                uint32_t k2 = p_rvq_unpack11(bp + 48, g);
+                const float *c1 = gp_rvq_cb1_sym10[k1 & 0x3FFu];
+                const float *c2 = gp_rvq_cb2_sym10[k2 & 0x3FFu];
+                float sg1 = (k1 & 0x400u) ? -1.0f : 1.0f;
+                float sg2 = (k2 & 0x400u) ? -1.0f : 1.0f;
+                size_t xo = b * 256 + (size_t)g * 8;
+                for (int t = 0; t < K; t++) {
+                    const float *xg = x_rot_k[t] + xo;
+                    float d1 = 0.0f, d2 = 0.0f;
+#ifdef QMXY_USE_NEON
+                    float32x4_t v1l = vld1q_f32(c1), v1h = vld1q_f32(c1 + 4);
+                    float32x4_t v2l = vld1q_f32(c2), v2h = vld1q_f32(c2 + 4);
+                    float32x4_t xl = vld1q_f32(xg), xh = vld1q_f32(xg + 4);
+                    d1 = vaddvq_f32(vmlaq_f32(vmulq_f32(v1l, xl), v1h, xh));
+                    d2 = vaddvq_f32(vmlaq_f32(vmulq_f32(v2l, xl), v2h, xh));
+#else
+                    for (int j = 0; j < 8; j++) { d1 += c1[j] * xg[j]; d2 += c2[j] * xg[j]; }
+#endif
+                    a1[t] += sg1 * d1;
+                    a2[t] += sg2 * d2;
+                }
+            }
+            for (int t = 0; t < K; t++) acc[t] += s1 * a1[t] + s2 * a2[t];
+        }
+        for (int t = 0; t < K; t++) y_k[t][r] = acc[t];
+    }
+}

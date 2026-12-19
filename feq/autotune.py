@@ -31,6 +31,7 @@ CACHE_DIR = Path.home() / ".cache" / "qwen4_anywhere"
 
 FIXED_ENGINE_MIB = 1850
 VQ4_ALL_EXPERTS_MIB = 7950
+RVQ92_ALL_EXPERTS_MIB = 11200
 Q4_ALL_EXPERTS_MIB = 15650
 
 
@@ -266,9 +267,11 @@ def recommend_config(weights_dir: Path | None = None, hw: dict | None = None,
                      retune: bool = False, allow_bench: bool = True) -> dict:
     hw = hw or probe_hardware()
     has_q4_exp = False
+    has_rvq92_exp = False
     has_vq4_exp = False
     if weights_dir is not None:
         has_q4_exp = (weights_dir / "q4_256" / "experts" / "layer_00.q4_256").exists()
+        has_rvq92_exp = (weights_dir / "rvq92_experts" / "layer_00.rvq92").exists()
         has_vq4_exp = _find_vq4_file(weights_dir) is not None
 
     total = hw["total_ram_mib"]
@@ -276,19 +279,26 @@ def recommend_config(weights_dir: Path | None = None, hw: dict | None = None,
     budget_mib = compute_ram_budget(total, avail, hw.get("is_android", False))
 
     exact_q4 = False
+    expert_tier = "vq4_256"
     all_pinned = False
     bits = 5
     if has_q4_exp and budget_mib >= Q4_ALL_EXPERTS_MIB:
-        exact_q4 = True; lru_mb = Q4_ALL_EXPERTS_MIB; all_pinned = True
+        exact_q4 = True; expert_tier = "q4_256"; lru_mb = Q4_ALL_EXPERTS_MIB; all_pinned = True
         mode_note = "all 10,240 exact Q4_256 experts pinned in RAM (0 NVMe reads)"
+    elif has_rvq92_exp and budget_mib >= RVQ92_ALL_EXPERTS_MIB:
+        exact_q4 = False; expert_tier = "rvq92"; lru_mb = RVQ92_ALL_EXPERTS_MIB; all_pinned = True
+        mode_note = "all 10,240 RVQ92_sym10 (13.72 dB) experts pinned in RAM (0 NVMe reads)"
     elif has_vq4_exp and budget_mib >= VQ4_ALL_EXPERTS_MIB:
-        exact_q4 = False; bits = 7; lru_mb = VQ4_ALL_EXPERTS_MIB; all_pinned = True
+        exact_q4 = False; expert_tier = "vq4_256"; bits = 7; lru_mb = VQ4_ALL_EXPERTS_MIB; all_pinned = True
         mode_note = "all 10,240 VQ4_256 u7 experts pinned in RAM (0 NVMe reads)"
+    elif not has_vq4_exp and has_rvq92_exp:
+        exact_q4 = False; expert_tier = "rvq92"; lru_mb = int(max(512, min(budget_mib, RVQ92_ALL_EXPERTS_MIB)) // 100 * 100)
+        mode_note = "streaming RVQ92_sym10 experts from storage"
     elif not has_vq4_exp and has_q4_exp:
-        exact_q4 = True; lru_mb = int(max(512, min(budget_mib, Q4_ALL_EXPERTS_MIB)) // 100 * 100)
+        exact_q4 = True; expert_tier = "q4_256"; lru_mb = int(max(512, min(budget_mib, Q4_ALL_EXPERTS_MIB)) // 100 * 100)
         mode_note = "streaming Q4_256 experts from storage"
     else:
-        exact_q4 = False
+        exact_q4 = False; expert_tier = "vq4_256"
         bits = 7 if budget_mib >= 4096 else 5
         cap_lru = min(budget_mib, VQ4_ALL_EXPERTS_MIB)
         if total <= 9000:
@@ -310,7 +320,7 @@ def recommend_config(weights_dir: Path | None = None, hw: dict | None = None,
         thread_note = "heuristic (build qmxy_tune for live microbenchmark sweep)"
 
     warnings: list[str] = []
-    if not has_q4_exp and not has_vq4_exp and weights_dir is not None:
+    if not has_q4_exp and not has_rvq92_exp and not has_vq4_exp and weights_dir is not None:
         warnings.append(f"No expert weights found under {weights_dir}. Run build_and_run.sh / build_windows.ps1 / build_android.sh.")
     if hw.get("is_android") and total > 0 and total < 5500:
         warnings.append(f"Android device reports only {total/1024:.1f} GiB RAM; Android LMK may terminate 35B inference (<6 GiB RAM is tight).")
@@ -320,6 +330,7 @@ def recommend_config(weights_dir: Path | None = None, hw: dict | None = None,
         "tune": tune,
         "recommended": {
             "exact_q4": exact_q4,
+            "expert_tier": expert_tier,
             "bits": bits,
             "lru_mb": lru_mb,
             "threads": threads,
@@ -355,7 +366,7 @@ def main() -> None:
     print(f"RAM:     {hw['total_ram_mib']/1024:.2f} GiB total, {hw['avail_ram_mib']/1024:.2f} GiB available (LRU budget ~{res['notes']['budget_mib']:.0f} MiB)")
     if tune:
         print(f"GPU:     {tune.get('gpu_backend')} ({tune.get('gpu_name')}, parity={tune.get('gpu_parity_ok')}, {tune.get('gpu_ms')}ms vs CPU {tune.get('best_thread_ms')}ms -> prefer_gpu={tune.get('prefer_gpu')})")
-    tier = "Q4_256 (exact)" if rec["exact_q4"] else f"VQ4_256 u{rec['bits']}"
+    tier = "Q4_256 (exact)" if rec["expert_tier"] == "q4_256" else ("RVQ92_sym10 (13.72 dB)" if rec["expert_tier"] == "rvq92" else f"VQ4_256 u{rec['bits']}")
     print(f"Config:  tier={tier} | --lru-mb {rec['lru_mb']} | --threads {rec['threads']} | --io-threads {rec['io_threads']} | --gpu {rec['gpu']} | --mtp-k {rec['mtp_k']}")
     print(f"Mode:    {res['notes']['mode']} | {res['notes']['threads']}")
     for w in res["warnings"]:

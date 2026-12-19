@@ -189,10 +189,15 @@ Tested on **`MacBookPro14,2`** (`i5-7267U` **2C/4T**, **8 GiB LPDDR3**, `64 MB e
 | :--- | :---: | :--- | :---: |
 | **`Q4_0_FWHT`** (`144 B`) | `4.50 bpw` | `20.43 dB` OOS vs `20.15 dB` plain `Q4_0` (`+0.70 dB` L1, `lm_head KL = 0.0030`) | **Winner (dense)** |
 | **`Q4_256_FWHT`** (`130 B`) | `4.06 bpw` | LS-fitted single FP16 scale, saves **`~200 MiB`** dense RAM | **Winner (packed dense)** |
-| **`RVQ92_learned_peel4`** (`92 B`) | `2.88 bpw` | `13.35 dB` — beats `Q3_0_FWHT` (`112 B`, `3.50 bpw`) in `18%` fewer bytes | **Winner (`~3 bpw`)** |
-| **`VQ4_256`** (`66 B`) | `2.06 bpw` | **`10.16 dB`** — crushes `Q2_0_FWHT` (`80 B`, `4.89 dB`) by **`+5.27 dB`** | **Winner (MoE cold/pin)** |
-| **`VQ8_256`** (`34 B`) | `1.06 bpw` | `4.92 dB` — beats `Q2_0_FWHT` in `2.35×` fewer bytes, too noisy w/o QAT | Codec win / needs QAT |
+| **`RVQ92_sym10`** (`92 B`, `2×32 KiB` L1d cb) | `2.88 bpw` | **`13.721 dB` OOS** (`cos=0.97854`) — beats `Q3_0_FWHT` (`112 B`, `13.258 dB`) by **`+0.463 dB`** in `18%` fewer bytes & `VQ4_256` by **`+3.559 dB`** | **LIVE (`--rvq92`, `16 GiB` tier)** |
+| **`VQ4_256`** (`66 B`, `2 KiB` LUT) | `2.06 bpw` | **`10.162 dB` OOS** (`cos=0.95061`) — crushes `Q2_0_FWHT` (`80 B`, `4.89 dB`) by **`+5.27 dB`** | **LIVE (default `8 GiB` tier)** |
+| **`VQ8_256`** (`34 B`) | `1.06 bpw` | `4.909 dB` OOS (`cos=0.82286`, `anti128` vs `free256` flat within `0.003 dB`) — beats `Q2_0_FWHT` in `2.35×` fewer bytes; needs QAT past Shannon wall | Codec win / PTQ tapped out |
 | **`VQ16_256`** (`18 B`) | `0.56 bpw` | `2.37 dB`, `0.284` MoE8 cosine (`>92%` noise/layer) | **Rejected (entropy floor)** |
+
+> **Origin & Lineage (Language U / Glyphs / `ALIEN-CODE`):** FEQ's compact symbol codecs grew out of TheAiCollective.art's **Language U / glyph / `ALIEN-CODE`** research (*pack multi-weight geometry into compact symbols that execute straight in SIMD machine code*):
+> - **Live in runtime:** `VQ4_256` (`1 B` = `4` weights → `1 KiB` `u4/u5/u7` `maddubs` table) and **`RVQ92_sym10`** (`11-bit` antipodal dual-codebook + `peel4` coordinate-descent peeling + joint `2×2` LS, `32 KiB × 2` L1d-resident tables, `1.044 ms/exp` K=1 / `4.269 ms/exp` K=8 1T AVX2 on real `layer_00.rvq92`).
+> - **Tournament-proven / not ready for raw PTQ chat:** `VQ8_256` (`4.909 dB` ceiling without QAT distillation).
+> - **Rejected honestly:** sub-1-bpw `VQ16_256` (`2.37 dB`), eDRAM `2× RVQ16` pointer gathers, and symbolic prompt/token compression (prompts stay on exact BPE + `main-bhdr-k=0` verifier).
 
 ### Honest What-Didn't-Work Log
 
@@ -212,8 +217,8 @@ Tested on **`MacBookPro14,2`** (`i5-7267U` **2C/4T**, **8 GiB LPDDR3**, `64 MB e
 
 | Target | Build Status | Live Hardware Status |
 | :--- | :---: | :--- |
-| `x86_64` `AVX2+FMA+F16C` (macOS) | Clean (`-std=c11`, `0` warnings) | **Verified live** (`40L` + `MTP K=4` `100%` accept `2/2`, `2.962 tok/s` post-refactor, `3.968 tok/s` peak, `27L` Vision) |
-| `SCALAR-C11` (`SCALAR=1` / auto non-AVX2) | Clean (`-std=c11`, `0` warnings) | **Verified live** parity vs `AVX2` (`<= 1e-5`) |
+| `x86_64` `AVX2+FMA+F16C` (macOS) | Clean (`-std=c11`, `0` warnings) | **Verified live**: `VQ4_256` (`40L` + `MTP K=4` `100%` accept `2/2`, `2.962 tok/s` post-refactor, `3.968 tok/s` peak, `27L` Vision) + **`RVQ92_sym10`** real `layer_00.rvq92` (`1.044 ms/exp` K=1, `4.269 ms/exp` K=8 1T, `10.5×` vs scalar; `40L` smoke test pending full `10.78 GiB` transfer) |
+| `SCALAR-C11` (`SCALAR=1` / auto non-AVX2) | Clean (`-std=c11`, `0` warnings) | **Verified live** parity vs `AVX2` (`<= 1e-5` on `Q4_256`, `VQ4_256`, and real `layer_00.rvq92`) |
 | macOS `Metal` (`qmxy_metal.m` + `i8`) | Clean (`0` warnings) | **Verified live** on Intel Iris Plus 650 (`0..3.10e-6` across `C=256/2048/8192, K=1/4/8`, 40L `--gpu force`) |
 | NVIDIA `CUDA` (`qmxy_gpu_cuda.cu` warp32 + `__dp4a`) | Clean (`nvcc -O3` + `-rpath`) | **Verified live** on Kaggle **Tesla T4** (`14.9 GiB`): **`FP32` `0.0882 ms` (`48.3 GB/s`, `7.85×` vs naive v2, `max_err=1.79e-6`)**, **`16384×2048` `51.8 GB/s`**, **`I8 K=4 __dp4a` `0.277 ms` incl. H2D+D2H (`2.38e-7`)**, `VQ4` `2.62e-6` (`CUDA_V3_VERIFY_PASS`) |
 | `ARM64` `NEON` + `Accelerate`/AMX + `Metal` | Clean cross-compile (`Mach-O arm64`) | Not yet tested on physical M-series Mac |
@@ -242,14 +247,16 @@ Framework-Engine-Quantized/
 │   ├── Makefile / CMakeLists.txt     # Auto-ISA (AVX2/NEON/SCALAR) + rpath + auto-GPU builds
 │   ├── build_and_run.sh / build_windows.ps1 / build_android.sh / download_weights.py
 │   ├── chat_qwen4.py / qwen4_bpe.py / prep_image_patches.py
+│   ├── codebooks/rvq92_cb{1,2}_sym10_1024x8_f32.bin # L1d-resident dual antipodal codebooks (32 KiB x 2)
 │   └── vq4_lut_128x4_f32.bin         # Reference 128x4 antipodal codebook (SHA-256 in docs/SPEC.md)
 ├── tools/
 │   ├── feq_quantize.py               # Generic ANY-model encoder/decoder + zero-dep --selftest
 │   ├── feq_repack_q4_256.c           # Fast C/AVX2 Q4_0_FWHT (144 B) -> Q4_256_FWHT (130 B) repacker
+│   ├── export_rvq92_sym10.py         # Dual-GPU FP16-TC RVQ92_sym10 40L exporter (13.72 dB OOS)
 │   ├── export_vision_q8row.py        # HTTP Range-streaming ViT BF16 -> Q8_row exporter
 │   ├── QWEN4_EXPORT_PROVENANCE.md    # Exact export recipes & checksums for Qwen4-35B-A3B
 │   └── README.md                     # Porting guide for new LLM / MoE / VLM architectures
-└── benchmarks/                       # Sanitized Stage E-H JSONs + live Gen-AI bench + portable runner
+└── benchmarks/                       # Sanitized Stage E-H JSONs + RVQ92/VQ8 OOS receipt + live Gen-AI bench
 ```
 
 ---
