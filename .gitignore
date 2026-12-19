@@ -1,0 +1,28 @@
+# Compiled binaries & object files
+feq/qmxy_qwen4_256
+feq/qmxy_qwen4_256.exe
+feq/qmxy_tune
+feq/qmxy_tune.exe
+build/
+*.o
+*.obj
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Downloaded / generated model weights & scratch outputs
+weights/
+*.q4_256
+*.vq4
+*.q4img
+*.safetensors
+*.tmp
+
+# Python & OS clutter
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+venv/
+.env

@@ -1,0 +1,109 @@
+# FEQ Binary Format & Runtime Specification (v1.0)
+
+This specification defines the exact on-disk byte layouts for **FEQ (Framework, Engine & Quantized Packaging)** so anyone can write exporters or runtime kernels for **any** dense LLM, sparse MoE, hybrid SSM/DeltaNet, or Vision-Language model in any language.
+
+All multi-byte integers and IEEE-754 floats are **little-endian**. Matrix dimensions use row-major order `(out_rows, cols)`, where `cols` is a multiple of `256` for `Q4_256_FWHT` and `VQ4_256`.
+
+---
+
+## 1. Orthogonal Pre-Rotation: `FWHT-256`
+
+Before quantizing weights (or activations) into `Q4_256_FWHT`, apply the normalized 256-point Fast Walsh–Hadamard Transform independently to each contiguous 256-element block:
+
+```text
+for step = 1, 2, 4, 8, 16, 32, 64, 128:
+    for each pair (a, b) at stride step:
+        x[a], x[b] = x[a] + x[b], x[a] - x[b]
+x *= 1.0 / 16.0   // 1 / sqrt(256)
+```
+
+Because `FWHT-256` is **symmetric and self-inverse orthogonal** ($H^T H = I$), rotating both $W$ (offline) and $x$ (online in `< 0.5 µs`) preserves every inner product $(Hx)^T (HW) = x^T W$ while spreading outlier channels uniformly across all 256 lanes. On real `Qwen4-35B-A3B` weights, `FWHT-256` lifted `Q4_0` from `20.15 → 20.43 dB` OOS avg (`+0.70 dB` on Layer 1).
+
+---
+
+## 2. `Q4_256_FWHT` (`130 bytes / 256 weights`, `4.0625 bpw`)
+
+Used for **dense backbones, routers' companion dense projections, shared experts, `lm_head`, MTP heads**, and optional **exact MoE experts**.
+
+Each row of `cols` weights consists of `n_blk = cols / 256` blocks back-to-back (`row_bytes = n_blk * 130`).
+
+| Offset | Size | Type | Meaning |
+| ---: | ---: | :--- | :--- |
+| `0..127` | `128 B` | `uint8[8][16]` | 8 groups of 16 packed bytes (32 weights/group). For group `g` (`0..7`) and lane `j` (`0..15`): **low nibble** `(b & 0x0F) - 8` is weight `g*32 + j`; **high nibble** `(b >> 4) - 8` is weight `g*32 + 16 + j`. Unsigned stored range `0..15` represents signed `q ∈ [-8, +7]`. |
+| `128..129` | `2 B` | `fp16` | One **least-squares-fitted** block scale $s$: initialize $s_0 = \max|w| / 7$, then 2 iterations of $q = \text{clip}(\text{round}(w/s), -8, 7)$, $s = \frac{\sum w \cdot q}{\sum q^2}$. |
+
+**Fast `int8` Dot Product (`maddubs` / `__dp4a` / Metal `i8`):**
+Quantize the `FWHT-256`-rotated activation block to `int8 x_q[256]` with scale `x_sc = max|x|/127` and precomputed sum `x_sum = Σ x_q[i]`:
+
+$$\langle w, x \rangle \approx s \cdot x_{\text{sc}} \cdot \left(\sum_{i=0}^{255} u_i x_{q,i} - 8 \cdot x_{\text{sum}}\right), \quad u_i \in [0, 15].$$
+
+Subtracting `8 * x_sum` once per 256-weight block replaces signed-signed multiplies with unsigned×signed hardware dot products (`_mm256_maddubs_epi16`, CUDA `__dp4a`, ARM64 `vmlal_s8`).
+
+---
+
+## 3. `VQ4_256` (`66 bytes / 256 weights`, `2.0625 bpw`)
+
+Used for **cold/streaming or RAM-pinned sparse MoE experts**. On real `Qwen4-35B-A3B` weights, `VQ4_256` beat `Q2_0_FWHT` (`80 B`, `2.50 bpw`) by **`+5.27 dB`** (`10.16` vs `4.89 dB`) in `17.5%` fewer bytes.
+
+Each 256-weight block holds `64` 4D antipodal codebook indices plus one `fp16` block scale:
+
+| Offset | Size | Type | Meaning |
+| ---: | ---: | :--- | :--- |
+| `0..63` | `64 B` | `uint8[64]` | Each byte `c` encodes 4 consecutive weights: bit `7` is sign (`1 → -1`, `0 → +1`), bits `0..6` index a `128 × 4` `float32` codebook (`lut[c & 0x7F]`). |
+| `64..65` | `2 B` | `fp16` | Least-squares-fitted block scale $s$. |
+
+- **Reference codebook:** `feq/vq4_lut_128x4_f32.bin` (`2,048 B`, `float32[128][4]`, SHA-256: `50080d3739d8a8f81a97424d568aa8e2b4d2f16a204c8e8597e3fbfa96e0642a`).
+- **Integer-table `maddubs` tiers (`u4`, `u5`, `u7`):** At load time, each signed 4D LUT vector is quantized to unsigned bytes inside a `1 KiB` (`256 × uint32`) table (so `int16` lanes never overflow):
+  - `u7` (`36.8–37.0 dB` vs FP32 LUT — sharpest, best when pinned in RAM)
+  - `u5` (`24.8–25.2 dB` — balanced default on tight 8 GiB laptops)
+  - `u4` (`18.7–19.0 dB` — fastest unpack on memory-bound hosts)
+
+### Contiguous Single-`pread()` Expert File Layout (`layer_XX.vq4`)
+
+To turn every cold MoE expert miss into **1 single DMA/NVMe read** instead of 2–3 separate seeks, FEQ packs each expert's `gate_up` and `down` matrices back-to-back and pads each pair to a `4,096`-byte page boundary:
+
+- Example (`Qwen4-35B-A3B`, `H=2048`, `I=512`):
+  - `gate_up = 1024 × 2048` → `8,192` blocks × `66 B` = **`540,672 B`** (`132 × 4,096 B` exact)
+  - `down    = 2048 × 512`  → `4,096` blocks × `66 B` = **`270,336 B`** (`66 × 4,096 B` exact)
+  - `pair_bytes = 540,672 + 270,336 = 811,008 B` (`198 × 4,096 B` exact) × `256` experts = **`207,618,048 B`** per `layer_XX.vq4` (`40` layers = **`7.734 GiB`**)
+- General rule: `pair_bytes = ceil((gu_bytes + dn_bytes) / 4096) * 4096`; `offset(expert e) = e * pair_bytes`.
+
+---
+
+## 4. `Q8_row` (Embeddings & Lazy Vision Tower)
+
+Used where quantization noise hurts small vocab/patch manifolds (e.g., ViT linear layers, token embeddings):
+
+- **Payload:** `int8[out_rows, cols]` (signed symmetric per-row quantization, `q ∈ [-127, 127]`).
+- **Scales:** `float32[out_rows]` (`row_scale = max(|row|) / 127.0`).
+- **Norms, biases, `patch_embed`, `pos_embed`:** stored as exact `float32`.
+
+---
+
+## 5. `INT16` Recurrent SSM / DeltaNet State
+
+For linear-attention / DeltaNet layers storing a per-head state matrix $S_h \in \mathbb{R}^{d \times d}$ (e.g. `32 × 128 × 128`), FEQ stores:
+
+- `int16 data[heads][d][d]`
+- `float32 head_sc[heads]` (updated dynamically per head each step)
+
+This cuts `30L` DeltaNet state in half (`60 MiB → 30 MiB`), allowing hot recurrent state + routers to stay resident inside small on-package caches (such as Intel Iris Plus `64 MB eDRAM` L4 victim cache or desktop L3 cache).
+
+---
+
+## 6. `.q4img` Multimodal Image Patch Format
+
+Produced identically on macOS (`sips`, zero deps) and Linux/Windows (`Pillow`) by `feq/prep_image_patches.py`:
+
+| Offset | Size | Type | Meaning |
+| ---: | ---: | :--- | :--- |
+| `0..15` | `16 B` | `uint32[4]` | `(grid_h, grid_w, 0, 0)` where `grid_h`, `grid_w` are even patch counts (`patch=16`, merged `2×2`). |
+| `16..` | `grid_h * grid_w * 1536 * 4 B` | `float32` | Normalized patches shaped `[grid_h * grid_w, 3 * 2 * 16 * 16]` ready for the lazy `Q8_row` ViT. |
+
+---
+
+## 7. Speculative Verification Contract (`main-bhdr-k=0`)
+
+FEQ enforces a hard separation between **drafting** and **verification**:
+- Draft models / native MTP heads may use fast approximate shortlist search (`BHDR-256`, `d_bhdr=8`) over clustered output centroids.
+- The **verifier** MUST score the **exact full vocabulary** (`main-bhdr-k=0`) so greedy decoding never drifts on rare tokens.

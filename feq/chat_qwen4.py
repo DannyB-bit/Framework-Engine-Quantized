@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Interactive terminal chat wrapper for local full 40-layer Qwen/Qwen4-35B-A3B.
+
+Streams tokens live from qmxy_qwen4_256 with multi-turn history and <think> toggle.
+Commands inside chat:
+  /think on | /think off   Toggle reasoning mode (default: on)
+  /reset                   Clear conversation history
+  /stats                   Toggle per-turn speed/RAM stats
+  /exit (or Ctrl-D)        Quit
+"""
+from __future__ import annotations
+import argparse, os, re, select, subprocess, sys, tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from qwen4_bpe import SimpleBPE
+from prep_image_patches import convert_image_to_patches
+from autotune import find_bin, probe_memory_only, recommend_config, validate_lru_cap
+
+EXE_SUFFIX = ".exe" if os.name == "nt" else ""
+BIN = find_bin("qmxy_qwen4_256")
+DEFAULT_WEIGHTS = Path(os.environ.get("QWEN4_ANYWHERE_DIR", HERE.parent / "weights"))
+
+
+def _resolve_sub(base: Path, *candidates: str) -> Path:
+    for rel in candidates:
+        p = base / rel
+        if p.exists():
+            return p
+    return base / candidates[0]
+
+
+def resolve_paths(weights_dir: Path) -> dict[str, Path]:
+    return {
+        "d256": _resolve_sub(weights_dir, "q4_256"),
+        "da":   _resolve_sub(weights_dir, "kernel_a", "kernel_a/qmxy_q4fwht_full40l"),
+        "dea":  _resolve_sub(weights_dir, "engram_a", "engram_a/engram_q8_part_a"),
+        "deb":  _resolve_sub(weights_dir, "engram_b", "engram_b/engram_q8_part_b"),
+        "mtp":  _resolve_sub(weights_dir, "mtp_bhdr", "mtp_bhdr/qmxy_mtp_bhdr"),
+        "vq4":  _resolve_sub(weights_dir, "vq4_experts", "vq4_experts/qmxy_vq4_256_experts"),
+        "vis":  _resolve_sub(weights_dir, "vision", "vision/qmxy_vision"),
+    }
+
+IM_END = 248046
+EOS_ID = 248044
+VISION_START = 248053
+VISION_END = 248054
+IMAGE_PAD = 248056
+THINK_OPEN = 248068
+THINK_CLOSE = 248069
+
+def build_prompt_ids(tok: SimpleBPE, history: list[tuple[str, str]], think: bool, system: str | None) -> list[int]:
+    ids: list[int] = []
+    if system:
+        ids += tok.encode(f"<|im_start|>system\n{system}<|im_end|>\n")
+    for role, content in history:
+        ids += tok.encode(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+    ids += tok.encode("<|im_start|>assistant\n")
+    if not think:
+        ids += [THINK_OPEN, 271, THINK_CLOSE, 271]
+    return ids
+
+def stream_reply(tok: SimpleBPE, prompt_ids: list[int], args, paths: dict[str, Path], show_stats: bool, image_patches: str | None = None) -> tuple[str, list[int]]:
+    cmd = [
+        str(BIN), str(paths["d256"]), str(paths["da"]), str(paths["dea"]), str(paths["deb"]),
+        "--tokens", ",".join(str(x) for x in prompt_ids),
+        "--gen", str(args.gen),
+        "--lru-mb", str(args.lru_mb),
+        "--threads", str(args.threads),
+        "--io-threads", str(args.io_threads),
+        "--mtp-dir", str(paths["mtp"]),
+        "--mtp-k", str(args.mtp_k),
+        "--bhdr-k", "8",
+        "--main-bhdr-k", "0",
+        "--mtp-top-k", "2",
+        "--mtp-min-margin", "1.5",
+    ]
+    if not args.exact_q4:
+        cmd += ["--vq4-dir", str(paths["vq4"]), "--vq4-bits", str(args.bits)]
+    if image_patches:
+        cmd += ["--vision-dir", str(paths["vis"]), "--image-patches", image_patches]
+    if args.gpu:
+        cmd += ["--gpu", str(args.gpu)]
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False, bufsize=0)
+    assert proc.stdout is not None
+
+    buf = b""
+    in_gen = False
+    num_buf = ""
+    gen_ids: list[int] = []
+    printed_len = 0
+    tail_lines: list[str] = []
+
+    def emit_tok(tid: int):
+        nonlocal printed_len
+        gen_ids.append(tid)
+        if tid in (IM_END, EOS_ID):
+            return
+        full = tok.decode([x for x in gen_ids if x not in (IM_END, EOS_ID)])
+        if len(full) > printed_len:
+            sys.stdout.write(full[printed_len:])
+            sys.stdout.flush()
+            printed_len = len(full)
+
+    while True:
+        chunk = proc.stdout.read(1)
+        if not chunk:
+            break
+        if not in_gen:
+            buf += chunk
+            if buf.endswith(b"GEN_IDS: "):
+                in_gen = True
+                buf = b""
+            elif chunk == b"\n":
+                line = buf.decode("utf-8", errors="replace").strip()
+                if show_stats and line.startswith("VISION ENCODED"):
+                    print(f"\033[2m  {line}\033[0m", flush=True)
+                buf = b""
+        else:
+            ch = chunk.decode("ascii", errors="ignore")
+            if ch.isdigit():
+                num_buf += ch
+            elif ch == ",":
+                if num_buf:
+                    emit_tok(int(num_buf))
+                    num_buf = ""
+            elif ch == "\n":
+                if num_buf:
+                    emit_tok(int(num_buf))
+                    num_buf = ""
+                in_gen = False
+                rest = proc.stdout.read().decode("utf-8", errors="replace")
+                tail_lines = rest.splitlines()
+                break
+
+    rc = proc.wait()
+    print()
+    if rc != 0:
+        err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        print(f"[engine exited rc={rc}] {err.strip()}", file=sys.stderr)
+    elif show_stats:
+        for ln in tail_lines:
+            if ln.startswith(("DECODE ", "MTP STATS:", "LRU STATS:", "[RSS]")):
+                print(f"\033[2m  {ln}\033[0m")
+
+    clean_text = tok.decode([x for x in gen_ids if x not in (IM_END, EOS_ID)]).strip()
+    return clean_text, gen_ids
+
+def main():
+    ap = argparse.ArgumentParser(description="Interactive chat with local Qwen/Qwen4-35B-A3B")
+    ap.add_argument("--weights-dir", type=str, default=str(DEFAULT_WEIGHTS), help="Path to weights directory (env: QWEN4_ANYWHERE_DIR)")
+    ap.add_argument("--no-auto", action="store_true", help="Disable hardware auto-configuration (use conservative fallback defaults)")
+    ap.add_argument("--fixed-config", action="store_true", help="Lock RAM/LRU settings from startup instead of re-probing every turn")
+    ap.add_argument("--retune", action="store_true", help="Re-run cached startup microbenchmark sweep (threads, NVMe QD, GPU vs CPU)")
+    ap.add_argument("--gpu", choices=["auto", "off", "force"], default=None, help="GPU offload mode (auto picks GPU only when parity OK & faster than CPU)")
+    ap.add_argument("--lru-mb", type=int, default=None, help="Expert LRU RAM cap in MiB (auto-sized by default)")
+    ap.add_argument("--gen", type=int, default=512, help="Max new tokens per reply")
+    ap.add_argument("--bits", type=int, choices=[4, 5, 7], default=None, help="VQ4 u-table bits: 5=balanced, 4=faster, 7=sharpest (auto by default)")
+    ap.add_argument("--exact-q4", action="store_true", default=None, help="Use pure Q4_256 experts instead of VQ4_256")
+    ap.add_argument("--vq4", action="store_true", help="Force VQ4_256 experts even when auto-tune would pick Q4_256")
+    ap.add_argument("--mtp-k", type=int, default=None, help="MTP speculative draft window 1..8 (auto=8)")
+    ap.add_argument("--threads", type=int, default=None, help="Compute threads 1..32 (auto by default)")
+    ap.add_argument("--io-threads", type=int, default=None, help="NVMe I/O queue depth 1..32 (auto by default)")
+    ap.add_argument("--no-think", action="store_true", help="Start with <think> disabled (faster, less accurate on logic/math)")
+    ap.add_argument("--system", type=str, default=None, help="Optional system prompt")
+    ap.add_argument("--quiet", action="store_true", help="Hide per-turn speed/RAM stats")
+    ap.add_argument("--once", type=str, default=None, help="Send a single message and exit")
+    ap.add_argument("--image", type=str, default=None, help="Path to an image (PNG/JPG/HEIC/WebP) to attach")
+    ap.add_argument("--max-side", type=int, default=224, help="Max image side in px (224=49 toks fast, 448=196 toks OCR)")
+    args = ap.parse_args()
+
+    weights_dir = Path(args.weights_dir).expanduser().resolve()
+    if not BIN.exists():
+        print(f"ERROR: Compiled engine not found at {BIN}. Build it with:\n  make -C {HERE}  (or run {HERE/'build_and_run.sh'})", file=sys.stderr)
+        sys.exit(1)
+    paths = resolve_paths(weights_dir)
+    if not (paths["d256"] / "dense_q4_256.bin").exists():
+        print(f"ERROR: Weights not found under {weights_dir}.\nRun {HERE/'build_and_run.sh'} to download ~29.6 GiB of weights from Hugging Face.", file=sys.stderr)
+        sys.exit(1)
+
+    user_locked_lru = args.lru_mb is not None
+    user_locked_bits = args.bits is not None
+    user_locked_exact = args.exact_q4 is not None
+    hw_info = None
+    auto_banner = ""
+    if not args.no_auto:
+        info = recommend_config(weights_dir, retune=args.retune)
+        rec = info["recommended"]
+        hw_info = info["hw"]
+        if args.exact_q4 is None:
+            args.exact_q4 = False if args.vq4 else rec["exact_q4"]
+        if args.bits is None:
+            args.bits = rec["bits"]
+        if args.lru_mb is None:
+            args.lru_mb = rec["lru_mb"]
+        else:
+            args.lru_mb, lru_warn = validate_lru_cap(args.lru_mb, hw_info["total_ram_mib"], hw_info["avail_ram_mib"], hw_info.get("is_android", False))
+            if lru_warn:
+                print(f"[safety] {lru_warn}", file=sys.stderr)
+        if args.threads is None:
+            args.threads = rec["threads"]
+        if args.io_threads is None:
+            args.io_threads = rec["io_threads"]
+        if args.mtp_k is None:
+            args.mtp_k = rec["mtp_k"]
+        if args.gpu is None:
+            args.gpu = rec["gpu"]
+        auto_banner = (
+            f"[auto] {hw_info['os']} | {hw_info['cpu_brand']} ({hw_info['simd_path']}, {hw_info['physical_cores']}C/{hw_info['logical_threads']}T, "
+            f"{hw_info['total_ram_mib']/1024:.1f} GiB RAM, {hw_info['avail_ram_mib']/1024:.1f} GiB free) -> "
+            f"T={args.threads} QD={args.io_threads} LRU={args.lru_mb} MiB gpu={args.gpu} ({info['notes']['mode']})"
+        )
+        for w in info["warnings"]:
+            print(f"[auto warn] {w}", file=sys.stderr)
+    else:
+        if args.exact_q4 is None:
+            args.exact_q4 = False
+        if args.bits is None:
+            args.bits = 5
+        if args.lru_mb is None:
+            args.lru_mb = 1600
+        if args.threads is None:
+            args.threads = 2
+        if args.io_threads is None:
+            args.io_threads = 8
+        if args.mtp_k is None:
+            args.mtp_k = 8
+        if args.gpu is None:
+            args.gpu = "off"
+
+    tok = SimpleBPE()
+    history: list[tuple[str, str]] = []
+    think = not args.no_think
+    show_stats = not args.quiet
+
+    def refresh_dynamic_resources():
+        if args.no_auto or args.fixed_config or hw_info is None:
+            return
+        total_m, avail_m = probe_memory_only()
+        if total_m <= 0:
+            return
+        hw_now = dict(hw_info)
+        hw_now["total_ram_mib"] = total_m
+        hw_now["avail_ram_mib"] = avail_m
+        dyn = recommend_config(weights_dir, hw=hw_now, allow_bench=False)["recommended"]
+        old_lru, old_bits, old_exact = args.lru_mb, args.bits, args.exact_q4
+        if not user_locked_lru:
+            args.lru_mb = dyn["lru_mb"]
+        if not user_locked_bits:
+            args.bits = dyn["bits"]
+        if not user_locked_exact and not args.vq4:
+            args.exact_q4 = dyn["exact_q4"]
+        if show_stats and (abs(args.lru_mb - old_lru) >= 200 or args.bits != old_bits or args.exact_q4 != old_exact):
+            t_lbl = "Q4_256" if args.exact_q4 else f"VQ4 u{args.bits}"
+            print(f"\033[2m  [dyn] live free RAM {avail_m/1024:.2f} GiB -> resized LRU {old_lru} -> {args.lru_mb} MiB ({t_lbl})\033[0m", flush=True)
+
+    def run_turn(msg: str, img_path: str | None = None):
+        refresh_dynamic_resources()
+        if img_path:
+            if not (paths["vis"] / "vision_weights.bin").exists():
+                print(f"ERROR: Vision weights not found at {paths['vis']}.", file=sys.stderr)
+                return ""
+            with tempfile.NamedTemporaryFile(suffix=".q4img", delete=True) as tf:
+                gh, gw = convert_image_to_patches(img_path, tf.name, args.max_side)
+                if show_stats:
+                    print(f"\033[2m  [image: {img_path} -> {gh}x{gw} grid, {(gh//2)*(gw//2)} vision tokens]\033[0m", flush=True)
+                # Engine auto-expands single <|image_pad|> -> <|vision_start|> + N*<|image_pad|> + <|vision_end|>
+                history.append(("user", f"<|vision_start|><|image_pad|><|vision_end|>\n{msg}"))
+                pids = build_prompt_ids(tok, history, think, args.system)
+                reply, _ = stream_reply(tok, pids, args, paths, show_stats, image_patches=tf.name)
+                return reply
+        history.append(("user", msg))
+        pids = build_prompt_ids(tok, history, think, args.system)
+        reply, _ = stream_reply(tok, pids, args, paths, show_stats)
+        return reply
+
+    if args.once is not None:
+        if show_stats and auto_banner:
+            print(f"\033[2m{auto_banner}\033[0m", flush=True)
+        run_turn(args.once, args.image)
+        return
+
+    tier = "Q4_256 (exact)" if args.exact_q4 else f"VQ4_256 u{args.bits}"
+    if auto_banner:
+        print(f"\033[2m{auto_banner}\033[0m")
+    print(f"Qwen4-35B-A3B local chat (+VISION) | {tier} | LRU={args.lru_mb} MiB | T={args.threads} | QD={args.io_threads} | MTP K={args.mtp_k} | think={'on' if think else 'off'}")
+    print("Commands: /image <path> [question]  /think on|off  /reset  /stats  /exit\n")
+
+    while True:
+        try:
+            user_msg = input("You> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nBye.")
+            break
+        if not user_msg:
+            continue
+        if user_msg in ("/exit", "/quit"):
+            break
+        if user_msg == "/reset":
+            history.clear()
+            print("[history cleared]")
+            continue
+        if user_msg == "/stats":
+            show_stats = not show_stats
+            print(f"[stats {'on' if show_stats else 'off'}]")
+            continue
+        if user_msg.startswith("/think"):
+            parts = user_msg.split()
+            if len(parts) > 1 and parts[1] in ("on", "off"):
+                think = (parts[1] == "on")
+            else:
+                think = not think
+            print(f"[think {'on' if think else 'off'}]")
+            continue
+        if user_msg.startswith("/image "):
+            rest = user_msg[7:].strip()
+            parts = rest.split(None, 1)
+            img_p = os.path.expanduser(parts[0])
+            q = parts[1] if len(parts) > 1 else "Describe this image in detail."
+            if not os.path.exists(img_p):
+                print(f"[image not found: {img_p}]")
+                continue
+            print("Qwen4> ", end="", flush=True)
+            reply = run_turn(q, img_p)
+            history.append(("assistant", reply))
+            print()
+            continue
+
+        print("Qwen4> ", end="", flush=True)
+        reply = run_turn(user_msg, None)
+        history.append(("assistant", reply))
+        print()
+
+if __name__ == "__main__":
+    main()

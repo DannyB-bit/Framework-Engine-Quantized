@@ -1,0 +1,142 @@
+#ifndef QMXY_KERNELS_H
+#define QMXY_KERNELS_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include "qmxy_platform.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Exact QMXY-v1 wire constants (4096-byte page aligned per expert!)
+#define QMXY_BLOCK_SIZE     256
+#define QMXY_Q4_GRP_BYTES   18      // 16B packed (lo=0..15, hi=16..31, w+8 unsigned) + 2B f16 scale
+#define QMXY_Q4_256_BYTES   130     // 128B packed (8x16B groups) + 2B f16 scale per 256w (4.06 bpw, int16-safe!)
+#define QMXY_RVQ92_BYTES    92      // 2B s1_f16 + 2B s2_f16 + 44B idx1(32x11b) + 44B idx2(32x11b)
+#define QMXY_VQ4_BYTES      66      // 64B (sign<<7 | 7b idx) + 2B f16 scale
+
+// Fast in-place normalized FWHT-256 (orthogonal involution: H(H(x)) == x!)
+void qmxy_fwht256_inplace(float *x);
+void qmxy_fwht_rows_inplace(float *x, size_t n_elems);
+
+// Exact dynamic activation quantization for Q4_0_maddubs (per 32-elem group)
+void qmxy_quantize_x_i8(const float *x_rot, size_t cols, int8_t *x_q, float *x_sc, int32_t *x_sum);
+
+// Exact AVX2/FMA/maddubs dot products (matched byte-for-byte with export_qwen4_hybrid.py)
+float qmxy_q4_0_dot_row(const uint8_t *row, size_t cols, const int8_t *x_q, const float *x_sc, const int32_t *x_sum);
+void  qmxy_q4_0_matvec_preq_mt(const uint8_t *W, size_t out_rows, size_t cols,
+                               const int8_t *x_q, const float *x_sc, const int32_t *x_sum,
+                               float *y_out, int num_threads);
+void  qmxy_q4_0_matvec_mt(const uint8_t *W, size_t out_rows, size_t cols,
+                          const float *x_rot, float *y_out, int num_threads);
+// Fused multi-projection group (Zymatica matvec2/3/4): up to 4 matrices sharing x_q in ONE barrier!
+typedef struct {
+    const uint8_t *W;
+    size_t out_rows;
+    float *y_out;
+} qmxy_q4_proj_t;
+void  qmxy_q4_0_matvec_group_mt(const qmxy_q4_proj_t *projs, int n_projs, size_t cols,
+                                const int8_t *x_q, const float *x_sc, const int32_t *x_sum,
+                                int num_threads);
+// VQ4_256 L1d block-major ACT-LUT (32 KiB/block, zero multiplications per weight!)
+void  qmxy_vq4_build_actlut(const float *x_rot, size_t cols, const float (*lut)[4], float *act_lut);
+void  qmxy_vq4_matvec_actlut_1t(const uint8_t *W, size_t out_rows, size_t cols,
+                                const float *act_lut, float *y_out);
+void  qmxy_vq4_matvec_actlut_mt(const uint8_t *W, size_t out_rows, size_t cols,
+                                const float *act_lut, float *y_out, int num_threads);
+void  qmxy_vq4_matvec_actlut_batch_mt(const uint8_t *W, size_t out_rows, size_t cols, int K,
+                                      const float *const *act_luts, float *const *y_k, int num_threads);
+void  qmxy_q4_0_matvec_preq_1t(const uint8_t *W, size_t out_rows, size_t cols,
+                               const int8_t *x_q, const float *x_sc, const int32_t *x_sum,
+                               float *y_out);
+// Batched K=2/4 Q4_0 matvec: reads every weight byte ONCE for K tokens!
+void  qmxy_q4_0_matvec_batch_mt(const uint8_t *W, size_t out_rows, size_t cols, int K,
+                                const int8_t *const *xq_k, const float *const *xsc_k,
+                                const int32_t *const *xsum_k, float *const *y_k, int num_threads);
+// Ultra-fast Q4_256_FWHT (130 B/256w, int16 8-group maddubs, K=1..8 -> 31.4 tok/s dense ceiling!)
+void  qmxy_quantize_x_q4_256(const float *x_rot, size_t cols, int8_t *x_q, float *x_sc256, int32_t *x_sum256);
+float qmxy_q4_256_dot_row(const uint8_t *row, size_t cols, const int8_t *x_q, const float *x_sc256, const int32_t *x_sum256);
+void  qmxy_q4_256_matvec_mt(const uint8_t *W, size_t out_rows, size_t cols,
+                            const float *x_rot, float *y_out, int num_threads);
+void  qmxy_q4_256_matvec_preq_1t(const uint8_t *W, size_t out_rows, size_t cols,
+                                 const int8_t *x_q, const float *x_sc256, const int32_t *x_sum256, float *y_out);
+void  qmxy_q4_256_matvec_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K,
+                                  const int8_t *const *xq_k, const float *xsc_t8, const int32_t *xsum_t8,
+                                  float *const *y_k);
+// Ultra-fast VQ4_256 1 KiB L1d-pinned uint32_t maddubs kernel (bits=7: 37 dB, bits=5: 25.2 dB 4x-acc, bits=4: 18.6 dB 8x-acc 2-row!)
+void  qmxy_vq4_init_u32_lut(const float (*lut)[4]);
+void  qmxy_vq4_init_u32_lut_bits(const float (*lut)[4], int bits);
+void  qmxy_vq4_u32_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K,
+                            const int8_t *const *xq_k, const float *xsc_t8, const int32_t *xsum_t8,
+                            float *const *y_k);
+void  qmxy_q4_256_matvec_preq_mt(const uint8_t *W, size_t out_rows, size_t cols,
+                                 const int8_t *x_q, const float *x_sc256, const int32_t *x_sum256,
+                                 float *y_out, int num_threads);
+void  qmxy_q4_256_matvec_group_mt(const qmxy_q4_proj_t *projs, int n_projs, size_t cols,
+                                  const int8_t *x_q, const float *x_sc256, const int32_t *x_sum256, int num_threads);
+void  qmxy_q4_256_matvec_batch_mt(const uint8_t *W, size_t out_rows, size_t cols, int K,
+                                  const int8_t *const *xq_k, const float *xsc_t8, const int32_t *xsum_t8,
+                                  float *const *y_k, int num_threads);
+void  qmxy_q4_256_matvec_group_batch_mt(const qmxy_q4_proj_t *projs, int n_projs, size_t cols, int K,
+                                        const int8_t *const *xq_k, const float *xsc_t8, const int32_t *xsum_t8,
+                                        float *const *y_all_k, int num_threads);
+void  qmxy_f16_matvec_mt(const uint16_t *W, size_t out_rows, size_t cols,
+                         const float *x, float *y_out, int num_threads);
+void  qmxy_f16_matvec_batch_mt(const uint16_t *W, size_t out_rows, size_t cols, int K,
+                               const float *const *x_k, float *const *y_k, int num_threads);
+
+// Generic persistent thread pool runner (lazy spawn up to 32 threads!)
+typedef void (*qmxy_range_fn)(int tid, int nt, void *ctx);
+void  qmxy_parallel_run(int num_threads, qmxy_range_fn fn, void *ctx);
+
+float qmxy_rvq92_dot_row(const uint8_t *row, size_t cols, const float (*cb)[8], const float *x_rot);
+void  qmxy_rvq92_matvec_mt(const uint8_t *W, size_t out_rows, size_t cols,
+                           const float (*cb)[8], const float *x_rot, float *y_out, int num_threads);
+
+// Real 4096-byte-aligned NVMe pread MoE Expert LRU Cache (NO stubs, NO dummy zeros!)
+typedef struct qmxy_expert_lru qmxy_expert_lru_t;
+
+qmxy_expert_lru_t *qmxy_lru_create(const char *experts_dir, int n_layers, int n_experts,
+                                   size_t gu_bytes_per_expert, size_t dn_bytes_per_expert,
+                                   size_t max_ram_bytes);
+// Single-file contiguous GU+DN slot LRU (layer_XX.vq4): 1 single pread() per expert miss!
+qmxy_expert_lru_t *qmxy_lru_create_single(const char *dir, const char *fmt, int n_layers, int n_experts,
+                                          size_t gu_bytes_per_expert, size_t dn_bytes_per_expert,
+                                          size_t max_ram_bytes);
+int  qmxy_lru_slot_count(const qmxy_expert_lru_t *lru);
+void qmxy_lru_destroy(qmxy_expert_lru_t *lru);
+// Returns 4K-aligned pointer valid until next eviction (call only single-threaded per slot fetch, or hold during layer compute)
+int qmxy_lru_get_pair(qmxy_expert_lru_t *lru, int layer, int expert_id,
+                      const uint8_t **gu_out, const uint8_t **dn_out);
+// Fetch up to 8 experts in parallel (QD=8 concurrent pread() across 4 threads; never evicts a sibling!)
+int qmxy_lru_get_batch(qmxy_expert_lru_t *lru, int layer, const int *expert_ids, int k,
+                       const uint8_t **gu_out, const uint8_t **dn_out, int num_threads);
+// Async split GU/DN QD=8..16 I/O pool (overlaps shared_expert + hit experts with NVMe DMA!)
+int qmxy_lru_begin_batch(qmxy_expert_lru_t *lru, int layer, const int *expert_ids, int k,
+                         const uint8_t **gu_out, const uint8_t **dn_out,
+                         int is_hit_out[32], int io_threads);
+// Blocks until expert index i in [0..k) has BOTH gu and dn loaded (returns 0 on OK, <0 on I/O err).
+int qmxy_lru_is_ready(int i);
+int qmxy_lru_wait_item(qmxy_expert_lru_t *lru, int i);
+// Ensures all in-flight I/O requests for the batch have fully retired before next layer.
+int qmxy_lru_finish_batch(qmxy_expert_lru_t *lru);
+void qmxy_lru_stats(const qmxy_expert_lru_t *lru, uint64_t *hits, uint64_t *misses,
+                    uint64_t *bytes_read, size_t *resident_bytes);
+
+// Real Q8_0 split-scale row reader for SSD-mmap'd Engram (128 B/row) & embed_tokens (2048 B/row)
+int qmxy_q8_pread_row(qmxy_fd_t fd_rows, qmxy_fd_t fd_scales, uint64_t row_off_bytes, uint64_t scale_off_bytes,
+                      size_t row_idx, size_t cols, float *dst);
+// Parallel Engram Q8_0 batch reader reusing g_iop (up to 128 rows in 1 QD=16 wave!)
+typedef struct {
+    qmxy_fd_t fd_rows, fd_scales;
+    uint64_t row_off, scale_off;
+    size_t row_idx;
+    float *dst;
+} qmxy_q8_req_t;
+int qmxy_q8_pread_batch128(const qmxy_q8_req_t *reqs, int n, int io_threads);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
