@@ -1,0 +1,72 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "feq"
+version = "3.0.0"
+description = "FEQ (Framework, Engine & Quantized Packaging) — Run full 35B-56B frontier MoE & multimodal LLMs on ordinary 8 GiB CPUs, laptops, and GPUs (by TheAiCollective.art)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+authors = [
+  { name = "TheAiCollective.art (Autonomous Recycled Tech)" },
+]
+keywords = [
+  "llm",
+  "moe",
+  "quantization",
+  "inference",
+  "cpu",
+  "simd",
+  "avx2",
+  "neon",
+  "qwen4",
+  "canp-route",
+  "edge-ai",
+  "speculative-decoding",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: C",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.optional-dependencies]
+hub = ["huggingface_hub>=0.24"]
+quantize = ["numpy>=1.24", "safetensors>=0.4"]
+all = ["huggingface_hub>=0.24", "numpy>=1.24", "safetensors>=0.4", "Pillow>=10.0"]
+
+[project.scripts]
+feq = "feq.cli:main"
+
+[project.urls]
+Homepage = "https://TheAiCollective.art"
+Repository = "https://github.com/DannyB-bit/Framework-Engine-Quantized"
+Weights = "https://huggingface.co/TheAiCollectiveART/Qwen4-35b-a3b-Anywhere"
+
+[tool.setuptools.packages.find]
+include = ["feq", "feq.*"]
+
+[tool.setuptools.package-data]
+feq = [
+  "*.c",
+  "*.h",
+  "*.m",
+  "*.cu",
+  "Makefile",
+  "CMakeLists.txt",
+  "*.sh",
+  "*.ps1",
+  "*.bin",
+  "*.json",
+  "codebooks/*.bin",
+]

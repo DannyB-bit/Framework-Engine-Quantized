@@ -20,7 +20,13 @@ EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 
 def find_bin(name: str) -> Path:
     fname = f"{name}{EXE_SUFFIX}"
-    for cand in (HERE / fname, HERE.parent / "build" / fname, HERE.parent / "build" / "Release" / fname, HERE.parent / "build" / "Debug" / fname):
+    for cand in (
+        HERE / fname,
+        HERE.parent / "build" / fname,
+        HERE.parent / "build" / "Release" / fname,
+        HERE.parent / "build" / "Debug" / fname,
+        Path(os.environ.get("FEQ_BIN_DIR", Path.home() / ".cache" / "feq" / "bin")) / fname,
+    ):
         if cand.exists():
             return cand
     return HERE / fname
@@ -264,8 +270,10 @@ def validate_lru_cap(requested_mb: int, total_mib: float, avail_mib: float, is_a
     return requested_mb, None
 
 
-def recommend_config(weights_dir: Path | None = None, hw: dict | None = None,
+def recommend_config(weights_dir: str | Path | None = None, hw: dict | None = None,
                      retune: bool = False, allow_bench: bool = True) -> dict:
+    if weights_dir is not None and not isinstance(weights_dir, Path):
+        weights_dir = Path(weights_dir).expanduser()
     hw = hw or probe_hardware()
     has_q4_exp = False
     has_rvq92_exp = False

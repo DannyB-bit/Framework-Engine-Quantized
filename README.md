@@ -106,6 +106,37 @@ flowchart TB
 
 ## Quick Start — Reference Model (`Qwen4-35B-A3B` · `56.8B` Total)
 
+### Install as a Python Library (`pip install` & `import feq`)
+
+```bash
+pip install git+https://github.com/DannyB-bit/Framework-Engine-Quantized.git
+```
+
+```python
+import feq
+
+# 1. Run local Qwen4-35B-A3B (auto-builds C11 engine, auto-downloads, auto-tunes, text + 27L vision!)
+llm = feq.Model.from_pretrained("TheAiCollectiveART/Qwen4-35b-a3b-Anywhere", mode="turbo")  # exact | turbo | canp
+for tok in llm.stream("Explain CANP-Route in 2 sentences."):
+    print(tok, end="", flush=True)
+
+# 2. Or quantize any Hugging Face .safetensors tensor with FEQ codecs (pip install 'feq[quantize]')
+feq.quantize.encode_tensor("model.safetensors", "layers.0.self_attn.q_proj.weight", "q4_256", "q_proj.q4_256")
+
+# 3. Inspect hardware & auto-tune config programmatically
+cfg = feq.autotune("./weights")
+```
+
+**Built-in `feq` CLI:**
+```bash
+feq chat --mode turbo          # Interactive streaming chat (+ /image, /mode exact|turbo|canp)
+feq serve --mode turbo         # OpenAI-compatible /v1/chat/completions server (Hermes / Open WebUI)
+feq tune                       # Hardware & microbenchmark report
+feq selftest                   # Zero-dependency codec roundtrip & SNR self-test
+```
+
+### One-Command Launchers (No `pip` Required)
+
 Run the **complete, unmodified `Qwen/Qwen4-35B-A3B`** (`40L × 256 = 10,240` experts, `128/128` Engram tables, native `mtp.layers.0`, `27L` Vision Tower) using pre-packaged weights from [`TheAiCollectiveART/Qwen4-35b-a3b-Anywhere`](https://huggingface.co/TheAiCollectiveART/Qwen4-35b-a3b-Anywhere) *(mirror: [`MOXY2027/Qwen4-35b-a3b-Anywhere`](https://huggingface.co/MOXY2027/Qwen4-35b-a3b-Anywhere))*:
 
 **macOS / Linux (`x86_64` or `arm64`):**

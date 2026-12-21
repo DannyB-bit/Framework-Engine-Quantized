@@ -1,0 +1,391 @@
+"""High-level Python API (`feq.Model`) wrapping the pure-C11 FEQ v3.0 engine."""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+from typing import Iterator
+
+from ._build import ensure_built
+from .autotune import probe_memory_only, recommend_config, validate_lru_cap
+from .chat_qwen4 import EOS_ID, IM_END, build_prompt_ids, resolve_paths
+from .download_weights import CORE_PATTERNS, DEFAULT_REPO
+from .prep_image_patches import convert_image_to_patches
+from .qwen4_bpe import SimpleBPE
+
+MODES = {
+    "exact": (8, 0),
+    "turbo": (6, 0),
+    "canp": (8, 6),
+}
+
+
+def _parse_stats(tail_lines: list[str], prompt_tokens: int, gen_tokens: int) -> dict:
+    txt = "\n".join(tail_lines)
+    stats: dict = {"prompt_tokens": prompt_tokens, "gen_tokens": gen_tokens}
+    m_dec = re.search(r"DECODE\s+(\d+)\s+tokens\s+in\s+([\d.]+)\s+s\s+->\s+([\d.]+)\s+tok/s", txt)
+    if m_dec:
+        stats["gen_tokens"] = int(m_dec.group(1))
+        stats["decode_s"] = float(m_dec.group(2))
+        stats["decode_tps"] = float(m_dec.group(3))
+    m_pf = re.search(r"PREFILL\s+\d+\s+tokens\s+in\s+[\d.]+\s+s\s+\(([\d.]+)\s+tok/s\)", txt)
+    if m_pf:
+        stats["prefill_tps"] = float(m_pf.group(1))
+    m_lru = re.search(r"hit_rate=([\d.]+)%\)\s+nvme_read=([\d.]+)\s+GiB", txt)
+    if m_lru:
+        stats["lru_hit_pct"] = float(m_lru.group(1))
+        stats["nvme_gib"] = float(m_lru.group(2))
+    m_canp = re.search(r"tail_kept=(\d+)\s+tail_skipped=(\d+)\s+\(skip_rate=([\d.]+)%\)", txt)
+    if m_canp:
+        stats["canp_tail_kept"] = int(m_canp.group(1))
+        stats["canp_tail_skipped"] = int(m_canp.group(2))
+        stats["canp_skip_pct"] = float(m_canp.group(3))
+    return stats
+
+
+def _split_think(text: str) -> tuple[str, str]:
+    if "</think>" in text:
+        head, tail = text.split("</think>", 1)
+        return tail.strip(), head.replace("<think>", "").strip()
+    return text.strip(), ""
+
+
+class Model:
+    """Thread-safe local handle to a FEQ v3.0 quantized model (text + 27L vision)."""
+
+    def __init__(
+        self,
+        weights_dir: str | Path,
+        *,
+        mode: str = "exact",
+        moe_top_k: int | None = None,
+        cache_tail_min: int | None = None,
+        cache_tail_prob: float = 0.0,
+        lru_policy: str = "lru",
+        lru_mb: int | None = None,
+        threads: int | None = None,
+        io_threads: int | None = None,
+        mtp_k: int | None = None,
+        gpu: str | None = None,
+        nvq2f68: bool | None = None,
+        rvq92: bool | None = None,
+        exact_q4: bool | None = None,
+        vq4: bool = False,
+        bits: int | None = None,
+        draft_vocab: int = 65536,
+        mtp_top_k: int = 4,
+        adaptive: bool = True,
+        auto_tune: bool = True,
+        retune: bool = False,
+    ) -> None:
+        self.weights_dir = Path(weights_dir).expanduser().resolve()
+        self.paths = resolve_paths(self.weights_dir)
+        if not (self.paths["d256"] / "dense_q4_256.bin").exists():
+            raise FileNotFoundError(
+                f"FEQ weights not found under {self.weights_dir}. "
+                f"Use Model.from_pretrained('{DEFAULT_REPO}') or pass a valid local weights_dir."
+            )
+        if lru_policy not in ("lru", "slru"):
+            raise ValueError(f"lru_policy must be 'lru' or 'slru', got {lru_policy!r}")
+
+        self.bin = ensure_built("qmxy_qwen4_256")
+        self.tok = SimpleBPE()
+        self._lock = threading.Lock()
+        self.draft_vocab = int(draft_vocab)
+        self.mtp_top_k = int(mtp_top_k)
+        self.adaptive = bool(adaptive)
+        self.lru_policy = lru_policy
+        self.cache_tail_prob = float(cache_tail_prob)
+        self._user_locked_lru = lru_mb is not None
+        self.hw_info: dict | None = None
+        self.tune_info: dict | None = None
+
+        if auto_tune:
+            info = recommend_config(self.weights_dir, retune=retune)
+            rec = info["recommended"]
+            self.hw_info = info["hw"]
+            self.tune_info = info
+            self.nvq2f68 = (not vq4 and not exact_q4 and not rvq92 and rec.get("expert_tier") == "nvq2f68") if nvq2f68 is None else nvq2f68
+            self.rvq92 = (not vq4 and not exact_q4 and not self.nvq2f68 and rec.get("expert_tier") == "rvq92") if rvq92 is None else rvq92
+            self.exact_q4 = (False if (vq4 or self.rvq92 or self.nvq2f68) else rec["exact_q4"]) if exact_q4 is None else exact_q4
+            self.bits = rec["bits"] if bits is None else bits
+            if lru_mb is None:
+                self.lru_mb = rec["lru_mb"]
+            else:
+                self.lru_mb, _ = validate_lru_cap(
+                    lru_mb, self.hw_info["total_ram_mib"], self.hw_info["avail_ram_mib"], self.hw_info.get("is_android", False)
+                )
+            self.threads = rec["threads"] if threads is None else threads
+            self.io_threads = rec["io_threads"] if io_threads is None else io_threads
+            self.mtp_k = rec["mtp_k"] if mtp_k is None else mtp_k
+            self.gpu = rec["gpu"] if gpu is None else gpu
+        else:
+            self.nvq2f68 = bool(nvq2f68)
+            self.rvq92 = bool(rvq92)
+            self.exact_q4 = bool(exact_q4)
+            self.bits = 5 if bits is None else bits
+            self.lru_mb = 1600 if lru_mb is None else lru_mb
+            self.threads = 2 if threads is None else threads
+            self.io_threads = 8 if io_threads is None else io_threads
+            self.mtp_k = 8 if mtp_k is None else mtp_k
+            self.gpu = "off" if gpu is None else gpu
+
+        self.mode = mode
+        self.set_mode(mode)
+        if moe_top_k is not None:
+            self.moe_top_k = int(moe_top_k)
+        if cache_tail_min is not None:
+            self.cache_tail_min = int(cache_tail_min)
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        repo_or_dir: str | Path = DEFAULT_REPO,
+        *,
+        weights_dir: str | Path | None = None,
+        mode: str = "exact",
+        nvq2f68: bool = True,
+        rvq92: bool = False,
+        exact_q4: bool = False,
+        download: bool = True,
+        **kwargs,
+    ) -> "Model":
+        cand = Path(repo_or_dir).expanduser()
+        if cand.exists():
+            return cls(cand, mode=mode, nvq2f68=nvq2f68 if kwargs.get("nvq2f68") is None else kwargs.pop("nvq2f68"), rvq92=rvq92, exact_q4=exact_q4, **kwargs)
+
+        if not download:
+            raise FileNotFoundError(f"Local weights path does not exist: {cand}")
+
+        try:
+            from huggingface_hub import snapshot_download
+        except ImportError as exc:
+            raise ImportError(
+                "Downloading weights from Hugging Face requires `huggingface_hub`: pip install 'feq[hub]'"
+            ) from exc
+
+        repo_id = str(repo_or_dir)
+        slug = repo_id.replace("/", "--")
+        target = Path(weights_dir).expanduser().resolve() if weights_dir else Path.home() / ".cache" / "feq" / "weights" / slug
+        target.mkdir(parents=True, exist_ok=True)
+        local_root = target.parent if target.name == "weights" else target
+        patterns = list(CORE_PATTERNS)
+        if nvq2f68:
+            patterns.append("weights/nvq2f68_experts/*")
+        if rvq92:
+            patterns.append("weights/rvq92_experts/*")
+        ignore = [] if exact_q4 else ["weights/q4_256/experts/*"]
+        snapshot_download(repo_id=repo_id, local_dir=str(local_root), allow_patterns=patterns, ignore_patterns=ignore)
+        return cls(local_root / "weights", mode=mode, nvq2f68=nvq2f68, rvq92=rvq92, exact_q4=exact_q4, **kwargs)
+
+    def set_mode(self, mode: str) -> None:
+        if mode not in MODES:
+            raise ValueError(f"Unknown mode {mode!r}; choose from {sorted(MODES)}")
+        self.mode = mode
+        self.moe_top_k, self.cache_tail_min = MODES[mode]
+
+    def _build_cmd(
+        self,
+        prompt_ids: list[int],
+        max_tokens: int,
+        image_patches: str | None = None,
+        mode_override: str | None = None,
+    ) -> list[str]:
+        if mode_override is not None:
+            if mode_override not in MODES:
+                raise ValueError(f"Unknown mode {mode_override!r}; choose from {sorted(MODES)}")
+            top_k, tail_min = MODES[mode_override]
+        else:
+            top_k, tail_min = self.moe_top_k, self.cache_tail_min
+
+        lru_mb = self.lru_mb
+        if not self._user_locked_lru and self.hw_info is not None:
+            total_m, avail_m = probe_memory_only()
+            if total_m > 0:
+                hw_now = dict(self.hw_info, total_ram_mib=total_m, avail_ram_mib=avail_m)
+                lru_mb = recommend_config(self.weights_dir, hw=hw_now, allow_bench=False)["recommended"]["lru_mb"]
+
+        cmd = [
+            str(self.bin),
+            str(self.paths["d256"]),
+            str(self.paths["da"]),
+            str(self.paths["dea"]),
+            str(self.paths["deb"]),
+            "--tokens", ",".join(str(x) for x in prompt_ids),
+            "--gen", str(max_tokens),
+            "--lru-mb", str(lru_mb),
+            "--lru-policy", str(self.lru_policy),
+            "--moe-top-k", str(top_k),
+            "--threads", str(self.threads),
+            "--io-threads", str(self.io_threads),
+            "--main-bhdr-k", "0",
+        ]
+        if tail_min > 0:
+            cmd += ["--cache-tail-min", str(tail_min)]
+            if self.cache_tail_prob > 0.0:
+                cmd += ["--cache-tail-prob", str(self.cache_tail_prob)]
+        if self.mtp_k and self.mtp_k > 1:
+            cmd += ["--mtp-dir", str(self.paths["mtp"]), "--mtp-k", str(self.mtp_k)]
+            if self.adaptive:
+                cmd += [
+                    "--bhdr-k", "0",
+                    "--draft-vocab", str(self.draft_vocab),
+                    "--mtp-top-k", str(self.mtp_top_k),
+                    "--adaptive-mtp", "--mtp-p-stop", "0.50", "--mtp-p-cum", "0.25",
+                    "--ngram-draft",
+                ]
+            else:
+                cmd += ["--bhdr-k", "8", "--mtp-top-k", str(self.mtp_top_k), "--mtp-min-margin", "1.5"]
+        if self.nvq2f68:
+            cmd += ["--nvq2f68-dir", str(self.paths["nvq2f68"])]
+        elif self.rvq92:
+            cmd += ["--rvq92-dir", str(self.paths["rvq92"])]
+        elif not self.exact_q4:
+            cmd += ["--vq4-dir", str(self.paths["vq4"]), "--vq4-bits", str(self.bits)]
+        if image_patches:
+            cmd += ["--vision-dir", str(self.paths["vis"]), "--image-patches", image_patches]
+        if self.gpu:
+            cmd += ["--gpu", str(self.gpu)]
+        return cmd
+
+    def stream(
+        self,
+        prompt: str | None = None,
+        *,
+        messages: list[dict | tuple[str, str]] | None = None,
+        system: str | None = None,
+        image: str | Path | None = None,
+        max_side: int = 224,
+        think: bool = True,
+        max_tokens: int = 512,
+        mode: str | None = None,
+        stats_out: dict | None = None,
+    ) -> Iterator[str]:
+        history: list[tuple[str, str]] = []
+        if messages is not None:
+            for msg in messages:
+                if isinstance(msg, tuple):
+                    role, content = msg
+                else:
+                    role = str(msg.get("role", "user"))
+                    content = msg.get("content", "")
+                    if isinstance(content, list):
+                        content = "\n".join(str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text")
+                if role == "system":
+                    system = str(content)
+                else:
+                    history.append((role, str(content)))
+        elif prompt is not None:
+            history.append(("user", prompt))
+        else:
+            raise ValueError("Provide either `prompt` or `messages`.")
+
+        with self._lock:
+            tf_ctx = None
+            img_patches_path: str | None = None
+            try:
+                if image is not None:
+                    tf_ctx = tempfile.NamedTemporaryFile(suffix=".q4img", delete=True)
+                    convert_image_to_patches(str(image), tf_ctx.name, max_side)
+                    img_patches_path = tf_ctx.name
+                    if history and history[-1][0] == "user" and "<|image_pad|>" not in history[-1][1]:
+                        history[-1] = ("user", f"<|vision_start|><|image_pad|><|vision_end|>\n{history[-1][1]}")
+                prompt_ids = build_prompt_ids(self.tok, history, think=think, system=system)
+                cmd = self._build_cmd(prompt_ids, max_tokens=max_tokens, image_patches=img_patches_path, mode_override=mode)
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False, bufsize=0)
+                assert proc.stdout is not None
+                buf = b""
+                in_gen = False
+                num_buf = ""
+                gen_ids: list[int] = []
+                printed_len = 0
+                tail_lines: list[str] = []
+
+                while True:
+                    chunk = proc.stdout.read(1)
+                    if not chunk:
+                        break
+                    if not in_gen:
+                        buf += chunk
+                        if buf.endswith(b"GEN_IDS: "):
+                            in_gen = True
+                            buf = b""
+                        elif chunk == b"\n":
+                            buf = b""
+                    else:
+                        ch = chunk.decode("ascii", errors="ignore")
+                        if ch.isdigit():
+                            num_buf += ch
+                        elif ch == "," or ch == "\n":
+                            if num_buf:
+                                tid = int(num_buf)
+                                num_buf = ""
+                                gen_ids.append(tid)
+                                if tid not in (IM_END, EOS_ID):
+                                    full = self.tok.decode([x for x in gen_ids if x not in (IM_END, EOS_ID)])
+                                    if len(full) > printed_len:
+                                        delta = full[printed_len:]
+                                        printed_len = len(full)
+                                        yield delta
+                            if ch == "\n":
+                                tail_lines = proc.stdout.read().decode("utf-8", errors="replace").splitlines()
+                                break
+                rc = proc.wait()
+                if rc != 0:
+                    err = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+                    raise RuntimeError(f"FEQ engine exited with code {rc}: {err}")
+                if stats_out is not None:
+                    stats_out.clear()
+                    stats_out.update(_parse_stats(tail_lines, len(prompt_ids), len(gen_ids)))
+            finally:
+                if tf_ctx is not None:
+                    tf_ctx.close()
+
+    def generate(self, prompt: str | None = None, **kwargs) -> str:
+        return "".join(self.stream(prompt, **kwargs)).strip()
+
+    def chat(
+        self,
+        messages: list[dict | tuple[str, str]],
+        *,
+        system: str | None = None,
+        think: bool = True,
+        max_tokens: int = 512,
+        image: str | Path | None = None,
+        mode: str | None = None,
+    ) -> dict:
+        stats: dict = {}
+        raw = "".join(
+            self.stream(messages=messages, system=system, think=think, max_tokens=max_tokens, image=image, mode=mode, stats_out=stats)
+        )
+        content, reasoning = _split_think(raw)
+        pt = stats.get("prompt_tokens", 0)
+        ct = stats.get("gen_tokens", 0)
+        return {
+            "content": content,
+            "reasoning": reasoning,
+            "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct},
+            "stats": stats,
+        }
+
+    def info(self) -> dict:
+        tier = "q4_256" if self.exact_q4 else ("nvq2f68" if self.nvq2f68 else ("rvq92" if self.rvq92 else f"vq4_u{self.bits}"))
+        return {
+            "weights_dir": str(self.weights_dir),
+            "binary": str(self.bin),
+            "tier": tier,
+            "mode": self.mode,
+            "moe_top_k": self.moe_top_k,
+            "cache_tail_min": self.cache_tail_min,
+            "cache_tail_prob": self.cache_tail_prob,
+            "lru_policy": self.lru_policy,
+            "lru_mb": self.lru_mb,
+            "threads": self.threads,
+            "io_threads": self.io_threads,
+            "gpu": self.gpu,
+            "mtp_k": self.mtp_k,
+            "hw": self.hw_info,
+        }
