@@ -17,7 +17,6 @@
     <img src="https://img.shields.io/badge/Peak%20Decode-6.40%20tok%2Fs%20(8%20GiB)-eab308?style=flat-square" alt="6.40 tok/s Peak" />
   </p>
   <p style="color:#9ca3af; font-size:0.9em; margin:14px 0 0 0;">
-    <a href="#our-story" style="color:#e5e7eb;">Our Story</a> ·
     <a href="#feq-v30-breakthrough" style="color:#60a5fa;">FEQ v3.0 Breakthrough</a> ·
     <a href="#choose-your-mode" style="color:#60a5fa;">Pick Your Mode</a> ·
     <a href="#quick-start" style="color:#60a5fa;">Quick Start</a> ·
@@ -31,20 +30,6 @@
 </div>
 
 <br/>
-
-<a id="our-story"></a>
-
-## Our Story — TheAiCollective.art (*Autonomous Recycled Tech*)
-
-**`DannyB-bit`** · *Just a tinkerer who loves `.art`.*
-
-It started with **Project PJ ([PodJobs.ai](https://github.com/DannyB-bit/PodJobs))** — instead of accepting corporate layoffs and cloud lock-in, we rescued the e-waste gathering dust in our closets: old Raspberry Pi boards, Helium RAK miners from the early Web3 boom, and a **2017 dual-core 8 GiB MacBook Pro**. We flashed them, sandboxed them, and turned discarded silicon into **TheAiCollective.art (*Autonomous Recycled Tech*)** — a local collective of specialized agentic AI developers with a **human in the loop as the Conductor**.
-
-> *"The impossible is just code waiting to be written, physics waiting to be rewritten, math a work in progress, and truth waiting to be discovered."*
-
-**FEQ** is the engine that lets that rescued hardware run **full, unmodified 35B–56B frontier MoE and multimodal models** — zero deleted layers, zero pruned experts, zero cloud tax.
-
----
 
 <a id="feq-v30-breakthrough"></a>
 
@@ -258,7 +243,7 @@ Framework-Engine-Quantized/
 
 ## Credits & License
 
-- **Created & maintained by:** **TheAiCollective.art** (*Autonomous Recycled Tech*) — [`github.com/DannyB-bit`](https://github.com/DannyB-bit) · [`PodJobs.ai`](https://github.com/DannyB-bit/PodJobs)
+- **Created & maintained by:** **TheAiCollective.art** (*Autonomous Recycled Tech*) — [`github.com/DannyB-bit`](https://github.com/DannyB-bit)
 - **Pre-packaged reference weights:** [`TheAiCollectiveART/Qwen4-35b-a3b-Anywhere`](https://huggingface.co/TheAiCollectiveART/Qwen4-35b-a3b-Anywhere) *(mirror: [`MOXY2027/Qwen4-35b-a3b-Anywhere`](https://huggingface.co/MOXY2027/Qwen4-35b-a3b-Anywhere))*
 - **Academic foundation cited:** B. Ebing & G. Glavaš, *"Watch Your Norms: On Test-Time Expert Reduction in Multilingual MoEs"* (EMNLP 2026, Eq. 4 `token_alpha`, arXiv:2612.13386).
 - **License:** Apache License 2.0 — see [`LICENSE`](LICENSE). (Reference base model `Qwen/Qwen4-35B-A3B` © Qwen Team / Alibaba Cloud, Apache-2.0.)
