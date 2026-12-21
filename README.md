@@ -108,8 +108,14 @@ flowchart TB
 
 ### Install as a Python Library (`pip install` & `import feq`)
 
+*Requirements: **8 GiB+ RAM**, **~40 GiB free SSD**, Python 3.9+, and a C compiler (`clang` / `gcc` / MSVC). On 16–32+ GiB PCs & GPUs, FEQ automatically pins all experts in RAM (`0` SSD reads) and races your GPU on startup!*
+
 ```bash
-pip install git+https://github.com/DannyB-bit/Framework-Engine-Quantized.git
+# 1. Install FEQ library + Hugging Face weight downloader (~5 MB)
+pip install "feq[hub] @ git+https://github.com/DannyB-bit/Framework-Engine-Quantized.git"
+
+# 2. First run auto-compiles the C11 SIMD/GPU engine, resumably downloads Qwen4-35B-A3B & auto-tunes!
+feq run "Hello! Who are you?" --mode turbo
 ```
 
 ```python
@@ -129,10 +135,11 @@ cfg = feq.autotune("./weights")
 
 **Built-in `feq` CLI:**
 ```bash
-feq chat --mode turbo          # Interactive streaming chat (+ /image, /mode exact|turbo|canp)
-feq serve --mode turbo         # OpenAI-compatible /v1/chat/completions server (Hermes / Open WebUI)
-feq tune                       # Hardware & microbenchmark report
-feq selftest                   # Zero-dependency codec roundtrip & SNR self-test
+feq download --nvq2f68 --weights-dir ./weights   # Pre-download core + FEQ-NVQ2F-68 (~37.6 GiB, resumable)
+feq chat --weights-dir ./weights --mode turbo    # Interactive streaming chat (+ /image, /mode exact|turbo|canp)
+feq serve --mode turbo --port 8080               # OpenAI-compatible /v1/chat/completions server (Hermes / Open WebUI)
+feq tune                                         # Hardware & microbenchmark report
+feq selftest                                     # Zero-dependency codec roundtrip & SNR self-test
 ```
 
 ### One-Command Launchers (No `pip` Required)
