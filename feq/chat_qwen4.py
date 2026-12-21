@@ -77,10 +77,23 @@ def stream_reply(tok: SimpleBPE, prompt_ids: list[int], args, paths: dict[str, P
         cmd += [
             "--mtp-dir", str(paths["mtp"]),
             "--mtp-k", str(args.mtp_k),
-            "--bhdr-k", "8",
-            "--mtp-top-k", "2",
-            "--mtp-min-margin", "1.5",
         ]
+        if not getattr(args, "no_adaptive", False):
+            cmd += [
+                "--bhdr-k", "0",
+                "--draft-vocab", str(args.draft_vocab),
+                "--mtp-top-k", str(args.mtp_top_k),
+                "--adaptive-mtp",
+                "--mtp-p-stop", "0.50",
+                "--mtp-p-cum", "0.25",
+                "--ngram-draft",
+            ]
+        else:
+            cmd += [
+                "--bhdr-k", "8",
+                "--mtp-top-k", str(args.mtp_top_k),
+                "--mtp-min-margin", "1.5",
+            ]
     if getattr(args, "nvq2f68", False):
         cmd += ["--nvq2f68-dir", str(paths["nvq2f68"])]
     elif getattr(args, "rvq92", False):
@@ -172,6 +185,9 @@ def main():
     ap.add_argument("--rvq92", action="store_true", default=None, help="Use RVQ92_sym10 (2.88 bpw, 13.72 dB) middle-tier experts (requires --rvq92 download)")
     ap.add_argument("--vq4", action="store_true", help="Force VQ4_256 experts even when auto-tune would pick Q4_256/RVQ92/NVQ2F-68")
     ap.add_argument("--mtp-k", type=int, default=None, help="MTP speculative draft window 1..8 (auto=8)")
+    ap.add_argument("--draft-vocab", type=int, default=65536, help="eDRAM BPE-prefix draft vocab size (0=full 248K, default 65536)")
+    ap.add_argument("--mtp-top-k", type=int, default=4, help="MTP top-k token candidates per draft step (default 4)")
+    ap.add_argument("--no-adaptive", action="store_true", help="Disable FEQ v2.0 adaptive MTP + eDRAM draft vocab + n-gram drafter")
     ap.add_argument("--threads", type=int, default=None, help="Compute threads 1..32 (auto by default)")
     ap.add_argument("--io-threads", type=int, default=None, help="NVMe I/O queue depth 1..32 (auto by default)")
     ap.add_argument("--no-think", action="store_true", help="Start with <think> disabled (faster, less accurate on logic/math)")

@@ -831,7 +831,7 @@ static void vq4_u45_2row_batch(const uint8_t *W, size_t out_rows, size_t cols, i
     if (K == 1) {
         const int8_t *x0 = xq_k[0];
         float xs[32]; int32_t xm[32];
-        for (size_t b = 0; b < n_blk; b++) { xs[b] = xsc_t8[b * 8] * lsc; xm[b] = xsum_t8[b * 8] << sh; }
+        for (size_t b = 0; b < n_blk; b++) { xs[b] = xsc_t8[b * 8]; xm[b] = xsum_t8[b * 8] << sh; }
         for (; r + 1 < out_rows; r += 2) {
             const uint8_t *r0 = W + r * rb, *r1 = r0 + rb;
             float ac0 = 0.0f, ac1 = 0.0f;
@@ -849,8 +849,8 @@ static void vq4_u45_2row_batch(const uint8_t *W, size_t out_rows, size_t cols, i
                     a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(s0, ones));
                     a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(s1, ones));
                 }
-                ac0 += _cvtsh_ss(*(const uint16_t *)(c0 + 64)) * xs[b] * (float)(hsum_epi32_256(a0) - xm[b]);
-                ac1 += _cvtsh_ss(*(const uint16_t *)(c1 + 64)) * xs[b] * (float)(hsum_epi32_256(a1) - xm[b]);
+                ac0 = fmaf((_cvtsh_ss(*(const uint16_t *)(c0 + 64)) * lsc) * xs[b], (float)(hsum_epi32_256(a0) - xm[b]), ac0);
+                ac1 = fmaf((_cvtsh_ss(*(const uint16_t *)(c1 + 64)) * lsc) * xs[b], (float)(hsum_epi32_256(a1) - xm[b]), ac1);
             }
             y_k[0][r] = ac0; y_k[0][r + 1] = ac1;
         }
@@ -864,7 +864,7 @@ static void vq4_u45_2row_batch(const uint8_t *W, size_t out_rows, size_t cols, i
                     for (int j = 0; j < g_len; j++) { int k = gr * g_len + j; s0 = _mm256_add_epi16(s0, _mm256_maddubs_epi16(vq4_load_w8(c0 + k * 8), _mm256_loadu_si256((const __m256i *)(x0 + b * 256 + k * 32)))); }
                     a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(s0, ones));
                 }
-                ac0 += _cvtsh_ss(*(const uint16_t *)(c0 + 64)) * xs[b] * (float)(hsum_epi32_256(a0) - xm[b]);
+                ac0 = fmaf((_cvtsh_ss(*(const uint16_t *)(c0 + 64)) * lsc) * xs[b], (float)(hsum_epi32_256(a0) - xm[b]), ac0);
             }
             y_k[0][r] = ac0;
         }
@@ -989,7 +989,7 @@ void qmxy_vq4_u32_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K
     if (K == 1) {
         const int8_t *xq0 = xq_k[0];
         float xs[32]; int32_t xm[32];
-        for (size_t b = 0; b < n_blk; b++) { xs[b] = xsc_t8[b * 8] * lsc; xm[b] = xsum_t8[b * 8] * 64; }
+        for (size_t b = 0; b < n_blk; b++) { xs[b] = xsc_t8[b * 8]; xm[b] = xsum_t8[b * 8] * 64; }
         for (size_t r = 0; r < out_rows; r++) {
             const uint8_t *row = W + r * rb;
             float acc = 0.0f;
@@ -1003,7 +1003,7 @@ void qmxy_vq4_u32_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K
                         (int)g_vq4_u32[p[3]], (int)g_vq4_u32[p[2]], (int)g_vq4_u32[p[1]], (int)g_vq4_u32[p[0]]);
                     s0 = _mm256_add_epi32(s0, _mm256_madd_epi16(_mm256_maddubs_epi16(wu, _mm256_loadu_si256((const __m256i *)(xq0 + b * 256 + k * 32))), ones));
                 }
-                acc += _cvtsh_ss(*(const uint16_t *)(cd + 64)) * xs[b] * (float)(hsum_epi32_256(s0) - xm[b]);
+                acc = fmaf((_cvtsh_ss(*(const uint16_t *)(cd + 64)) * lsc) * xs[b], (float)(hsum_epi32_256(s0) - xm[b]), acc);
             }
             y_k[0][r] = acc;
         }
@@ -1117,14 +1117,14 @@ void qmxy_nvq2f68_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K
     if (K == 1) {
         const int8_t *xq0 = xq_k[0];
         float xs[32]; int32_t xm[32];
-        for (size_t b = 0; b < n_blk; b++) { xs[b] = xsc_t8[b * 8] * lsc; xm[b] = xsum_t8[b * 8] << 5; }
+        for (size_t b = 0; b < n_blk; b++) { xs[b] = xsc_t8[b * 8]; xm[b] = xsum_t8[b * 8] << 5; }
         for (; r + 1 < out_rows; r += 2) {
             const uint8_t *ra = W + r * rb, *rb_p = ra + rb;
             float acca = 0.0f, accb = 0.0f;
             for (size_t b = 0; b < n_blk; b++) {
                 const uint8_t *pa = ra + b * QMXY_NVQ2F68_BYTES, *pb = rb_p + b * QMXY_NVQ2F68_BYTES;
-                float sa = _cvtsh_ss(*(const uint16_t *)pa) * xs[b];
-                float sb = _cvtsh_ss(*(const uint16_t *)pb) * xs[b];
+                float sa = (_cvtsh_ss(*(const uint16_t *)pa) * lsc) * xs[b];
+                float sb = (_cvtsh_ss(*(const uint16_t *)pb) * lsc) * xs[b];
                 uint16_t ma = *(const uint16_t *)(pa + 2), mb = *(const uint16_t *)(pb + 2);
                 const uint8_t *ca = pa + 4, *cb = pb + 4;
                 const __m256i *xp = (const __m256i *)(xq0 + b * 256);
@@ -1144,8 +1144,8 @@ void qmxy_nvq2f68_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K
                     aa = _mm256_add_epi32(aa, _mm256_madd_epi16(_mm256_add_epi16(pa0, pa1), ones));
                     ab = _mm256_add_epi32(ab, _mm256_madd_epi16(_mm256_add_epi16(pb0, pb1), ones));
                 }
-                acca += sa * (float)(hsum_epi32_256(aa) - xm[b]);
-                accb += sb * (float)(hsum_epi32_256(ab) - xm[b]);
+                acca = fmaf(sa, (float)(hsum_epi32_256(aa) - xm[b]), acca);
+                accb = fmaf(sb, (float)(hsum_epi32_256(ab) - xm[b]), accb);
             }
             y_k[0][r] = acca; y_k[0][r + 1] = accb;
         }
@@ -1165,7 +1165,7 @@ void qmxy_nvq2f68_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K
                     __m256i pa1 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(g_nvq2f68_w1[ia], idxa), _mm256_loadu_si256(xp + g * 2 + 1));
                     aa = _mm256_add_epi32(aa, _mm256_madd_epi16(_mm256_add_epi16(pa0, pa1), ones));
                 }
-                acca += _cvtsh_ss(*(const uint16_t *)pa) * xs[b] * (float)(hsum_epi32_256(aa) - xm[b]);
+                acca = fmaf((_cvtsh_ss(*(const uint16_t *)pa) * lsc) * xs[b], (float)(hsum_epi32_256(aa) - xm[b]), acca);
             }
             y_k[0][r] = acca;
         }
@@ -1463,15 +1463,13 @@ static void f16_slice_fn(int tid, int nt, void *v) {
     size_t r1 = r0 + ch; if (r1 > c->rows) r1 = c->rows;
     for (size_t r = r0; r < r1; r++) {
         const uint16_t *wr = c->W + r * c->cols;
-        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        __m256 a0 = _mm256_setzero_ps();
         size_t j = 0;
-        for (; j + 16 <= c->cols; j += 16) {
-            acc0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(wr + j))),
-                                   _mm256_loadu_ps(c->x + j), acc0);
-            acc1 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(wr + j + 8))),
-                                   _mm256_loadu_ps(c->x + j + 8), acc1);
+        for (; j + 8 <= c->cols; j += 8) {
+            a0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(wr + j))),
+                                 _mm256_loadu_ps(c->x + j), a0);
         }
-        float s = hsum_ps_256(_mm256_add_ps(acc0, acc1));
+        float s = hsum_ps_256(a0);
         for (; j < c->cols; j++) s += _cvtsh_ss(wr[j]) * c->x[j];
         c->y[r] = s;
     }
@@ -1681,6 +1679,7 @@ void qmxy_rvq92_sym10_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, i
 typedef struct {
     int layer;
     int expert_id;
+    uint8_t use_count; // SLRU: 0 = speculative/prefetch probation, 1 = real miss probation, >=2 = protected
     uint64_t last_use;
     uint8_t *buf;
 } lru_slot_t;
@@ -1692,6 +1691,7 @@ struct qmxy_expert_lru {
     size_t dn_bytes;
     size_t pair_bytes;
     int single_file;
+    int use_slru;
     int n_slots;
     qmxy_fd_t *fd_gu;
     qmxy_fd_t *fd_dn;
@@ -1725,6 +1725,7 @@ qmxy_expert_lru_t *qmxy_lru_create(const char *experts_dir, int n_layers, int n_
     lru->gu_bytes = gu_bytes;
     lru->dn_bytes = dn_bytes;
     lru->pair_bytes = pair_bytes;
+    lru->use_slru = 1;
     lru->n_slots = n_slots;
     lru->fd_gu = malloc((size_t)n_layers * sizeof(qmxy_fd_t));
     lru->fd_dn = malloc((size_t)n_layers * sizeof(qmxy_fd_t));
@@ -1756,6 +1757,15 @@ int qmxy_lru_slot_count(const qmxy_expert_lru_t *lru) {
     return lru ? lru->n_slots : 0;
 }
 
+int qmxy_lru_is_cached(const qmxy_expert_lru_t *lru, int layer, int expert_id) {
+    if (!lru || layer < 0 || layer >= lru->n_layers || expert_id < 0 || expert_id >= lru->n_experts) return 0;
+    return lru->map[layer * lru->n_experts + expert_id] >= 0;
+}
+
+void qmxy_lru_set_policy(qmxy_expert_lru_t *lru, int use_slru) {
+    if (lru) lru->use_slru = use_slru ? 1 : 0;
+}
+
 qmxy_expert_lru_t *qmxy_lru_create_single(const char *dir, const char *fmt, int n_layers, int n_experts,
                                           size_t gu_bytes, size_t dn_bytes, size_t max_ram_bytes) {
     size_t pair_bytes = gu_bytes + dn_bytes;
@@ -1769,6 +1779,7 @@ qmxy_expert_lru_t *qmxy_lru_create_single(const char *dir, const char *fmt, int 
     lru->dn_bytes = dn_bytes;
     lru->pair_bytes = pair_bytes;
     lru->single_file = 1;
+    lru->use_slru = 1;
     lru->n_slots = n_slots;
     lru->fd_gu = malloc((size_t)n_layers * sizeof(qmxy_fd_t));
     lru->fd_dn = malloc((size_t)n_layers * sizeof(qmxy_fd_t));
@@ -1823,7 +1834,7 @@ int qmxy_lru_get_pair(qmxy_expert_lru_t *lru, int layer, int expert_id,
 // ---- Dedicated blocking I/O pool (0% spin overhead, QD=8..16 split GU/DN pread!) ----
 
 #define IO_MAX_WORKERS 32
-#define IO_MAX_REQS    64
+#define IO_MAX_REQS    128
 
 typedef struct {
     qmxy_fd_t fd;
@@ -1848,7 +1859,7 @@ typedef struct {
     _Atomic int     next_req;
     _Atomic int     done_reqs;
     _Atomic int     workers_done;
-    _Atomic int     item_ready[32];
+    _Atomic int     item_ready[64];
     _Atomic int     err;
     int             in_flight;
 } io_pool_t;
@@ -1907,16 +1918,17 @@ static void io_pool_ensure_init(void) {
     }
 }
 
-int qmxy_lru_begin_batch(qmxy_expert_lru_t *lru, int layer, const int *expert_ids, int k,
-                         const uint8_t **gu_out, const uint8_t **dn_out,
-                         int is_hit_out[32], int io_threads) {
-    if (layer < 0 || layer >= lru->n_layers || k > 32) return -1;
+int qmxy_lru_begin_batch_ex(qmxy_expert_lru_t *lru, int layer, const int *expert_ids,
+                            const uint8_t *probation, int k,
+                            const uint8_t **gu_out, const uint8_t **dn_out,
+                            int *is_hit_out, int io_threads) {
+    if (layer < 0 || layer >= lru->n_layers || k > 64) return -1;
     if (!qmxy_fd_valid(lru->fd_gu[layer]) || !qmxy_fd_valid(lru->fd_dn[layer])) return -2;
     if (g_iop.in_flight) return -5;
 
-    int pinned_slots[32];
+    int pinned_slots[64];
     int n_pin = 0;
-    int need_miss[32];
+    int need_miss[64];
     int n_miss = 0;
 
     // 1. Resolve hits first and pin their slots so sibling misses NEVER evict them!
@@ -1927,6 +1939,11 @@ int qmxy_lru_begin_batch(qmxy_expert_lru_t *lru, int layer, const int *expert_id
         if (slot >= 0) {
             lru->hits++;
             lru->slots[slot].last_use = lru->clock;
+            if (!probation || !probation[i]) {
+                if (lru->slots[slot].use_count < 255) lru->slots[slot].use_count++;
+            } else if (lru->slots[slot].use_count == 0) {
+                lru->slots[slot].use_count = 1;
+            }
             pinned_slots[n_pin++] = slot;
             gu_out[i] = lru->slots[slot].buf;
             dn_out[i] = lru->slots[slot].buf + lru->gu_bytes;
@@ -1944,21 +1961,46 @@ int qmxy_lru_begin_batch(qmxy_expert_lru_t *lru, int layer, const int *expert_id
         return 0;
     }
 
-    // 2. Assign LRU victims (skipping pinned slots!) and build split GU + DN request list
+    // 2. Assign victims (SLRU protects working set from speculative/prefetch pollution!)
     int nr = 0;
-    int miss_eids[32];
-    uint8_t *miss_bufs[32];
+    int miss_eids[64];
+    uint8_t *miss_bufs[64];
+    const int prot_cap = (lru->n_slots * 3) / 4;
     for (int m = 0; m < n_miss; m++) {
         int i = need_miss[m];
         int eid = expert_ids[i];
         int victim = -1;
-        uint64_t oldest = UINT64_MAX;
-        for (int s = 0; s < lru->n_slots; s++) {
-            int skip = 0;
-            for (int p = 0; p < n_pin; p++) if (pinned_slots[p] == s) { skip = 1; break; }
-            if (skip) continue;
-            if (lru->slots[s].layer < 0) { victim = s; break; }
-            if (lru->slots[s].last_use < oldest) { oldest = lru->slots[s].last_use; victim = s; }
+        if (!lru->use_slru) {
+            uint64_t oldest = UINT64_MAX;
+            for (int s = 0; s < lru->n_slots; s++) {
+                int skip = 0;
+                for (int p = 0; p < n_pin; p++) if (pinned_slots[p] == s) { skip = 1; break; }
+                if (skip) continue;
+                if (lru->slots[s].layer < 0) { victim = s; break; }
+                if (lru->slots[s].last_use < oldest) { oldest = lru->slots[s].last_use; victim = s; }
+            }
+        } else {
+            int v0 = -1, v1 = -1, v2 = -1, n_prot = 0;
+            uint64_t o0 = UINT64_MAX, o1 = UINT64_MAX, o2 = UINT64_MAX;
+            for (int s = 0; s < lru->n_slots; s++) {
+                if (lru->slots[s].layer >= 0 && lru->slots[s].use_count >= 2) n_prot++;
+                int skip = 0;
+                for (int p = 0; p < n_pin; p++) if (pinned_slots[p] == s) { skip = 1; break; }
+                if (skip) continue;
+                if (lru->slots[s].layer < 0) { victim = s; break; }
+                uint8_t uc = lru->slots[s].use_count;
+                uint64_t lu = lru->slots[s].last_use;
+                if (uc == 0) { if (lu < o0) { o0 = lu; v0 = s; } }
+                else if (uc == 1) { if (lu < o1) { o1 = lu; v1 = s; } }
+                else { if (lu < o2) { o2 = lu; v2 = s; } }
+            }
+            if (victim < 0) {
+                if (n_prot <= prot_cap && (v0 >= 0 || v1 >= 0)) {
+                    victim = (v0 >= 0) ? v0 : v1;
+                } else {
+                    victim = (v2 >= 0) ? v2 : ((v0 >= 0) ? v0 : v1);
+                }
+            }
         }
         if (victim < 0) return -3;
         if (lru->slots[victim].layer >= 0) {
@@ -1966,6 +2008,7 @@ int qmxy_lru_begin_batch(qmxy_expert_lru_t *lru, int layer, const int *expert_id
         }
         lru->slots[victim].layer = layer;
         lru->slots[victim].expert_id = eid;
+        lru->slots[victim].use_count = (probation && probation[i]) ? 0 : 1;
         lru->slots[victim].last_use = ++lru->clock;
         lru->map[layer * lru->n_experts + eid] = victim;
         pinned_slots[n_pin++] = victim;
@@ -1978,7 +2021,7 @@ int qmxy_lru_begin_batch(qmxy_expert_lru_t *lru, int layer, const int *expert_id
         lru->bytes_read += lru->pair_bytes;
     }
 
-    // Single-file contiguous GU+DN (VQ4_256): ONE single pread() per expert miss!
+    // Single-file contiguous GU+DN: ONE single pread() per expert miss!
     for (int m = 0; m < n_miss; m++) {
         int i = need_miss[m];
         int eid = miss_eids[m];
@@ -2013,6 +2056,12 @@ int qmxy_lru_begin_batch(qmxy_expert_lru_t *lru, int layer, const int *expert_id
     qmxy_cond_broadcast(&g_iop.cv_go);
     qmxy_mutex_unlock(&g_iop.mu);
     return 0;
+}
+
+int qmxy_lru_begin_batch(qmxy_expert_lru_t *lru, int layer, const int *expert_ids, int k,
+                         const uint8_t **gu_out, const uint8_t **dn_out,
+                         int is_hit_out[32], int io_threads) {
+    return qmxy_lru_begin_batch_ex(lru, layer, expert_ids, NULL, k, gu_out, dn_out, is_hit_out, io_threads);
 }
 
 int qmxy_lru_is_ready(int i) {

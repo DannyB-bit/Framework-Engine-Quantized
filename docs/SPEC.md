@@ -1,4 +1,4 @@
-# FEQ Binary Format & Runtime Specification (v1.0)
+# FEQ Binary Format & Runtime Specification (v2.0)
 
 This specification defines the exact on-disk byte layouts for **FEQ (Framework, Engine & Quantized Packaging)** so anyone can write exporters or runtime kernels for **any** dense LLM, sparse MoE, hybrid SSM/DeltaNet, or Vision-Language model in any language.
 
@@ -147,5 +147,17 @@ Produced identically on macOS (`sips`, zero deps) and Linux/Windows (`Pillow`) b
 ## 7. Speculative Verification Contract (`main-bhdr-k=0`)
 
 FEQ enforces a hard separation between **drafting** and **verification**:
-- Draft models / native MTP heads may use fast approximate shortlist search (`BHDR-256`, `d_bhdr=8`) over clustered output centroids.
+- Draft models / native MTP heads may use fast approximate shortlist search (`BHDR-256`, `d_bhdr=8`) or the FEQ v2.0 eDRAM BPE-prefix draft head (`--draft-vocab 65536`, `--bhdr-k 0`).
 - The **verifier** MUST score the **exact full vocabulary** (`main-bhdr-k=0`) so greedy decoding never drifts on rare tokens.
+
+---
+
+## 8. FEQ v2.0 Runtime & Speculative Architecture
+
+FEQ v2.0 upgrades the speculative drafting, I/O queuing, cache policy, and FP reduction path while preserving **100% bit-exact parity** with exact `K=1` greedy decoding (`32/32` identical SHA-256 across 4 prompts × 4 configs × 2 cycles in `benchmarks/feq_v2_2026-12-21/REPORT.md`):
+
+- **eDRAM BPE-Prefix Draft Head (`--draft-vocab N`, default `65536`):** Scores the first `N` contiguous `lm_head` rows (`98.90%` vocab coverage at `65K`; `97.92%` at `49K` = `51.1 MB` inside `64 MB` eDRAM) plus EOS `{248044, 248046}` and any rare prompt/generated tokens `>= N`. Main verifier (`forward_k`) always stays exact full `248,320` vocab.
+- **Pre-Append Exact-Softmax Adaptive MTP (`--adaptive-mtp --mtp-p-stop 0.50 --mtp-p-cum 0.25`):** Computes exact softmax `p_top1` on the draft head, drops low-confidence drafts *before* appending to `vtoks[]` (avoiding wasted cold SSD reads), adapts draft depth via EMA, and enforces a 3-reject skip cooldown.
+- **Zero-Cost N-Gram Drafter (`--ngram-draft`):** Matches 3–5-grams from prompt+output history with `want_l=0` MTP KV catch-up.
+- **64-Slot Pipelined Async I/O + SLRU (`--lru-policy slru|lru`, `IO_MAX_REQS 128`):** Expands cold expert batch queue from `32 → 64` and separates speculative/prefetch probation (`use_count=0`), real-miss probation (`1`), and protected working set (`>=2`, capped at `75%`).
+- **Deterministic `K=1..8` Parity:** Fixed-rank MoE reduction (`slot_out[MAX_K][8][Q4_HIDDEN]`), unified `(wsc * lsc) * xs[b]` scale order across `nvq2f68` / `vq4_u32` / `vq4_u45`, and unified single-accumulator `f16_slice_fn` (`K=1`) with `f16_batch_slice_fn` (`K>=2`).

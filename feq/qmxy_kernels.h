@@ -117,6 +117,8 @@ qmxy_expert_lru_t *qmxy_lru_create_single(const char *dir, const char *fmt, int 
                                           size_t gu_bytes_per_expert, size_t dn_bytes_per_expert,
                                           size_t max_ram_bytes);
 int  qmxy_lru_slot_count(const qmxy_expert_lru_t *lru);
+int  qmxy_lru_is_cached(const qmxy_expert_lru_t *lru, int layer, int expert_id);
+void qmxy_lru_set_policy(qmxy_expert_lru_t *lru, int use_slru);
 void qmxy_lru_destroy(qmxy_expert_lru_t *lru);
 // Returns 4K-aligned pointer valid until next eviction (call only single-threaded per slot fetch, or hold during layer compute)
 int qmxy_lru_get_pair(qmxy_expert_lru_t *lru, int layer, int expert_id,
@@ -124,7 +126,11 @@ int qmxy_lru_get_pair(qmxy_expert_lru_t *lru, int layer, int expert_id,
 // Fetch up to 8 experts in parallel (QD=8 concurrent pread() across 4 threads; never evicts a sibling!)
 int qmxy_lru_get_batch(qmxy_expert_lru_t *lru, int layer, const int *expert_ids, int k,
                        const uint8_t **gu_out, const uint8_t **dn_out, int num_threads);
-// Async split GU/DN QD=8..16 I/O pool (overlaps shared_expert + hit experts with NVMe DMA!)
+// Async split GU/DN QD=8..32 I/O pool (overlaps shared_expert + hit experts with NVMe DMA; up to 64 experts!)
+int qmxy_lru_begin_batch_ex(qmxy_expert_lru_t *lru, int layer, const int *expert_ids,
+                            const uint8_t *probation, int k,
+                            const uint8_t **gu_out, const uint8_t **dn_out,
+                            int *is_hit_out, int io_threads);
 int qmxy_lru_begin_batch(qmxy_expert_lru_t *lru, int layer, const int *expert_ids, int k,
                          const uint8_t **gu_out, const uint8_t **dn_out,
                          int is_hit_out[32], int io_threads);

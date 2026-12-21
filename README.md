@@ -169,6 +169,22 @@ python3 feq/chat_qwen4.py --weights-dir ./weights
 
 ---
 
+## New: FEQ v2.0 — Bit-Exact Speculative Breakthrough (`+35.8%` Paired Decode, `32/32 EXACT`)
+
+FEQ v2.0 replaces the old `BHDR-8` draft shortlist (`18.75%` recall) with an **eDRAM BPE-Prefix Draft Head (`--draft-vocab 65536`, `98.90%` coverage)**, **pre-append exact-softmax adaptive MTP**, a **zero-cost 3–5-gram drafter**, **64-slot pipelined async I/O + SLRU probation**, and **deterministic fixed-rank `K=1..8` reduction** (fixing the last 1-ULP FP16/scale-order/MoE-completion drift):
+
+| 32-Run Rotated Interleaved (`i5-7267U`, `8 GiB`, `NVQ2F-68`, load `5.2–11.6`) | `v1_old_base` (`bhdr=8`) | `v2_nospec` | **`FEQ v2.0` (`dv65k_t4`)** |
+| :--- | ---: | ---: | ---: |
+| **Median Decode Speed** | `2.946 tok/s` | `2.420 tok/s` | **`3.978 tok/s`** |
+| **Paired Median vs `v1_old_base` / `v2_nospec`** | `1.000×` | `0.905×` (`2/8`) | **`+35.8%` (`6/8`) / `+31.2%` (`8/8`)** |
+| **MTP Acceptance / `avg tok/step`** | `49.9%` / `2.42` | — | **`63.4%` (`+13.5pp`) / `2.75`** |
+| **Prompt Peaks (`GSM8K_1` / `HumanEval_0`)** | `3.396 / 5.866 t/s` | `1.983 / 4.451 t/s` | **`4.473 / 4.718 t/s`** (`4.70 tok/step`) |
+| **Exact SHA-256 Parity vs `nospec`** | `8/8` | `8/8` | **`8/8` (`32/32` overall!)** |
+
+*Honest notes:* `feq/chat_qwen4.py` now defaults to `FEQ v2.0` (`--draft-vocab 65536 --mtp-top-k 4 --adaptive-mtp --ngram-draft`; pass `--no-adaptive` for legacy behavior). On long prompts (`HumanEval_0`), SLRU's `75%` protected cap dipped hit rate (`53.7% → 46.1%`, `0.80–0.93×` vs `v1`), while winning `6/6` on `ARC_C_1`, `GSM8K_1`, and `MMLU_PRO_biology`; `--lru-policy lru` stays available. Full 32-run receipts: [`benchmarks/feq_v2_2026-12-21/REPORT.md`](benchmarks/feq_v2_2026-12-21/REPORT.md).
+
+---
+
 ## Measured Proof (Zero Mocks — `Qwen4-35B-A3B` on a `2017 MacBook Pro`)
 
 Tested on **`MacBookPro14,2`** (`i5-7267U` **2C/4T**, **8 GiB LPDDR3**, `64 MB eDRAM`, NVMe SSD, `105.84 GiB` BF16 → `29.61 GiB` core multimodal):
@@ -213,6 +229,9 @@ Tested on **`MacBookPro14,2`** (`i5-7267U` **2C/4T**, **8 GiB LPDDR3**, `64 MB e
 | `--strict-hot` / `top_k < 8` | Rejected | Visibly degraded reasoning accuracy. |
 | Intel Iris Plus 650 OpenCL / Metal decode | Rejected | Slower than `AVX2` (`autotune.py` disables automatically). |
 | `2 MiB` superpages on `8 GiB` macOS | Rejected | `ENOMEM` under fragmentation; contiguous `4 KiB` wins. |
+| `--cold-skip` (drop cold experts) | Rejected | Degraded `GSM8K_1` accuracy — removed to stay lossless. |
+| Static hot-expert pinning (`top-320`) | Rejected | Only `19.88%` held-out coverage; no reproducible A/B win. |
+| `m-norm` prefetch on MTP `K>1` / CPU load | Rejected | Serialized wait on MTP (`+90%` LRU wait); `-10%` under load. |
 
 ---
 

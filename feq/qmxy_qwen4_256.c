@@ -240,8 +240,11 @@ typedef struct {
     const uint8_t  *p_lm_head;
 
     int num_threads, io_threads;
-    int prefetch_k, pref_active, pref_layer, pref_n, pref_ids[32];
+    int prefetch_k, pref_mnorm, pref_active, pref_layer, pref_n, pref_ids[64];
     uint64_t pref_issued, pref_hits, pref_actual_cold;
+    int lru_slru;
+    int draft_vocab;
+    int draft_extra[128], draft_extra_n;
     // Multimodal vision state (vision weights freed BEFORE LLM starts; only [img_n, 2048] floats kept!)
     float *img_embeds;
     int img_n, img_gh, img_gw, img_cursor, rope_delta;
@@ -416,20 +419,46 @@ static void bhdr_q256_scan(int tid, int nt, void *v) {
 }
 
 static int bhdr_lm_head_q256(const eng_t *e, const float *final_h, const float *final_rot_in,
-                             int bhdr_k, float *top1_out, float *margin_out) {
+                             int bhdr_k, int vocab_cap, float *top1_out, float *margin_out, float *prob_out) {
     const mtp_ctx_t *m = &e->mtp;
     if (bhdr_k <= 0 || !m->bhdr_c) {
         static float logits[Q4_VOCAB];
+        size_t n_scan = (vocab_cap > 0 && vocab_cap < Q4_VOCAB) ? (size_t)vocab_cap : (size_t)Q4_VOCAB;
         const float *xk1[1] = { final_rot_in }; float *yk1[1] = { logits };
-        if (qmxy_gpu_q4_256_batch(e->p_lm_head, Q4_VOCAB, Q4_HIDDEN, 1, xk1, yk1) != 0)
-            qmxy_q4_256_matvec_mt(e->p_lm_head, Q4_VOCAB, Q4_HIDDEN, final_rot_in, logits, e->num_threads);
+        if (n_scan == Q4_VOCAB && qmxy_gpu_q4_256_batch(e->p_lm_head, Q4_VOCAB, Q4_HIDDEN, 1, xk1, yk1) == 0) {
+            // GPU computed full vocab
+        } else {
+            qmxy_q4_256_matvec_mt(e->p_lm_head, n_scan, Q4_HIDDEN, final_rot_in, logits, e->num_threads);
+        }
         int bi = 0; float bv = logits[0], bv2 = -1e30f;
-        for (int i = 1; i < Q4_VOCAB; i++) {
-            if (logits[i] > bv) { bv2 = bv; bv = logits[i]; bi = i; }
+        for (size_t i = 1; i < n_scan; i++) {
+            if (logits[i] > bv) { bv2 = bv; bv = logits[i]; bi = (int)i; }
             else if (logits[i] > bv2) bv2 = logits[i];
+        }
+        // When using eDRAM BPE-prefix draft vocab (< Q4_VOCAB), also score EOS + rare prompt/history tokens!
+        float ex_val[128]; int ex_n = 0;
+        if (n_scan < Q4_VOCAB && e->draft_extra_n > 0) {
+            QMXY_ALIGN(32) int8_t xq[Q4_HIDDEN]; QMXY_ALIGN(32) float xsc[8]; QMXY_ALIGN(32) int32_t xsum[8];
+            qmxy_quantize_x_q4_256(final_rot_in, Q4_HIDDEN, xq, xsc, xsum);
+            const size_t rb = (Q4_HIDDEN / 256) * QMXY_Q4_256_BYTES;
+            for (int k = 0; k < e->draft_extra_n; k++) {
+                int tid = e->draft_extra[k];
+                if (tid < (int)n_scan || tid >= Q4_VOCAB) continue;
+                float v = qmxy_q4_256_dot_row(e->p_lm_head + (size_t)tid * rb, Q4_HIDDEN, xq, xsc, xsum);
+                ex_val[ex_n++] = v;
+                if (v > bv) { bv2 = bv; bv = v; bi = tid; }
+                else if (v > bv2) bv2 = v;
+            }
         }
         if (top1_out) *top1_out = bv;
         if (margin_out) *margin_out = bv - bv2;
+        if (prob_out) {
+            double z = 0.0;
+            float cut = bv - 14.0f;
+            for (size_t i = 0; i < n_scan; i++) if (logits[i] > cut) z += (double)expf(logits[i] - bv);
+            for (int k = 0; k < ex_n; k++) if (ex_val[k] > cut) z += (double)expf(ex_val[k] - bv);
+            *prob_out = (z > 0.0) ? (float)(1.0 / z) : 0.0f;
+        }
         return bi;
     }
     static float cscores[256];
@@ -452,6 +481,7 @@ static int bhdr_lm_head_q256(const eng_t *e, const float *final_h, const float *
     }
     if (top1_out) *top1_out = bv;
     if (margin_out) *margin_out = bv - bv2;
+    if (prob_out) *prob_out = qmxy_sigmoid(bv - bv2);
     return bi;
 }
 
@@ -654,11 +684,11 @@ typedef struct {
     int n_tasks;
     uint8_t exp_mode[64];
     const uint8_t *gu[64], *dn[64];
-    int nu[64], tk[64][MAX_K];
+    int nu[64], tk[64][MAX_K], rk[64][MAX_K];
     float tw[64][MAX_K];
     int8_t (*xq)[8192]; float (*xsc)[32]; int32_t (*xsum)[32];
     float (*xrot)[8192];
-    float acc[32][MAX_K][Q4_HIDDEN];
+    float (*slot_out)[8][Q4_HIDDEN]; // Deterministic per-(token, router_rank) output slot!
 } moe_b256_ctx_t;
 
 static void moe_b256_worker(int tid, int nt, void *v) {
@@ -715,21 +745,26 @@ static void moe_b256_worker(int tid, int nt, void *v) {
             qmxy_q4_256_matvec_batch_1t(mb->dn[u], Q4_HIDDEN, 512, nu, d_xqk, d_xsc_t8, d_xsum_t8, dn_p);
         }
         for (int m = 0; m < nu; m++) {
-            int t = mb->tk[u][m]; float rw = mb->tw[u][m];
-            for (int i = 0; i < Q4_HIDDEN; i++) mb->acc[tid][t][i] += rw * dno[m][i];
+            int t = mb->tk[u][m], rk = mb->rk[u][m];
+            float rw = mb->tw[u][m];
+            float *dst = mb->slot_out[t][rk];
+            for (int i = 0; i < Q4_HIDDEN; i++) dst[i] = rw * dno[m][i];
         }
     }
 }
 
-static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][Q4_HIDDEN]) {
+static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][Q4_HIDDEN], int has_spec_tokens) {
     static float rot[MAX_K][8192], sg[MAX_K][512], su[MAX_K][512], shg[MAX_K][1], sho[MAX_K][Q4_HIDDEN], rlogits_k[MAX_K][256];
+    static float slot_out[MAX_K][8][Q4_HIDDEN];
     static QMXY_ALIGN(32) int8_t xq[MAX_K][8192];
     static QMXY_ALIGN(32) float xsc_t8[32 * 8];
     static QMXY_ALIGN(32) int32_t xsum_t8[32 * 8];
     const int8_t *xqk[MAX_K]; float *s_all[3 * MAX_K], *sho_p[MAX_K];
     const float *rt_xp[MAX_K]; float *rt_yp[MAX_K];
-    int top_i[MAX_K][8]; float top_w[MAX_K][8];
+    int top_i[MAX_K][8], top_cnt[MAX_K];
+    float top_w[MAX_K][8];
     int u_ids[64], n_u = 0;
+    uint8_t u_real[64] = {0}; // 1 if used by real/guaranteed token (t==0 or non-spec batch)
 
     static QMXY_ALIGN(32) float exp_rot[MAX_K][8192];
     static QMXY_ALIGN(32) int8_t rxq[MAX_K][8192];
@@ -746,6 +781,15 @@ static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][
         rt_xp[t] = x[t]; rt_yp[t] = rlogits_k[t];
     }
     qmxy_f16_matvec_batch_mt(e->p_rt[l], 256, Q4_HIDDEN, K, rt_xp, rt_yp, e->num_threads);
+
+    // Wait for any in-flight lookahead prefetch BEFORE querying cache status so prefetched slots count as hits!
+    if (e->pref_active) {
+        double tw0 = now_s();
+        if (qmxy_lru_finish_batch(e->lru) != 0) exit(18);
+        e->p_lru += now_s() - tw0;
+        e->pref_active = 0;
+    }
+
     for (int t = 0; t < K; t++) {
         float *rlogits = rlogits_k[t];
         qmxy_softmax(rlogits, 256);
@@ -755,45 +799,51 @@ static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][
             for (int i = 0; i < 256; i++) if (rlogits[i] > bv) { bv = rlogits[i]; bi = i; }
             top_i[t][k] = bi; top_w[t][k] = bv; rlogits[bi] = -1.0f; wsum += bv;
         }
+        float inv_ws = 1.0f / (wsum > 1e-12f ? wsum : 1.0f);
+        top_cnt[t] = 8;
         for (int k = 0; k < 8; k++) {
-            top_w[t][k] /= (wsum > 1e-12f ? wsum : 1.0f);
-            int found = 0; for (int u = 0; u < n_u; u++) if (u_ids[u] == top_i[t][k]) { found = 1; break; }
-            if (!found && n_u < 64) u_ids[n_u++] = top_i[t][k];
+            top_w[t][k] *= inv_ws;
+            int eid = top_i[t][k];
+            int idx = -1;
+            for (int u = 0; u < n_u; u++) if (u_ids[u] == eid) { idx = u; break; }
+            if (idx < 0 && n_u < 64) { idx = n_u; u_ids[n_u++] = eid; u_real[idx] = 0; }
+            if (idx >= 0 && (!has_spec_tokens || t == 0)) u_real[idx] = 1;
         }
     }
     e->p_rt_t += now_s() - tr0;
 
-    if (e->pref_active) {
-        double tw0 = now_s();
-        if (qmxy_lru_finish_batch(e->lru) != 0) exit(18);
-        e->p_lru += now_s() - tw0;
-        if (e->pref_layer == l) {
-            for (int u = 0; u < n_u; u++) {
-                int eid = u_ids[u];
-                if (e->cca_hot_gu[l][eid]) continue;
-                e->pref_actual_cold++;
-                for (int pi = 0; pi < e->pref_n; pi++) if (e->pref_ids[pi] == eid) { e->pref_hits++; break; }
-            }
+    if (e->prefetch_k > 0 && e->pref_layer == l && e->pref_n > 0) {
+        for (int u = 0; u < n_u; u++) {
+            int eid = u_ids[u];
+            if (e->cca_hot_gu[l][eid]) continue;
+            e->pref_actual_cold++;
+            for (int pi = 0; pi < e->pref_n; pi++) if (e->pref_ids[pi] == eid) { e->pref_hits++; break; }
         }
-        e->pref_active = 0;
+        e->pref_n = 0;
     }
 
-    // Fetch unique experts (note: qmxy_lru_begin_batch handles up to 32 per call; chunk safely if K=8 pushes n_u > 32!)
+    // Fetch up to 64 unique experts in ONE single pipelined async batch (zero overflow stall!)
     const uint8_t *gu_ptrs[64], *dn_ptrs[64];
     int is_hit[64] = {0};
     uint8_t is_cca[64] = {0};
     int cold_ids[64], cold_pos[64], n_cold = 0;
+    uint8_t cold_prob[64];
     for (int u = 0; u < n_u; u++) {
         int eid = u_ids[u];
         if (e->cca_hot_gu[l][eid]) {
             gu_ptrs[u] = e->cca_hot_gu[l][eid]; dn_ptrs[u] = e->cca_hot_dn[l][eid]; is_hit[u] = 1; is_cca[u] = 1; e->cca_hot_hits++;
-        } else { cold_pos[n_cold] = u; cold_ids[n_cold] = eid; n_cold++; e->cca_cold_hits++; }
+        } else {
+            cold_pos[n_cold] = u;
+            cold_ids[n_cold] = eid;
+            cold_prob[n_cold] = u_real[u] ? 0 : 1; // Speculative-only experts enter SLRU probation!
+            n_cold++;
+            e->cca_cold_hits++;
+        }
     }
-    int async_n = (n_cold > 32) ? 32 : n_cold;
-    const uint8_t *c_gu[32], *c_dn[32]; int c_hit[32] = {0};
-    if (async_n > 0) {
-        if (qmxy_lru_begin_batch(e->lru, l, cold_ids, async_n, c_gu, c_dn, c_hit, e->io_threads) != 0) exit(16);
-        for (int c = 0; c < async_n; c++) { int u = cold_pos[c]; gu_ptrs[u] = c_gu[c]; dn_ptrs[u] = c_dn[c]; is_hit[u] = c_hit[c]; }
+    const uint8_t *c_gu[64], *c_dn[64]; int c_hit[64] = {0};
+    if (n_cold > 0) {
+        if (qmxy_lru_begin_batch_ex(e->lru, l, cold_ids, cold_prob, n_cold, c_gu, c_dn, c_hit, e->io_threads) != 0) exit(16);
+        for (int c = 0; c < n_cold; c++) { int u = cold_pos[c]; gu_ptrs[u] = c_gu[c]; dn_ptrs[u] = c_dn[c]; is_hit[u] = c_hit[c]; }
     }
 
     // Shared expert fused batch during NVMe DMA!
@@ -807,66 +857,66 @@ static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][
     e->p_sh += now_s() - ts0;
 
     static moe_b256_ctx_t mb;
+    mb.xq = rxq; mb.xsc = rxsc; mb.xsum = rxsum; mb.xrot = (e->expert_mode == 2) ? exp_rot : NULL;
+    mb.slot_out = slot_out;
     double lru_w = 0, moe_s = 0;
-    // Phase 0: compute all RAM hits (CCA + LRU hits) while NVMe DMA runs at QD=16..32!
+    // Phase 0: compute all RAM hits (CCA + LRU hits) while NVMe DMA runs at QD=12..16!
     {
         int n_t = 0;
         for (int u = 0; u < n_u; u++) {
             if (!is_hit[u]) continue;
             int eid = u_ids[u], nu = 0;
-            for (int t = 0; t < K; t++) for (int k = 0; k < 8; k++) if (top_i[t][k] == eid) { mb.tk[n_t][nu] = t; mb.tw[n_t][nu] = top_w[t][k]; nu++; break; }
+            for (int t = 0; t < K; t++) for (int k = 0; k < top_cnt[t]; k++) if (top_i[t][k] == eid) { mb.tk[n_t][nu] = t; mb.rk[n_t][nu] = k; mb.tw[n_t][nu] = top_w[t][k]; nu++; break; }
             mb.gu[n_t] = gu_ptrs[u]; mb.dn[n_t] = dn_ptrs[u]; mb.nu[n_t] = nu;
             mb.exp_mode[n_t] = is_cca[u] ? 0 : (uint8_t)e->expert_mode;
             n_t++;
         }
         if (n_t > 0) {
             double tc0 = now_s();
-            mb.n_tasks = n_t; mb.xq = rxq; mb.xsc = rxsc; mb.xsum = rxsum; mb.xrot = (e->expert_mode == 2) ? exp_rot : NULL;
+            mb.n_tasks = n_t;
             int wnt = (n_t < e->num_threads) ? n_t : e->num_threads;
-            for (int tid = 0; tid < wnt; tid++) memset(mb.acc[tid], 0, (size_t)K * Q4_HIDDEN * sizeof(float));
             qmxy_parallel_run(wnt, moe_b256_worker, &mb);
-            for (int tid = 0; tid < wnt; tid++) for (int t = 0; t < K; t++) for (int i = 0; i < Q4_HIDDEN; i++) out[t][i] += mb.acc[tid][t][i];
             moe_s += now_s() - tc0;
         }
     }
     // Phase 1: pipelined miss draining — compute ready experts immediately while tail NVMe reads continue!
-    if (async_n > 0) {
-        uint8_t done_c[32] = {0};
+    if (n_cold > 0) {
+        uint8_t done_c[64] = {0};
         int rem_m = 0;
-        for (int idx = 0; idx < async_n; idx++) if (!is_hit[cold_pos[idx]]) rem_m++;
+        for (int idx = 0; idx < n_cold; idx++) if (!is_hit[cold_pos[idx]]) rem_m++;
         while (rem_m > 0) {
             int n_t = 0;
-            for (int idx = 0; idx < async_n; idx++) {
+            for (int idx = 0; idx < n_cold; idx++) {
                 int u = cold_pos[idx];
                 if (is_hit[u] || done_c[idx]) continue;
                 if (qmxy_lru_is_ready(idx)) {
                     done_c[idx] = 1; rem_m--;
                     int eid = u_ids[u], nu = 0;
-                    for (int t = 0; t < K; t++) for (int k = 0; k < 8; k++) if (top_i[t][k] == eid) { mb.tk[n_t][nu] = t; mb.tw[n_t][nu] = top_w[t][k]; nu++; break; }
+                    for (int t = 0; t < K; t++) for (int k = 0; k < top_cnt[t]; k++) if (top_i[t][k] == eid) { mb.tk[n_t][nu] = t; mb.rk[n_t][nu] = k; mb.tw[n_t][nu] = top_w[t][k]; nu++; break; }
                     mb.gu[n_t] = gu_ptrs[u]; mb.dn[n_t] = dn_ptrs[u]; mb.nu[n_t] = nu;
                     mb.exp_mode[n_t] = (uint8_t)e->expert_mode;
                     n_t++;
                 }
             }
             if (n_t == 0) {
-                for (int idx = 0; idx < async_n; idx++) {
+                for (int idx = 0; idx < n_cold; idx++) {
                     int u = cold_pos[idx];
                     if (is_hit[u] || done_c[idx]) continue;
                     double tw0 = now_s(); if (qmxy_lru_wait_item(e->lru, idx) != 0) exit(17); lru_w += now_s() - tw0;
                     done_c[idx] = 1; rem_m--;
                     int eid = u_ids[u], nu = 0;
-                    for (int t = 0; t < K; t++) for (int k = 0; k < 8; k++) if (top_i[t][k] == eid) { mb.tk[n_t][nu] = t; mb.tw[n_t][nu] = top_w[t][k]; nu++; break; }
+                    for (int t = 0; t < K; t++) for (int k = 0; k < top_cnt[t]; k++) if (top_i[t][k] == eid) { mb.tk[n_t][nu] = t; mb.rk[n_t][nu] = k; mb.tw[n_t][nu] = top_w[t][k]; nu++; break; }
                     mb.gu[n_t] = gu_ptrs[u]; mb.dn[n_t] = dn_ptrs[u]; mb.nu[n_t] = nu;
                     mb.exp_mode[n_t] = (uint8_t)e->expert_mode;
                     n_t++;
                     // Sweep any siblings that completed during wait
-                    for (int j = idx + 1; j < async_n; j++) {
+                    for (int j = idx + 1; j < n_cold; j++) {
                         int uj = cold_pos[j];
                         if (is_hit[uj] || done_c[j]) continue;
                         if (qmxy_lru_is_ready(j)) {
                             done_c[j] = 1; rem_m--;
                             int ej = u_ids[uj], nuj = 0;
-                            for (int t = 0; t < K; t++) for (int k = 0; k < 8; k++) if (top_i[t][k] == ej) { mb.tk[n_t][nuj] = t; mb.tw[n_t][nuj] = top_w[t][k]; nuj++; break; }
+                            for (int t = 0; t < K; t++) for (int k = 0; k < top_cnt[t]; k++) if (top_i[t][k] == ej) { mb.tk[n_t][nuj] = t; mb.rk[n_t][nuj] = k; mb.tw[n_t][nuj] = top_w[t][k]; nuj++; break; }
                             mb.gu[n_t] = gu_ptrs[uj]; mb.dn[n_t] = dn_ptrs[uj]; mb.nu[n_t] = nuj;
                             mb.exp_mode[n_t] = (uint8_t)e->expert_mode;
                             n_t++;
@@ -877,34 +927,25 @@ static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][
             }
             if (n_t > 0) {
                 double tc0 = now_s();
-                mb.n_tasks = n_t; mb.xq = rxq; mb.xsc = rxsc; mb.xsum = rxsum; mb.xrot = (e->expert_mode == 2) ? exp_rot : NULL;
+                mb.n_tasks = n_t;
                 int wnt = (n_t < e->num_threads) ? n_t : e->num_threads;
-                for (int tid = 0; tid < wnt; tid++) memset(mb.acc[tid], 0, (size_t)K * Q4_HIDDEN * sizeof(float));
                 qmxy_parallel_run(wnt, moe_b256_worker, &mb);
-                for (int tid = 0; tid < wnt; tid++) for (int t = 0; t < K; t++) for (int i = 0; i < Q4_HIDDEN; i++) out[t][i] += mb.acc[tid][t][i];
                 moe_s += now_s() - tc0;
             }
         }
-    }
-    if (async_n > 0 && qmxy_lru_finish_batch(e->lru) != 0) exit(18);
-    // Overflow chunk (>32 unique cold experts in K=8 batch!)
-    if (n_cold > 32) {
-        int rem = n_cold - 32;
-        if (qmxy_lru_begin_batch(e->lru, l, cold_ids + 32, rem, c_gu, c_dn, c_hit, e->io_threads) != 0) exit(16);
-        int n_t = 0;
-        for (int c = 0; c < rem; c++) {
-            double tw0 = now_s(); if (!c_hit[c] && qmxy_lru_wait_item(e->lru, c) != 0) exit(17); lru_w += now_s() - tw0;
-            int u = cold_pos[32 + c], eid = u_ids[u], nu = 0;
-            for (int t = 0; t < K; t++) for (int k = 0; k < 8; k++) if (top_i[t][k] == eid) { mb.tk[n_t][nu] = t; mb.tw[n_t][nu] = top_w[t][k]; nu++; break; }
-            mb.gu[n_t] = c_gu[c]; mb.dn[n_t] = c_dn[c]; mb.nu[n_t] = nu; mb.exp_mode[n_t] = (uint8_t)e->expert_mode; n_t++;
-        }
-        double tc0 = now_s();
-        mb.n_tasks = n_t; mb.xq = rxq; mb.xsc = rxsc; mb.xsum = rxsum; mb.xrot = (e->expert_mode == 2) ? exp_rot : NULL; int wnt = (n_t < e->num_threads) ? n_t : e->num_threads;
-        for (int tid = 0; tid < wnt; tid++) memset(mb.acc[tid], 0, (size_t)K * Q4_HIDDEN * sizeof(float));
-        qmxy_parallel_run(wnt, moe_b256_worker, &mb);
-        for (int tid = 0; tid < wnt; tid++) for (int t = 0; t < K; t++) for (int i = 0; i < Q4_HIDDEN; i++) out[t][i] += mb.acc[tid][t][i];
-        moe_s += now_s() - tc0;
         if (qmxy_lru_finish_batch(e->lru) != 0) exit(18);
+    }
+    // Deterministic fixed-rank reduction (guarantees 100% bit-exact parity across threads/QD/prefetch/MTP!)
+    {
+        double tc0 = now_s();
+        for (int t = 0; t < K; t++) {
+            int kc = top_cnt[t];
+            for (int k = 0; k < kc; k++) {
+                const float *so = slot_out[t][k];
+                for (int i = 0; i < Q4_HIDDEN; i++) out[t][i] += so[i];
+            }
+        }
+        moe_s += now_s() - tc0;
     }
     e->p_lru += lru_w; e->p_moe += moe_s;
 }
@@ -923,6 +964,7 @@ static void forward_k(eng_t *e, const int *toks, int K, int want_logits, int mai
         for (int s = 0; s < Q4_HC_COUNT; s++) memcpy(xh[t] + s * Q4_HIDDEN, emb, Q4_HIDDEN * sizeof(float));
         if (snaps && t < K - 1) snaps->seq_pos[t] = e->seq_pos + (size_t)t + 1;
     }
+    int has_spec = (snaps != NULL && K > 1);
     for (int l = 0; l < Q4_NUM_LAYERS; l++) {
         if (l == 1) {
             double t0 = now_s();
@@ -938,30 +980,35 @@ static void forward_k(eng_t *e, const int *toks, int K, int want_logits, int mai
         double th2 = now_s();
         hc_batch(e, e->p_hc_norm_m[l], e->p_hc_dn_m[l], e->p_hc_up_m[l], e->p_hc_inj_m[l], K, xh, mx, inj, 1);
         e->p_hc += now_s() - th2;
-        moe_batch(e, l, K, mx, bo);
+        moe_batch(e, l, K, mx, bo, has_spec);
         for (int t = 0; t < K; t++) for (int s = 0; s < Q4_HC_COUNT; s++) for (int i = 0; i < Q4_HIDDEN; i++) xh[t][s * Q4_HIDDEN + i] += inj[t][s] * bo[t][i];
         if (e->prefetch_k > 0 && l + 1 < Q4_NUM_LAYERS && !e->pref_active) {
-            static float prx[MAX_K][Q4_HIDDEN], prl[MAX_K][256];
+            static float prx[MAX_K][Q4_HIDDEN], prl[MAX_K][256], inj_pr[MAX_K][Q4_HC_COUNT];
             const float *pxp[MAX_K]; float *pyp[MAX_K];
-            for (int t = 0; t < K; t++) {
-                for (int i = 0; i < Q4_HIDDEN; i++) prx[t][i] = 0.25f * (xh[t][i] + xh[t][Q4_HIDDEN + i] + xh[t][2 * Q4_HIDDEN + i] + xh[t][3 * Q4_HIDDEN + i]);
-                pxp[t] = prx[t]; pyp[t] = prl[t];
+            if (e->pref_mnorm) {
+                hc_batch(e, e->p_hc_norm_m[l + 1], e->p_hc_dn_m[l + 1], e->p_hc_up_m[l + 1], e->p_hc_inj_m[l + 1], K, xh, prx, inj_pr, 1);
+            } else {
+                for (int t = 0; t < K; t++)
+                    for (int i = 0; i < Q4_HIDDEN; i++)
+                        prx[t][i] = 0.25f * (xh[t][i] + xh[t][Q4_HIDDEN + i] + xh[t][2 * Q4_HIDDEN + i] + xh[t][3 * Q4_HIDDEN + i]);
             }
+            for (int t = 0; t < K; t++) { pxp[t] = prx[t]; pyp[t] = prl[t]; }
             qmxy_f16_matvec_batch_mt(e->p_rt[l + 1], 256, Q4_HIDDEN, K, pxp, pyp, e->num_threads);
-            int p_ids[32], np = 0, pk = e->prefetch_k > 8 ? 8 : e->prefetch_k;
-            for (int k = 0; k < pk && np < 32; k++) {
-                for (int t = 0; t < K && np < 32; t++) {
+            int p_ids[64], np = 0, pk = e->prefetch_k > 8 ? 8 : e->prefetch_k;
+            uint8_t p_prob[64];
+            for (int k = 0; k < pk && np < 64; k++) {
+                for (int t = 0; t < K && np < 64; t++) {
                     int bi = 0; float bv = -1e30f;
                     for (int i = 0; i < 256; i++) if (prl[t][i] > bv) { bv = prl[t][i]; bi = i; }
                     prl[t][bi] = -1e30f;
-                    if (e->cca_hot_gu[l + 1][bi]) continue;
+                    if (e->cca_hot_gu[l + 1][bi] || qmxy_lru_is_cached(e->lru, l + 1, bi)) continue;
                     int dup = 0; for (int j = 0; j < np; j++) if (p_ids[j] == bi) { dup = 1; break; }
-                    if (!dup) p_ids[np++] = bi;
+                    if (!dup) { p_prob[np] = 1; p_ids[np++] = bi; }
                 }
             }
             if (np > 0) {
-                const uint8_t *pg[32], *pd[32]; int ph[32] = {0};
-                if (qmxy_lru_begin_batch(e->lru, l + 1, p_ids, np, pg, pd, ph, e->io_threads) == 0) {
+                const uint8_t *pg[64], *pd[64]; int ph[64] = {0};
+                if (qmxy_lru_begin_batch_ex(e->lru, l + 1, p_ids, p_prob, np, pg, pd, ph, e->io_threads) == 0) {
                     e->pref_active = 1; e->pref_layer = l + 1; e->pref_n = np;
                     memcpy(e->pref_ids, p_ids, (size_t)np * sizeof(int));
                     e->pref_issued += (uint64_t)np;
@@ -979,7 +1026,7 @@ static void forward_k(eng_t *e, const int *toks, int K, int want_logits, int mai
             memcpy(frot[t], fh[t], Q4_HIDDEN * sizeof(float));
             qmxy_fwht_rows_inplace(frot[t], Q4_HIDDEN);
             float lv = 0, mg = 0;
-            preds[t] = bhdr_lm_head_q256(e, fh[t], frot[t], main_bhdr_k, &lv, &mg);
+            preds[t] = bhdr_lm_head_q256(e, fh[t], frot[t], main_bhdr_k, 0, &lv, &mg, NULL);
             if (lvs) lvs[t] = lv;
         }
     } else {
@@ -1048,10 +1095,11 @@ static int mtp_load(eng_t *e, const char *q256_dir, const char *mtp_dir, int mtp
     return 0;
 }
 
-static int mtp_step(eng_t *e, const float *prev_h, int tok_in, size_t pos, int want_l, float *out_h, float *margin_out, const float *emb_ovr) {
+static int mtp_step(eng_t *e, const float *prev_h, int tok_in, size_t pos, int want_l, float *out_h, float *margin_out, float *prob_out, const float *emb_ovr) {
     double t0 = now_s(); mtp_ctx_t *m = &e->mtp;
     static float emb[Q4_HIDDEN], emb_n[Q4_HIDDEN], emb_p[Q4_HIDDEN], hn[MAX_K][8192], hso[4][Q4_HIDDEN];
     static float xm[1][Q4_HC_DIM], mx[1][Q4_HIDDEN], inj[1][Q4_HC_COUNT], bo[1][Q4_HIDDEN];
+    static float mtp_slot_out[1][8][Q4_HIDDEN];
     static float sg[512], su[512], sh_h[512], sh_out[Q4_HIDDEN], shg[1], rlogits[256], fh[1][Q4_HIDDEN], frot[Q4_HIDDEN];
     static QMXY_ALIGN(32) int8_t xq4[4][8192]; static QMXY_ALIGN(32) float xsc_t8[8*8]; static QMXY_ALIGN(32) int32_t xsum_t8[8*8];
     const int8_t *xqk[4]; float *hsop[4] = {hso[0], hso[1], hso[2], hso[3]};
@@ -1091,14 +1139,13 @@ static int mtp_step(eng_t *e, const float *prev_h, int tok_in, size_t pos, int w
         int bi = 0; float bv = -1.0f;
         for (int i = 0; i < 256; i++) if (rlogits[i] > bv) { bv = rlogits[i]; bi = i; }
         mb.gu[k] = m->exp_gu + (size_t)bi * Q4_256_GU_EXP; mb.dn[k] = m->exp_dn + (size_t)bi * Q4_256_DN_EXP;
-        mb.nu[k] = 1; mb.tk[k][0] = 0; mb.tw[k][0] = bv; mb.exp_mode[k] = 0; ws += bv; rlogits[bi] = -1.0f;
+        mb.nu[k] = 1; mb.tk[k][0] = 0; mb.rk[k][0] = k; mb.tw[k][0] = bv; mb.exp_mode[k] = 0; ws += bv; rlogits[bi] = -1.0f;
     }
     for (int k = 0; k < ku; k++) mb.tw[k][0] /= (ws > 1e-12f ? ws : 1.0f);
-    mb.n_tasks = ku; mb.xq = mxq; mb.xsc = mxsc; mb.xsum = mxsum; mb.xrot = NULL;
+    mb.n_tasks = ku; mb.xq = mxq; mb.xsc = mxsc; mb.xsum = mxsum; mb.xrot = NULL; mb.slot_out = mtp_slot_out;
     int wnt = (ku < e->num_threads) ? ku : e->num_threads;
-    for (int tid = 0; tid < wnt; tid++) memset(mb.acc[tid][0], 0, Q4_HIDDEN * sizeof(float));
     qmxy_parallel_run(wnt, moe_b256_worker, &mb);
-    for (int tid = 0; tid < wnt; tid++) for (int i = 0; i < Q4_HIDDEN; i++) bo[0][i] += mb.acc[tid][0][i];
+    for (int k = 0; k < ku; k++) for (int i = 0; i < Q4_HIDDEN; i++) bo[0][i] += mtp_slot_out[0][k][i];
     for (int s = 0; s < 4; s++) for (int i = 0; i < Q4_HIDDEN; i++) xm[0][s * Q4_HIDDEN + i] += inj[0][s] * bo[0][i];
 
     if (out_h) memcpy(out_h, xm[0], Q4_HC_DIM * sizeof(float));
@@ -1106,10 +1153,30 @@ static int mtp_step(eng_t *e, const float *prev_h, int tok_in, size_t pos, int w
     if (want_l) {
         hc_batch(e, m->hc_norm_f, m->hc_dn_f, m->hc_up_f, NULL, 1, xm, fh, inj, 0);
         memcpy(frot, fh[0], Q4_HIDDEN * sizeof(float)); qmxy_fwht_rows_inplace(frot, Q4_HIDDEN);
-        pred = bhdr_lm_head_q256(e, fh[0], frot, m->bhdr_k, NULL, margin_out);
+        pred = bhdr_lm_head_q256(e, fh[0], frot, m->bhdr_k, e->draft_vocab, NULL, margin_out, prob_out);
     }
     m->draft_calls++; m->p_mtp_ms += (now_s() - t0) * 1e3;
     return pred;
+}
+
+static int ngram_find_draft(const int *hist, int n_hist, int max_d, int *out_draft) {
+    if (n_hist < 4 || max_d <= 0) return 0;
+    for (int ng = 5; ng >= 3; ng--) {
+        if (n_hist <= ng) continue;
+        for (int pos = n_hist - ng - 1; pos >= 0; pos--) {
+            int ok = 1;
+            for (int k = 0; k < ng; k++) if (hist[pos + k] != hist[n_hist - ng + k]) { ok = 0; break; }
+            if (ok) {
+                int avail = n_hist - (pos + ng);
+                int nd = avail < max_d ? avail : max_d;
+                if (nd > 0) {
+                    for (int d = 0; d < nd; d++) out_draft[d] = hist[pos + ng + d];
+                    return nd;
+                }
+            }
+        }
+    }
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -1118,14 +1185,16 @@ int main(int argc, char **argv) {
         return 1;
     }
     const char *dir_256 = argv[1], *dir_a = argv[2], *dir_ea = argv[3], *dir_eb = argv[4];
-    const char *tok_str = "9707", *vq4_dir = NULL, *rvq92_dir = NULL, *nvq2f68_dir = NULL, *mtp_dir = NULL, *cca_hot = NULL, *vision_dir = NULL, *img_patches = NULL, *gpu_mode = "auto";
+    const char *tok_str = "9707", *vq4_dir = NULL, *rvq92_dir = NULL, *nvq2f68_dir = NULL, *mtp_dir = NULL, *cca_hot = NULL, *vision_dir = NULL, *img_patches = NULL, *gpu_mode = "auto", *lru_policy = "slru";
     size_t lru_mb = 1200, max_ctx = 4096;
-    int gen_n = 64, threads = 4, io_threads = 4, mtp_k = 1, bhdr_k = 8, main_bhdr_k = 0, mtp_top_k = 4, cca_hot_k = 0, vq4_bits = 7, prefetch_k = 0;
-    float min_margin = 0.0f;
+    int gen_n = 64, threads = 4, io_threads = 4, mtp_k = 1, bhdr_k = 8, main_bhdr_k = 0, mtp_top_k = 4, cca_hot_k = 0, vq4_bits = 7, prefetch_k = 0, mnorm_prefetch = 0;
+    int adaptive_mtp = 0, ngram_draft = 0, draft_vocab = 0;
+    float min_margin = 0.0f, mtp_p_stop = 0.0f, mtp_p_cum = 0.0f;
     for (int i = 5; i < argc; i++) {
         if (!strcmp(argv[i], "--tokens") && i+1<argc) tok_str = argv[++i];
         else if (!strcmp(argv[i], "--gen") && i+1<argc) gen_n = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--lru-mb") && i+1<argc) lru_mb = strtoull(argv[++i], NULL, 10);
+        else if (!strcmp(argv[i], "--lru-policy") && i+1<argc) lru_policy = argv[++i];
         else if (!strcmp(argv[i], "--max-ctx") && i+1<argc) max_ctx = strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--threads") && i+1<argc) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--io-threads") && i+1<argc) io_threads = atoi(argv[++i]);
@@ -1134,15 +1203,21 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--nvq2f68-dir") && i+1<argc) nvq2f68_dir = argv[++i];
         else if (!strcmp(argv[i], "--vq4-bits") && i+1<argc) vq4_bits = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--prefetch-k") && i+1<argc) prefetch_k = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--mnorm-prefetch") && i+1<argc) { mnorm_prefetch = atoi(argv[++i]); prefetch_k = mnorm_prefetch; }
         else if (!strcmp(argv[i], "--vision-dir") && i+1<argc) vision_dir = argv[++i];
         else if (!strcmp(argv[i], "--image-patches") && i+1<argc) img_patches = argv[++i];
         else if (!strcmp(argv[i], "--gpu") && i+1<argc) gpu_mode = argv[++i];
         else if (!strcmp(argv[i], "--mtp-dir") && i+1<argc) mtp_dir = argv[++i];
         else if (!strcmp(argv[i], "--mtp-k") && i+1<argc) mtp_k = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bhdr-k") && i+1<argc) bhdr_k = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--draft-vocab") && i+1<argc) draft_vocab = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--main-bhdr-k") && i+1<argc) main_bhdr_k = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--mtp-top-k") && i+1<argc) mtp_top_k = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--mtp-min-margin") && i+1<argc) min_margin = strtof(argv[++i], NULL);
+        else if (!strcmp(argv[i], "--mtp-p-stop") && i+1<argc) mtp_p_stop = strtof(argv[++i], NULL);
+        else if (!strcmp(argv[i], "--mtp-p-cum") && i+1<argc) mtp_p_cum = strtof(argv[++i], NULL);
+        else if (!strcmp(argv[i], "--adaptive-mtp")) adaptive_mtp = 1;
+        else if (!strcmp(argv[i], "--ngram-draft")) ngram_draft = 1;
         else if (!strcmp(argv[i], "--cca-hot") && i+1<argc) cca_hot = argv[++i];
         else if (!strcmp(argv[i], "--cca-hot-k") && i+1<argc) cca_hot_k = atoi(argv[++i]);
     }
@@ -1154,6 +1229,9 @@ int main(int argc, char **argv) {
     if (io_threads < 1) io_threads = 1;
     if (io_threads > 32) io_threads = 32;
     eng.max_ctx = max_ctx; eng.num_threads = threads; eng.io_threads = io_threads; eng.prefetch_k = prefetch_k;
+    eng.pref_mnorm = mnorm_prefetch > 0;
+    eng.lru_slru = (strcmp(lru_policy, "lru") != 0);
+    eng.draft_vocab = draft_vocab;
     eng.eos_id = 248044; eng.ple_ctx[0] = eng.eos_id; eng.ple_ctx[1] = eng.eos_id;
 
     // Encode image BEFORE allocating 1.6 GiB LLM LRU so 441 MiB vision weights are freed at peak=441 MiB!
@@ -1329,6 +1407,7 @@ int main(int argc, char **argv) {
         printf("EXPERT TIER: Q4_256_FWHT single-file 4K-aligned (1,597,440 B/exp, %d LRU slots in %zu MiB)\n", qmxy_lru_slot_count(eng.lru), lru_mb);
     }
     if (!eng.lru) { fprintf(stderr, "ERROR: Failed to allocate expert LRU (%zu MiB). Lower --lru-mb or close background apps.\n", lru_mb); return 6; }
+    qmxy_lru_set_policy(eng.lru, eng.lru_slru);
 
     for (int l = 0; l < Q4_NUM_LAYERS; l++) {
         if (is_full_attn(l)) {
@@ -1405,7 +1484,7 @@ int main(int argc, char **argv) {
                 if (eng.mtp.has_prev_h) {
                     int pi = i + j - 1;
                     eng.cur_pt = &mrope_t[pi]; eng.cur_ph = &mrope_h[pi]; eng.cur_pw = &mrope_w[pi];
-                    mtp_step(&eng, eng.mtp.prev_h, prompt[i + j], (size_t)pi, 0, NULL, NULL, eo);
+                    mtp_step(&eng, eng.mtp.prev_h, prompt[i + j], (size_t)pi, 0, NULL, NULL, NULL, eo);
                     eng.cur_pt = eng.cur_ph = eng.cur_pw = NULL;
                 }
                 memcpy(eng.mtp.prev_h, out_h[j], Q4_HC_DIM * sizeof(float)); eng.mtp.has_prev_h = 1;
@@ -1421,55 +1500,121 @@ int main(int argc, char **argv) {
     double td0 = now_s();
     eng.p_ple=eng.p_hc=eng.p_lin=eng.p_lin_in=eng.p_lin_cv=eng.p_lin_dn=eng.p_lin_out=eng.p_full=eng.p_sh=eng.p_rt_t=eng.p_lru=eng.p_moe=eng.p_lm=0;
     eng.p_cnt=0; eng.mtp.p_mtp_ms=0; eng.mtp.draft_calls=0; eng.mtp.early_stops=0;
-    int emitted = 1, s_draft = 0, s_acc = 0, s_steps = 0;
+    static int tok_hist[4096]; int n_hist = 0;
+    // Populate extra draft tokens: always include EOS + any rare prompt tokens >= draft_vocab!
+    eng.draft_extra[0] = 248044; eng.draft_extra[1] = 248046; eng.draft_extra_n = 2;
+    for (int i = 0; i < n_prompt && n_hist < 4096; i++) {
+        tok_hist[n_hist++] = prompt[i];
+        if (eng.draft_vocab > 0 && prompt[i] >= eng.draft_vocab && prompt[i] < Q4_VOCAB && eng.draft_extra_n < 128) {
+            int dup = 0; for (int k = 0; k < eng.draft_extra_n; k++) if (eng.draft_extra[k] == prompt[i]) { dup = 1; break; }
+            if (!dup) eng.draft_extra[eng.draft_extra_n++] = prompt[i];
+        }
+    }
+    if (n_hist < 4096) tok_hist[n_hist++] = next_tok;
+    if (adaptive_mtp && mtp_p_stop <= 0.0f) mtp_p_stop = 0.55f;
+    if (adaptive_mtp && mtp_p_cum <= 0.0f) mtp_p_cum = 0.30f;
+    int emitted = 1, s_draft = 0, s_acc = 0, s_steps = 0, ng_steps = 0, ng_acc = 0;
+    float ema_acc = 0.65f; int rej_streak = 0, skip_cd = 0;
     while (emitted < gen_n && eng.seq_pos < max_ctx) {
         if (next_tok == 248044 || next_tok == 248046) break;
-        if (!eng.mtp.enabled || eng.mtp.mtp_k <= 1) {
+        if ((!eng.mtp.enabled || eng.mtp.mtp_k <= 1) && !ngram_draft) {
             int pr[MAX_K]; float lv[MAX_K];
             forward_k(&eng, &next_tok, 1, 1, main_bhdr_k, NULL, pr, lv, NULL);
             next_tok = pr[0]; eng.p_cnt++; emitted++;
+            if (n_hist < 4096) tok_hist[n_hist++] = next_tok;
             printf(",%d", next_tok); fflush(stdout);
         } else {
-            int max_d = eng.mtp.mtp_k - 1;
+            int cap_k = (eng.mtp.enabled && eng.mtp.mtp_k > 1) ? eng.mtp.mtp_k : 5;
+            int max_d = cap_k - 1;
             if (emitted + 1 + max_d > gen_n) max_d = gen_n - emitted - 1;
             if ((int)(max_ctx - eng.seq_pos) - 1 < max_d) max_d = (int)(max_ctx - eng.seq_pos) - 1;
-            int vtoks[MAX_K]; vtoks[0] = next_tok; int nd = 0;
-            if (max_d > 0) {
-                static float mhc[Q4_HC_DIM], mhn[Q4_HC_DIM];
-                size_t mp0 = eng.seq_pos - 1;
-                memcpy(mhc, eng.mtp.prev_h, Q4_HC_DIM * sizeof(float));
-                int ct = next_tok;
-                for (int d = 0; d < max_d; d++) {
-                    float marg = 0;
-                    int dt = mtp_step(&eng, mhc, ct, mp0 + (size_t)d, 1, mhn, &marg, NULL);
-                    vtoks[d + 1] = dt; nd++; ct = dt;
-                    memcpy(mhc, mhn, Q4_HC_DIM * sizeof(float));
-                    if (eng.mtp.mtp_min_prob > 0.0f && marg < eng.mtp.mtp_min_prob && d + 1 < max_d) { eng.mtp.early_stops++; break; }
+            int vtoks[MAX_K]; vtoks[0] = next_tok; int nd = 0, used_ng = 0;
+            if (max_d > 0 && ngram_draft) {
+                int ng_buf[MAX_K];
+                int n_ng = ngram_find_draft(tok_hist, n_hist, max_d, ng_buf);
+                if (n_ng > 0) {
+                    for (int d = 0; d < n_ng; d++) vtoks[d + 1] = ng_buf[d];
+                    nd = n_ng; used_ng = 1; ng_steps++;
+                }
+            }
+            if (!used_ng && max_d > 0 && eng.mtp.enabled && eng.mtp.mtp_k > 1) {
+                if (adaptive_mtp && skip_cd > 0) {
+                    skip_cd--;
+                } else {
+                    int eff_d = max_d;
+                    if (adaptive_mtp) {
+                        int dyn = (ema_acc >= 0.72f) ? 6 : ((ema_acc >= 0.55f) ? 4 : ((ema_acc >= 0.38f) ? 3 : 2));
+                        if (dyn < eff_d) eff_d = dyn;
+                    }
+                    static float mhc[Q4_HC_DIM], mhn[Q4_HC_DIM];
+                    size_t mp0 = eng.seq_pos - 1;
+                    memcpy(mhc, eng.mtp.prev_h, Q4_HC_DIM * sizeof(float));
+                    int ct = next_tok;
+                    float cum_p = 1.0f;
+                    for (int d = 0; d < eff_d; d++) {
+                        float marg = 0.0f, prob = 1.0f;
+                        int dt = mtp_step(&eng, mhc, ct, mp0 + (size_t)d, 1, mhn, &marg, &prob, NULL);
+                        if (mtp_p_stop > 0.0f || mtp_p_cum > 0.0f) {
+                            cum_p *= prob;
+                            if ((mtp_p_stop > 0.0f && prob < mtp_p_stop) || (mtp_p_cum > 0.0f && cum_p < mtp_p_cum)) {
+                                eng.mtp.early_stops++;
+                                break; // Pre-append drop: NEVER waste NVMe cold reads on a doomed draft token!
+                            }
+                            vtoks[d + 1] = dt; nd++; ct = dt;
+                            memcpy(mhc, mhn, Q4_HC_DIM * sizeof(float));
+                        } else {
+                            vtoks[d + 1] = dt; nd++; ct = dt;
+                            memcpy(mhc, mhn, Q4_HC_DIM * sizeof(float));
+                            if (eng.mtp.mtp_min_prob > 0.0f && marg < eng.mtp.mtp_min_prob && d + 1 < eff_d) { eng.mtp.early_stops++; break; }
+                        }
+                    }
                 }
             }
             int preds[MAX_K] = {0}; float lvs[MAX_K] = {0};
-            forward_k(&eng, vtoks, nd + 1, 1, eng.mtp.main_bhdr_k, (nd > 0) ? &snap : NULL, preds, lvs, out_h);
+            if (nd > 0 && !snap.allocated) snap_alloc(&snap);
+            size_t base_pos_before = eng.seq_pos;
+            forward_k(&eng, vtoks, nd + 1, 1, eng.mtp.enabled ? eng.mtp.main_bhdr_k : main_bhdr_k, (nd > 0) ? &snap : NULL, preds, lvs, eng.mtp.enabled ? out_h : NULL);
             eng.p_cnt++; s_draft += nd; s_steps++;
+            int step_acc = 0;
             for (int j = 0; j <= nd; j++) {
                 int ot = preds[j]; printf(",%d", ot); fflush(stdout);
                 emitted++; next_tok = ot;
-                memcpy(eng.mtp.prev_h, out_h[j], Q4_HC_DIM * sizeof(float));
+                if (n_hist < 4096) tok_hist[n_hist++] = ot;
+                if (eng.draft_vocab > 0 && ot >= eng.draft_vocab && ot < Q4_VOCAB && eng.draft_extra_n < 128) {
+                    int dup = 0; for (int k = 0; k < eng.draft_extra_n; k++) if (eng.draft_extra[k] == ot) { dup = 1; break; }
+                    if (!dup) eng.draft_extra[eng.draft_extra_n++] = ot;
+                }
+                if (eng.mtp.enabled) {
+                    if (used_ng && j < nd && ot == vtoks[j + 1]) {
+                        // Keep MTP KV cache exact for accepted n-gram tokens (skip lm_head: ~2 ms)!
+                        mtp_step(&eng, eng.mtp.prev_h, vtoks[j], base_pos_before - 1 + (size_t)j, 0, NULL, NULL, NULL, NULL);
+                    }
+                    memcpy(eng.mtp.prev_h, out_h[j], Q4_HC_DIM * sizeof(float));
+                }
                 if (ot == 248044 || ot == 248046 || emitted >= gen_n) { if (j < nd) snap_restore(&eng, &snap, j); break; }
                 if (j < nd) {
-                    if (ot == vtoks[j + 1]) s_acc++;
+                    if (ot == vtoks[j + 1]) { s_acc++; step_acc++; if (used_ng) ng_acc++; }
                     else { snap_restore(&eng, &snap, j); break; }
                 }
+            }
+            if (adaptive_mtp && !used_ng && nd > 0) {
+                float r = (float)step_acc / (float)nd;
+                ema_acc = 0.70f * ema_acc + 0.30f * r;
+                if (step_acc == 0) { if (++rej_streak >= 3) { skip_cd = 2; rej_streak = 0; } }
+                else { rej_streak = 0; }
+            } else if (adaptive_mtp && !used_ng && nd == 0) {
+                ema_acc = 0.85f * ema_acc + 0.15f * 0.25f;
             }
         }
     }
     double td_dt = now_s() - td0;
     printf("\n");
-    if (eng.mtp.enabled && eng.mtp.mtp_k > 1) {
-        printf("MTP STATS: K=%d d_bhdr=%d m_bhdr=%d steps=%d drafted=%d accepted=%d (%.1f%%) avg_toks/step=%.2f early_stops=%llu | avg_mtp=%.2f ms (%llu calls)\n",
+    if ((eng.mtp.enabled && eng.mtp.mtp_k > 1) || ngram_draft) {
+        printf("MTP STATS: K=%d d_bhdr=%d m_bhdr=%d steps=%d drafted=%d accepted=%d (%.1f%%) avg_toks/step=%.2f early_stops=%llu | avg_mtp=%.2f ms (%llu calls) | ngram=%d/%d\n",
                eng.mtp.mtp_k, eng.mtp.bhdr_k, eng.mtp.main_bhdr_k, s_steps, s_draft, s_acc,
                s_draft ? 100.0 * s_acc / s_draft : 0.0, s_steps ? (double)(emitted - 1) / s_steps : 0.0,
                (unsigned long long)eng.mtp.early_stops, eng.mtp.draft_calls ? eng.mtp.p_mtp_ms / eng.mtp.draft_calls : 0.0,
-               (unsigned long long)eng.mtp.draft_calls);
+               (unsigned long long)eng.mtp.draft_calls, ng_acc, ng_steps);
     }
     uint64_t h=0, ms=0, br=0; size_t rb=0; qmxy_lru_stats(eng.lru, &h, &ms, &br, &rb);
     double n = eng.p_cnt > 0 ? (double)eng.p_cnt : 1.0;
