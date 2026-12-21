@@ -1,0 +1,49 @@
+{
+  "passed": true,
+  "grade": "got=B gold=B",
+  "prompt_sha256": "bd984842a1dbba70a3f560d0583be58fa6467bec9a72ed235613e141d28f825a",
+  "result": {
+    "rc": 0,
+    "stderr_tail": "",
+    "n_prompt": 110,
+    "n_gen": 66,
+    "decode_toks": 65,
+    "total_s": 45.938,
+    "load_s": 0.591,
+    "wall_ttft_s": 18.181,
+    "prefill_s": 17.59,
+    "prefill_tps": 6.25,
+    "decode_s": 27.54,
+    "decode_tps": 2.36,
+    "tpot_ms": 423.7,
+    "itl_mean_ms": 423.71,
+    "itl_p50_ms": 486.02,
+    "itl_p95_ms": 1161.24,
+    "itl_min_ms": 0.01,
+    "itl_max_ms": 2118.55,
+    "step_lat_p50_ms": 675.93,
+    "step_lat_p95_ms": 1271.46,
+    "mtp": {
+      "steps": 37,
+      "drafted": 83,
+      "accepted": 28,
+      "accept_pct": 33.7,
+      "avg_toks_per_step": 1.76,
+      "early_stops": 36,
+      "avg_mtp_ms": 7.24
+    },
+    "lru": {
+      "hits": 21613,
+      "misses": 18658,
+      "hit_rate_pct": 53.7,
+      "nvme_read_gib": 14.09,
+      "cap_mib": 1111.4
+    },
+    "slots": 1437,
+    "maxrss_mib": 3100.8,
+    "swap_delta_mib": 0.0,
+    "text": "The purpose of testing models under earthquake conditions is to determine which designs withstand seismic forces best. The outcome of such testing is improved safety of structures \u2014 engineers would use the findings to build safer buildings. The other options (speed of construction, aesthetics, cheaper materials) aren't what earthquake testing would produce.\n\nANSWER: B",
+    "raw_gen_ids_count": 66,
+    "ended_eos": true
+  }
+}
