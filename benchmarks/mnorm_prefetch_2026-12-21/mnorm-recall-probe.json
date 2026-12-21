@@ -1,0 +1,102 @@
+[
+  {
+    "item": "ARC_C_1",
+    "mode": "nospec",
+    "rc": 0,
+    "wall_s": 186.59,
+    "prompt_tokens": 110,
+    "mnorm": [
+      24648,
+      19347,
+      3016,
+      5949,
+      11422,
+      19347
+    ],
+    "early": 14753,
+    "routes": 24648,
+    "decode": "DECODE 79 tokens in 117.82 s -> 0.670 tok/s (avg 1491.4 ms/tok)",
+    "lru": "LRU STATS: hits=30413 misses=13367 (hit_rate=69.5%) nvme_read=10.40 GiB cap=1599.3 MiB | CCA_hot=0 cold=43780",
+    "stderr_tail": ""
+  },
+  {
+    "item": "GSM8K_1",
+    "mode": "nospec",
+    "rc": 0,
+    "wall_s": 277.51,
+    "prompt_tokens": 62,
+    "mnorm": [
+      24648,
+      18545,
+      3004,
+      5885,
+      11193,
+      18545
+    ],
+    "early": 14308,
+    "routes": 24648,
+    "decode": "DECODE 79 tokens in 210.55 s -> 0.375 tok/s (avg 2665.2 ms/tok)",
+    "lru": "LRU STATS: hits=24138 misses=10929 (hit_rate=68.8%) nvme_read=8.50 GiB cap=1599.3 MiB | CCA_hot=0 cold=35067",
+    "stderr_tail": ""
+  },
+  {
+    "item": "GSM8K_1",
+    "mode": "mtp8",
+    "rc": 0,
+    "wall_s": 275.24,
+    "prompt_tokens": 62,
+    "mnorm": [
+      34008,
+      25765,
+      4154,
+      8155,
+      15554,
+      17310
+    ],
+    "early": 19874,
+    "routes": 34008,
+    "decode": "DECODE 79 tokens in 206.74 s -> 0.382 tok/s (avg 2617.0 ms/tok)",
+    "lru": "LRU STATS: hits=20240 misses=12128 (hit_rate=62.5%) nvme_read=9.44 GiB cap=1599.3 MiB | CCA_hot=0 cold=32368",
+    "stderr_tail": ""
+  },
+  {
+    "item": "HumanEval_0",
+    "mode": "nospec",
+    "rc": 0,
+    "wall_s": 301.48,
+    "prompt_tokens": 168,
+    "mnorm": [
+      24648,
+      17222,
+      2923,
+      5693,
+      10626,
+      17222
+    ],
+    "early": 12570,
+    "routes": 24648,
+    "decode": "DECODE 79 tokens in 205.65 s -> 0.384 tok/s (avg 2603.2 ms/tok)",
+    "lru": "LRU STATS: hits=31811 misses=21558 (hit_rate=59.6%) nvme_read=16.78 GiB cap=1599.3 MiB | CCA_hot=0 cold=53369",
+    "stderr_tail": ""
+  },
+  {
+    "item": "HumanEval_0",
+    "mode": "mtp8",
+    "rc": 0,
+    "wall_s": 404.8,
+    "prompt_tokens": 168,
+    "mnorm": [
+      36504,
+      26134,
+      4383,
+      8542,
+      16007,
+      16978
+    ],
+    "early": 19451,
+    "routes": 36504,
+    "decode": "DECODE 79 tokens in 185.62 s -> 0.426 tok/s (avg 2349.6 ms/tok)",
+    "lru": "LRU STATS: hits=27009 misses=23885 (hit_rate=53.1%) nvme_read=18.59 GiB cap=1599.3 MiB | CCA_hot=0 cold=50894",
+    "stderr_tail": ""
+  }
+]
