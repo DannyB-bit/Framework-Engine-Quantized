@@ -3,6 +3,7 @@
 
 Streams tokens live from qmxy_qwen4_256 with multi-turn history and <think> toggle.
 Commands inside chat:
+  /mode exact|turbo|canp   Switch FEQ v3.0 routing mode live
   /think on | /think off   Toggle reasoning mode (default: on)
   /reset                   Clear conversation history
   /stats                   Toggle per-turn speed/RAM stats
@@ -23,25 +24,25 @@ BIN = find_bin("qmxy_qwen4_256")
 DEFAULT_WEIGHTS = Path(os.environ.get("QWEN4_ANYWHERE_DIR", HERE.parent / "weights"))
 
 
-def _resolve_sub(base: Path, *candidates: str) -> Path:
+def _resolve_sub(base: Path, sentinel: str, *candidates: str) -> Path:
     for rel in candidates:
         p = base / rel
-        if p.exists():
+        if (p / sentinel).exists():
             return p
     return base / candidates[0]
 
 
 def resolve_paths(weights_dir: Path) -> dict[str, Path]:
     return {
-        "d256": _resolve_sub(weights_dir, "q4_256"),
-        "da":   _resolve_sub(weights_dir, "kernel_a", "kernel_a/qmxy_q4fwht_full40l"),
-        "dea":  _resolve_sub(weights_dir, "engram_a", "engram_a/engram_q8_part_a"),
-        "deb":  _resolve_sub(weights_dir, "engram_b", "engram_b/engram_q8_part_b"),
-        "mtp":  _resolve_sub(weights_dir, "mtp_bhdr", "mtp_bhdr/qmxy_mtp_bhdr"),
-        "vq4":     _resolve_sub(weights_dir, "vq4_experts", "vq4_experts/qmxy_vq4_256_experts"),
-        "nvq2f68": _resolve_sub(weights_dir, "nvq2f68_experts"),
-        "rvq92":   _resolve_sub(weights_dir, "rvq92_experts"),
-        "vis":     _resolve_sub(weights_dir, "vision", "vision/qmxy_vision"),
+        "d256":    _resolve_sub(weights_dir, "dense_q4_256.bin", "q4_256"),
+        "da":      _resolve_sub(weights_dir, "manifest.json", "kernel_a", "kernel_a/qmxy_q4fwht_full40l"),
+        "dea":     _resolve_sub(weights_dir, "manifest.json", "engram_a", "engram_a/engram_q8_part_a"),
+        "deb":     _resolve_sub(weights_dir, "manifest.json", "engram_b", "engram_b/engram_q8_part_b"),
+        "mtp":     _resolve_sub(weights_dir, "manifest.json", "mtp_bhdr", "mtp_bhdr/qmxy_mtp_bhdr"),
+        "vq4":     _resolve_sub(weights_dir, "layer_00.vq4", "vq4_experts", "vq4_experts/qmxy_vq4_256_experts"),
+        "nvq2f68": _resolve_sub(weights_dir, "layer_00.nvq2f68", "nvq2f68_experts"),
+        "rvq92":   _resolve_sub(weights_dir, "layer_00.rvq92", "rvq92_experts"),
+        "vis":     _resolve_sub(weights_dir, "vision_weights.bin", "vision", "vision/qmxy_vision"),
     }
 
 IM_END = 248046
@@ -69,10 +70,16 @@ def stream_reply(tok: SimpleBPE, prompt_ids: list[int], args, paths: dict[str, P
         "--tokens", ",".join(str(x) for x in prompt_ids),
         "--gen", str(args.gen),
         "--lru-mb", str(args.lru_mb),
+        "--lru-policy", str(args.lru_policy),
+        "--moe-top-k", str(args.moe_top_k),
         "--threads", str(args.threads),
         "--io-threads", str(args.io_threads),
         "--main-bhdr-k", "0",
     ]
+    if args.cache_tail_min and args.cache_tail_min > 0:
+        cmd += ["--cache-tail-min", str(args.cache_tail_min)]
+        if args.cache_tail_prob and args.cache_tail_prob > 0.0:
+            cmd += ["--cache-tail-prob", str(args.cache_tail_prob)]
     if args.mtp_k and args.mtp_k > 1:
         cmd += [
             "--mtp-dir", str(paths["mtp"]),
@@ -164,7 +171,7 @@ def stream_reply(tok: SimpleBPE, prompt_ids: list[int], args, paths: dict[str, P
         print(f"[engine exited rc={rc}] {err.strip()}", file=sys.stderr)
     elif show_stats:
         for ln in tail_lines:
-            if ln.startswith(("DECODE ", "MTP STATS:", "LRU STATS:", "[RSS]")):
+            if ln.startswith(("DECODE ", "MTP STATS:", "LRU STATS:", "CANP STATS:", "ROUTING:", "[RSS]")):
                 print(f"\033[2m  {ln}\033[0m")
 
     clean_text = tok.decode([x for x in gen_ids if x not in (IM_END, EOS_ID)]).strip()
@@ -178,6 +185,11 @@ def main():
     ap.add_argument("--retune", action="store_true", help="Re-run cached startup microbenchmark sweep (threads, NVMe QD, GPU vs CPU)")
     ap.add_argument("--gpu", choices=["auto", "off", "force"], default=None, help="GPU offload mode (auto picks GPU only when parity OK & faster than CPU)")
     ap.add_argument("--lru-mb", type=int, default=None, help="Expert LRU RAM cap in MiB (auto-sized by default)")
+    ap.add_argument("--lru-policy", choices=["lru", "slru"], default="lru", help="Expert cache policy (default: lru; opt-in Spec-Shield: slru)")
+    ap.add_argument("--mode", choices=["exact", "turbo", "canp"], default=None, help="FEQ v3.0 routing preset: exact (K=8), turbo (Eq.4 K=6, 8/8 exam), canp (CANP-Route M=6)")
+    ap.add_argument("--moe-top-k", type=int, default=None, help="Active MoE experts per token 4..8 (default 8; 6 uses EMNLP 2026 Eq. 4)")
+    ap.add_argument("--cache-tail-min", type=int, default=None, help="CANP-Route mandatory core experts 0 or 4..7 (default 0=off)")
+    ap.add_argument("--cache-tail-prob", type=float, default=0.0, help="CANP-Route high-mass safety threshold (0.0=off)")
     ap.add_argument("--gen", type=int, default=512, help="Max new tokens per reply")
     ap.add_argument("--bits", type=int, choices=[4, 5, 7], default=None, help="VQ4 u-table bits: 5=balanced, 4=faster, 7=sharpest (auto by default)")
     ap.add_argument("--exact-q4", action="store_true", default=None, help="Use pure Q4_256 experts (requires --full download)")
@@ -263,6 +275,34 @@ def main():
         if args.gpu is None:
             args.gpu = "off"
 
+    if args.mode == "exact":
+        if args.moe_top_k is None:
+            args.moe_top_k = 8
+        if args.cache_tail_min is None:
+            args.cache_tail_min = 0
+    elif args.mode == "turbo":
+        if args.moe_top_k is None:
+            args.moe_top_k = 6
+        if args.cache_tail_min is None:
+            args.cache_tail_min = 0
+    elif args.mode == "canp":
+        if args.moe_top_k is None:
+            args.moe_top_k = 8
+        if args.cache_tail_min is None:
+            args.cache_tail_min = 6
+    if args.moe_top_k is None:
+        args.moe_top_k = 8
+    if args.cache_tail_min is None:
+        args.cache_tail_min = 0
+
+    def mode_label() -> str:
+        if args.cache_tail_min > 0:
+            tp = f" p>={args.cache_tail_prob:.2f}" if args.cache_tail_prob > 0 else ""
+            return f"canp M={args.cache_tail_min}{tp}"
+        if args.moe_top_k < 8:
+            return f"turbo K={args.moe_top_k} Eq.4"
+        return "exact K=8"
+
     tok = SimpleBPE()
     history: list[tuple[str, str]] = []
     think = not args.no_think
@@ -322,8 +362,8 @@ def main():
     tier = "Q4_256 (exact)" if args.exact_q4 else ("FEQ-NVQ2F-68 (10.70 dB, vpshufb)" if args.nvq2f68 else ("RVQ92_sym10 (13.72 dB)" if args.rvq92 else f"VQ4_256 u{args.bits}"))
     if auto_banner:
         print(f"\033[2m{auto_banner}\033[0m")
-    print(f"Qwen4-35B-A3B local chat (+VISION) | {tier} | LRU={args.lru_mb} MiB | T={args.threads} | QD={args.io_threads} | MTP K={args.mtp_k} | think={'on' if think else 'off'}")
-    print("Commands: /image <path> [question]  /think on|off  /reset  /stats  /exit\n")
+    print(f"Qwen4-35B-A3B local chat (+VISION) | {tier} | route={mode_label()} | LRU={args.lru_mb} MiB ({args.lru_policy}) | T={args.threads} | QD={args.io_threads} | MTP K={args.mtp_k} | think={'on' if think else 'off'}")
+    print("Commands: /mode exact|turbo|canp  /image <path> [question]  /think on|off  /reset  /stats  /exit\n")
 
     while True:
         try:
@@ -342,6 +382,20 @@ def main():
         if user_msg == "/stats":
             show_stats = not show_stats
             print(f"[stats {'on' if show_stats else 'off'}]")
+            continue
+        if user_msg.startswith("/mode"):
+            parts = user_msg.split()
+            if len(parts) > 1 and parts[1] in ("exact", "turbo", "canp"):
+                m = parts[1]
+                if m == "exact":
+                    args.moe_top_k, args.cache_tail_min = 8, 0
+                elif m == "turbo":
+                    args.moe_top_k, args.cache_tail_min = 6, 0
+                else:
+                    args.moe_top_k, args.cache_tail_min = 8, 6
+                print(f"[mode -> {mode_label()}]")
+            else:
+                print(f"[mode: {mode_label()} — usage: /mode exact|turbo|canp]")
             continue
         if user_msg.startswith("/think"):
             parts = user_msg.split()

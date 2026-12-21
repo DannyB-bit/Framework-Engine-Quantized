@@ -351,6 +351,9 @@ def recommend_config(weights_dir: Path | None = None, hw: dict | None = None,
             "mtp_k": 8,
             "gpu": gpu_mode,
             "all_pinned": all_pinned,
+            "lru_policy": "lru",
+            "moe_top_k": 8,
+            "cache_tail_min": 0,
         },
         "notes": {
             "mode": mode_note,
@@ -380,8 +383,10 @@ def main() -> None:
     if tune:
         print(f"GPU:     {tune.get('gpu_backend')} ({tune.get('gpu_name')}, parity={tune.get('gpu_parity_ok')}, {tune.get('gpu_ms')}ms vs CPU {tune.get('best_thread_ms')}ms -> prefer_gpu={tune.get('prefer_gpu')})")
     tier = "Q4_256 (exact)" if rec["expert_tier"] == "q4_256" else ("FEQ-NVQ2F-68 (10.70 dB, vpshufb)" if rec["expert_tier"] == "nvq2f68" else ("RVQ92_sym10 (13.72 dB)" if rec["expert_tier"] == "rvq92" else f"VQ4_256 u{rec['bits']}"))
-    print(f"Config:  tier={tier} | --lru-mb {rec['lru_mb']} | --threads {rec['threads']} | --io-threads {rec['io_threads']} | --gpu {rec['gpu']} | --mtp-k {rec['mtp_k']}")
+    print(f"Config:  tier={tier} | --lru-mb {rec['lru_mb']} | --lru-policy {rec['lru_policy']} | --moe-top-k {rec['moe_top_k']} | --threads {rec['threads']} | --io-threads {rec['io_threads']} | --gpu {rec['gpu']} | --mtp-k {rec['mtp_k']}")
     print(f"Mode:    {res['notes']['mode']} | {res['notes']['threads']}")
+    if not rec["all_pinned"]:
+        print("Tip:     SSD-streaming host detected -> use --mode turbo (--moe-top-k 6, 8/8 exam) or --mode canp (--cache-tail-min 6) for +20-28% faster decode!")
     for w in res["warnings"]:
         print(f"WARNING: {w}", file=sys.stderr)
 
