@@ -1725,7 +1725,7 @@ qmxy_expert_lru_t *qmxy_lru_create(const char *experts_dir, int n_layers, int n_
     lru->gu_bytes = gu_bytes;
     lru->dn_bytes = dn_bytes;
     lru->pair_bytes = pair_bytes;
-    lru->use_slru = 1;
+    lru->use_slru = 0;
     lru->n_slots = n_slots;
     lru->fd_gu = malloc((size_t)n_layers * sizeof(qmxy_fd_t));
     lru->fd_dn = malloc((size_t)n_layers * sizeof(qmxy_fd_t));
@@ -1779,7 +1779,7 @@ qmxy_expert_lru_t *qmxy_lru_create_single(const char *dir, const char *fmt, int 
     lru->dn_bytes = dn_bytes;
     lru->pair_bytes = pair_bytes;
     lru->single_file = 1;
-    lru->use_slru = 1;
+    lru->use_slru = 0;
     lru->n_slots = n_slots;
     lru->fd_gu = malloc((size_t)n_layers * sizeof(qmxy_fd_t));
     lru->fd_dn = malloc((size_t)n_layers * sizeof(qmxy_fd_t));
@@ -1940,9 +1940,7 @@ int qmxy_lru_begin_batch_ex(qmxy_expert_lru_t *lru, int layer, const int *expert
             lru->hits++;
             lru->slots[slot].last_use = lru->clock;
             if (!probation || !probation[i]) {
-                if (lru->slots[slot].use_count < 255) lru->slots[slot].use_count++;
-            } else if (lru->slots[slot].use_count == 0) {
-                lru->slots[slot].use_count = 1;
+                lru->slots[slot].use_count = 1; // Real hit promotes spec slot to normal LRU (never freezes!)
             }
             pinned_slots[n_pin++] = slot;
             gu_out[i] = lru->slots[slot].buf;
@@ -1961,11 +1959,11 @@ int qmxy_lru_begin_batch_ex(qmxy_expert_lru_t *lru, int layer, const int *expert
         return 0;
     }
 
-    // 2. Assign victims (SLRU protects working set from speculative/prefetch pollution!)
+    // 2. Assign victims (Spec-Shield LRU: pure LRU for real tokens; caps unconfirmed spec-only slots at 12.5%)
     int nr = 0;
     int miss_eids[64];
     uint8_t *miss_bufs[64];
-    const int prot_cap = (lru->n_slots * 3) / 4;
+    const int spec_cap = (lru->n_slots >= 8) ? (lru->n_slots / 8) : 1;
     for (int m = 0; m < n_miss; m++) {
         int i = need_miss[m];
         int eid = expert_ids[i];
@@ -1980,26 +1978,20 @@ int qmxy_lru_begin_batch_ex(qmxy_expert_lru_t *lru, int layer, const int *expert
                 if (lru->slots[s].last_use < oldest) { oldest = lru->slots[s].last_use; victim = s; }
             }
         } else {
-            int v0 = -1, v1 = -1, v2 = -1, n_prot = 0;
-            uint64_t o0 = UINT64_MAX, o1 = UINT64_MAX, o2 = UINT64_MAX;
+            int v_spec = -1, v_all = -1, n_spec = 0;
+            uint64_t o_spec = UINT64_MAX, o_all = UINT64_MAX;
             for (int s = 0; s < lru->n_slots; s++) {
-                if (lru->slots[s].layer >= 0 && lru->slots[s].use_count >= 2) n_prot++;
+                if (lru->slots[s].layer >= 0 && lru->slots[s].use_count == 0) n_spec++;
                 int skip = 0;
                 for (int p = 0; p < n_pin; p++) if (pinned_slots[p] == s) { skip = 1; break; }
                 if (skip) continue;
                 if (lru->slots[s].layer < 0) { victim = s; break; }
-                uint8_t uc = lru->slots[s].use_count;
                 uint64_t lu = lru->slots[s].last_use;
-                if (uc == 0) { if (lu < o0) { o0 = lu; v0 = s; } }
-                else if (uc == 1) { if (lu < o1) { o1 = lu; v1 = s; } }
-                else { if (lu < o2) { o2 = lu; v2 = s; } }
+                if (lu < o_all) { o_all = lu; v_all = s; }
+                if (lru->slots[s].use_count == 0 && lu < o_spec) { o_spec = lu; v_spec = s; }
             }
             if (victim < 0) {
-                if (n_prot <= prot_cap && (v0 >= 0 || v1 >= 0)) {
-                    victim = (v0 >= 0) ? v0 : v1;
-                } else {
-                    victim = (v2 >= 0) ? v2 : ((v0 >= 0) ? v0 : v1);
-                }
+                victim = (n_spec > spec_cap && v_spec >= 0) ? v_spec : v_all;
             }
         }
         if (victim < 0) return -3;
@@ -2021,8 +2013,18 @@ int qmxy_lru_begin_batch_ex(qmxy_expert_lru_t *lru, int layer, const int *expert
         lru->bytes_read += lru->pair_bytes;
     }
 
+    // Ascending-LBA miss ordering: reduces NVMe FTL scatter (100% bit-exact via fixed-rank MoE reduction!)
+    int miss_ord[64];
+    for (int m = 0; m < n_miss; m++) miss_ord[m] = m;
+    for (int a = 1; a < n_miss; a++) {
+        int key = miss_ord[a], key_eid = miss_eids[key], b = a - 1;
+        while (b >= 0 && miss_eids[miss_ord[b]] > key_eid) { miss_ord[b + 1] = miss_ord[b]; b--; }
+        miss_ord[b + 1] = key;
+    }
+
     // Single-file contiguous GU+DN: ONE single pread() per expert miss!
-    for (int m = 0; m < n_miss; m++) {
+    for (int k_m = 0; k_m < n_miss; k_m++) {
+        int m = miss_ord[k_m];
         int i = need_miss[m];
         int eid = miss_eids[m];
         if (lru->single_file) {

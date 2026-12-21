@@ -1,0 +1,237 @@
+{
+  "meta": {
+    "date": "2026-12-21",
+    "gen_toks": 256,
+    "think": false,
+    "items": [
+      "GSM8K_0",
+      "GSM8K_1",
+      "GSM8K_2",
+      "ARC_C_0",
+      "ARC_C_1",
+      "ARC_C_2",
+      "MMLU_PRO_business",
+      "HumanEval_0"
+    ]
+  },
+  "runs": [
+    {
+      "item_id": "GSM8K_0",
+      "tier": "nvq2f68",
+      "grade_pass": true,
+      "grade_note": "got=18 gold=18",
+      "gen_toks": 85,
+      "decode_tps": 3.497,
+      "prefill_tps": 6.43,
+      "lru_hit_pct": 56.6,
+      "nvme_gib": 12.74,
+      "gen_sha256": "733cac38799ff173",
+      "wall_s": 40.47
+    },
+    {
+      "item_id": "GSM8K_0",
+      "tier": "nvq2a58",
+      "grade_pass": true,
+      "grade_note": "got=18 gold=18",
+      "gen_toks": 87,
+      "decode_tps": 4.014,
+      "prefill_tps": 6.73,
+      "lru_hit_pct": 65.9,
+      "nvme_gib": 9.42,
+      "gen_sha256": "fcb369eda0d5c403",
+      "wall_s": 37.07
+    },
+    {
+      "item_id": "GSM8K_1",
+      "tier": "nvq2f68",
+      "grade_pass": true,
+      "grade_note": "got=3 gold=3",
+      "gen_toks": 100,
+      "decode_tps": 3.45,
+      "prefill_tps": 5.35,
+      "lru_hit_pct": 57.2,
+      "nvme_gib": 12.08,
+      "gen_sha256": "d96f8a529354a6ee",
+      "wall_s": 40.82
+    },
+    {
+      "item_id": "GSM8K_1",
+      "tier": "nvq2a58",
+      "grade_pass": true,
+      "grade_note": "got=3 gold=3",
+      "gen_toks": 49,
+      "decode_tps": 3.027,
+      "prefill_tps": 6.11,
+      "lru_hit_pct": 61.9,
+      "nvme_gib": 6.85,
+      "gen_sha256": "c29055474e00092f",
+      "wall_s": 26.57
+    },
+    {
+      "item_id": "GSM8K_2",
+      "tier": "nvq2f68",
+      "grade_pass": false,
+      "grade_note": "got=0 gold=70000",
+      "gen_toks": 99,
+      "decode_tps": 3.31,
+      "prefill_tps": 6.46,
+      "lru_hit_pct": 56.7,
+      "nvme_gib": 15.04,
+      "gen_sha256": "62e5f946c19ee355",
+      "wall_s": 44.54
+    },
+    {
+      "item_id": "GSM8K_2",
+      "tier": "nvq2a58",
+      "grade_pass": false,
+      "grade_note": "got=-10000 gold=70000",
+      "gen_toks": 248,
+      "decode_tps": 2.879,
+      "prefill_tps": 6.58,
+      "lru_hit_pct": 65.8,
+      "nvme_gib": 22.07,
+      "gen_sha256": "60ca3e1728dd4da9",
+      "wall_s": 100.5
+    },
+    {
+      "item_id": "ARC_C_0",
+      "tier": "nvq2f68",
+      "grade_pass": true,
+      "grade_note": "got=C gold=C",
+      "gen_toks": 82,
+      "decode_tps": 3.22,
+      "prefill_tps": 6.79,
+      "lru_hit_pct": 65.6,
+      "nvme_gib": 11.73,
+      "gen_sha256": "e13326bdfcfc96c7",
+      "wall_s": 40.28
+    },
+    {
+      "item_id": "ARC_C_0",
+      "tier": "nvq2a58",
+      "grade_pass": false,
+      "grade_note": "no_letter gold=C",
+      "gen_toks": 255,
+      "decode_tps": 4.789,
+      "prefill_tps": 8.45,
+      "lru_hit_pct": 72.7,
+      "nvme_gib": 16.78,
+      "gen_sha256": "272c03d33e0ebfc5",
+      "wall_s": 65.18
+    },
+    {
+      "item_id": "ARC_C_1",
+      "tier": "nvq2f68",
+      "grade_pass": true,
+      "grade_note": "got=B gold=B",
+      "gen_toks": 92,
+      "decode_tps": 4.179,
+      "prefill_tps": 7.3,
+      "lru_hit_pct": 65.7,
+      "nvme_gib": 12.47,
+      "gen_sha256": "72106bfcf44a05a4",
+      "wall_s": 37.33
+    },
+    {
+      "item_id": "ARC_C_1",
+      "tier": "nvq2a58",
+      "grade_pass": true,
+      "grade_note": "got=B gold=B",
+      "gen_toks": 4,
+      "decode_tps": 3.828,
+      "prefill_tps": 7.57,
+      "lru_hit_pct": 58.1,
+      "nvme_gib": 5.66,
+      "gen_sha256": "05ef0e00ae732eaa",
+      "wall_s": 15.81
+    },
+    {
+      "item_id": "ARC_C_2",
+      "tier": "nvq2f68",
+      "grade_pass": true,
+      "grade_note": "got=C gold=C",
+      "gen_toks": 17,
+      "decode_tps": 3.954,
+      "prefill_tps": 7.9,
+      "lru_hit_pct": 56.1,
+      "nvme_gib": 7.32,
+      "gen_sha256": "655e38314c46ea62",
+      "wall_s": 17.95
+    },
+    {
+      "item_id": "ARC_C_2",
+      "tier": "nvq2a58",
+      "grade_pass": true,
+      "grade_note": "got=C gold=C",
+      "gen_toks": 42,
+      "decode_tps": 2.392,
+      "prefill_tps": 5.97,
+      "lru_hit_pct": 60.8,
+      "nvme_gib": 8.22,
+      "gen_sha256": "a9c63bc4172ee7e6",
+      "wall_s": 35.6
+    },
+    {
+      "item_id": "MMLU_PRO_business",
+      "tier": "nvq2f68",
+      "grade_pass": false,
+      "grade_note": "got=D gold=I",
+      "gen_toks": 38,
+      "decode_tps": 2.209,
+      "prefill_tps": 6.34,
+      "lru_hit_pct": 60.4,
+      "nvme_gib": 13.89,
+      "gen_sha256": "5f7175f9aa0f4b1d",
+      "wall_s": 48.08
+    },
+    {
+      "item_id": "MMLU_PRO_business",
+      "tier": "nvq2a58",
+      "grade_pass": false,
+      "grade_note": "got=H gold=I",
+      "gen_toks": 35,
+      "decode_tps": 3.356,
+      "prefill_tps": 6.57,
+      "lru_hit_pct": 65.5,
+      "nvme_gib": 10.38,
+      "gen_sha256": "6e4a99c8ae3b6e4d",
+      "wall_s": 40.18
+    },
+    {
+      "item_id": "HumanEval_0",
+      "tier": "nvq2f68",
+      "grade_pass": true,
+      "grade_note": "check(has_close_elements) PASS",
+      "gen_toks": 168,
+      "decode_tps": 4.183,
+      "prefill_tps": 7.33,
+      "lru_hit_pct": 51.7,
+      "nvme_gib": 27.42,
+      "gen_sha256": "55587dcc4f4f2394",
+      "wall_s": 63.31
+    },
+    {
+      "item_id": "HumanEval_0",
+      "tier": "nvq2a58",
+      "grade_pass": false,
+      "grade_note": "FAIL: IndentationError: unexpected indent (<string>, line 14)",
+      "gen_toks": 179,
+      "decode_tps": 4.324,
+      "prefill_tps": 7.48,
+      "lru_hit_pct": 55.6,
+      "nvme_gib": 21.13,
+      "gen_sha256": "f78f592ee76a87cc",
+      "wall_s": 64.15
+    }
+  ],
+  "summary": {
+    "nvq2f68": {
+      "pass": 6,
+      "n": 8
+    },
+    "nvq2a58": {
+      "pass": 4,
+      "n": 8
+    }
+  }
+}

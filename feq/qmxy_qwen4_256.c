@@ -245,6 +245,10 @@ typedef struct {
     int lru_slru;
     int draft_vocab;
     int draft_extra[128], draft_extra_n;
+    int moe_top_k;         // 4..8, default 8 (exact baseline); <8 uses EMNLP 2026 Eq. 4 token_alpha
+    int cache_tail_min;    // 0 = off; 4..7 = CANP-Route mandatory core count (tail ranks kept if cached/in-batch)
+    float cache_tail_prob; // 0 = off; >0 = fetch cold tail expert if p_k / W8 >= cache_tail_prob
+    uint64_t canp_tail_kept, canp_tail_skipped;
     // Multimodal vision state (vision weights freed BEFORE LLM starts; only [img_n, 2048] floats kept!)
     float *img_embeds;
     int img_n, img_gh, img_gw, img_cursor, rope_delta;
@@ -790,19 +794,63 @@ static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][
         e->pref_active = 0;
     }
 
+    int raw_i[MAX_K][8];
+    float raw_p[MAX_K][8], inv_w8[MAX_K];
     for (int t = 0; t < K; t++) {
         float *rlogits = rlogits_k[t];
         qmxy_softmax(rlogits, 256);
-        float wsum = 0.0f;
+        float wsum8 = 0.0f;
         for (int k = 0; k < 8; k++) {
             int bi = 0; float bv = -1.0f;
             for (int i = 0; i < 256; i++) if (rlogits[i] > bv) { bv = rlogits[i]; bi = i; }
-            top_i[t][k] = bi; top_w[t][k] = bv; rlogits[bi] = -1.0f; wsum += bv;
+            raw_i[t][k] = bi; raw_p[t][k] = bv; rlogits[bi] = -1.0f; wsum8 += bv;
         }
-        float inv_ws = 1.0f / (wsum > 1e-12f ? wsum : 1.0f);
-        top_cnt[t] = 8;
-        for (int k = 0; k < 8; k++) {
-            top_w[t][k] *= inv_ws;
+        inv_w8[t] = 1.0f / (wsum8 > 1e-12f ? wsum8 : 1.0f);
+    }
+    int r_lim = (e->moe_top_k >= 4 && e->moe_top_k <= 8) ? e->moe_top_k : 8;
+    if (e->cache_tail_min <= 0 || e->cache_tail_min >= r_lim) {
+        // Static Top-r with exact EMNLP 2026 Eq. 4 token_alpha (for r_lim==8, 100% bit-exact to v2.1)
+        for (int t = 0; t < K; t++) {
+            top_cnt[t] = r_lim;
+            for (int k = 0; k < r_lim; k++) {
+                top_i[t][k] = raw_i[t][k];
+                top_w[t][k] = raw_p[t][k] * inv_w8[t];
+            }
+        }
+    } else {
+        // CANP-Route: keep top-cmin unconditionally; keep tail ranks if cached, in-batch, or p_k/W8 >= tau
+        int cmin = e->cache_tail_min;
+        uint8_t in_batch[256] = {0};
+        for (int t = 0; t < K; t++) {
+            for (int k = 0; k < cmin; k++) in_batch[raw_i[t][k]] = 1;
+            if (e->cache_tail_prob > 0.0f) {
+                for (int k = cmin; k < r_lim; k++) {
+                    if (raw_p[t][k] * inv_w8[t] >= e->cache_tail_prob) in_batch[raw_i[t][k]] = 1;
+                }
+            }
+        }
+        for (int t = 0; t < K; t++) {
+            int cnt = 0;
+            for (int k = 0; k < r_lim; k++) {
+                int eid = raw_i[t][k];
+                float rw = raw_p[t][k] * inv_w8[t];
+                int keep = (k < cmin) || (e->cca_hot_gu[l][eid] != NULL) ||
+                           qmxy_lru_is_cached(e->lru, l, eid) || in_batch[eid] ||
+                           (e->cache_tail_prob > 0.0f && rw >= e->cache_tail_prob);
+                if (keep) {
+                    top_i[t][cnt] = eid;
+                    top_w[t][cnt] = rw;
+                    cnt++;
+                    if (k >= cmin) e->canp_tail_kept++;
+                } else {
+                    e->canp_tail_skipped++;
+                }
+            }
+            top_cnt[t] = cnt;
+        }
+    }
+    for (int t = 0; t < K; t++) {
+        for (int k = 0; k < top_cnt[t]; k++) {
             int eid = top_i[t][k];
             int idx = -1;
             for (int u = 0; u < n_u; u++) if (u_ids[u] == eid) { idx = u; break; }
@@ -1020,27 +1068,29 @@ static void forward_k(eng_t *e, const int *toks, int K, int want_logits, int mai
     if (out_h) for (int t = 0; t < K; t++) memcpy(out_h[t], xh[t], Q4_HC_DIM * sizeof(float));
     if (!want_logits) return;
     double tlm0 = now_s();
-    hc_batch(e, e->p_hc_norm_f, e->p_hc_dn_f, e->p_hc_up_f, NULL, K, xh, fh, inj, 0);
+    int lm_off = (want_logits == 2 && K > 1) ? (K - 1) : 0;
+    int lm_k   = (want_logits == 2 && K > 1) ? 1 : K;
+    hc_batch(e, e->p_hc_norm_f, e->p_hc_dn_f, e->p_hc_up_f, NULL, lm_k, xh + lm_off, fh, inj, 0);
     if (main_bhdr_k > 0) {
-        for (int t = 0; t < K; t++) {
+        for (int t = 0; t < lm_k; t++) {
             memcpy(frot[t], fh[t], Q4_HIDDEN * sizeof(float));
             qmxy_fwht_rows_inplace(frot[t], Q4_HIDDEN);
             float lv = 0, mg = 0;
-            preds[t] = bhdr_lm_head_q256(e, fh[t], frot[t], main_bhdr_k, 0, &lv, &mg, NULL);
-            if (lvs) lvs[t] = lv;
+            preds[lm_off + t] = bhdr_lm_head_q256(e, fh[t], frot[t], main_bhdr_k, 0, &lv, &mg, NULL);
+            if (lvs) lvs[lm_off + t] = lv;
         }
     } else {
         static QMXY_ALIGN(32) int8_t xq[MAX_K][8192];
         static QMXY_ALIGN(32) float xsc_t8[8 * 8], logits[MAX_K][Q4_VOCAB];
         static QMXY_ALIGN(32) int32_t xsum_t8[8 * 8];
         const int8_t *xqk[MAX_K]; float *lp[MAX_K];
-        for (int t = 0; t < K; t++) { memcpy(frot[t], fh[t], Q4_HIDDEN * sizeof(float)); lp[t] = logits[t]; }
-        quant_k_q4_256(K, Q4_HIDDEN, frot, xq, xsc_t8, xsum_t8, xqk);
-        q4_256_batch_dispatch(e->p_lm_head, Q4_VOCAB, Q4_HIDDEN, K, xqk, xsc_t8, xsum_t8, lp, e->num_threads);
-        for (int t = 0; t < K; t++) {
+        for (int t = 0; t < lm_k; t++) { memcpy(frot[t], fh[t], Q4_HIDDEN * sizeof(float)); lp[t] = logits[t]; }
+        quant_k_q4_256(lm_k, Q4_HIDDEN, frot, xq, xsc_t8, xsum_t8, xqk);
+        q4_256_batch_dispatch(e->p_lm_head, Q4_VOCAB, Q4_HIDDEN, lm_k, xqk, xsc_t8, xsum_t8, lp, e->num_threads);
+        for (int t = 0; t < lm_k; t++) {
             int bi = 0; float bv = logits[t][0];
             for (int i = 1; i < Q4_VOCAB; i++) if (logits[t][i] > bv) { bv = logits[t][i]; bi = i; }
-            preds[t] = bi; if (lvs) lvs[t] = bv;
+            preds[lm_off + t] = bi; if (lvs) lvs[lm_off + t] = bv;
         }
     }
     e->p_lm += now_s() - tlm0;
@@ -1161,7 +1211,7 @@ static int mtp_step(eng_t *e, const float *prev_h, int tok_in, size_t pos, int w
 
 static int ngram_find_draft(const int *hist, int n_hist, int max_d, int *out_draft) {
     if (n_hist < 4 || max_d <= 0) return 0;
-    for (int ng = 5; ng >= 3; ng--) {
+    for (int ng = 8; ng >= 3; ng--) {
         if (n_hist <= ng) continue;
         for (int pos = n_hist - ng - 1; pos >= 0; pos--) {
             int ok = 1;
@@ -1181,15 +1231,16 @@ static int ngram_find_draft(const int *hist, int n_hist, int max_d, int *out_dra
 
 int main(int argc, char **argv) {
     if (argc < 5) {
-        fprintf(stderr, "Usage: %s <q4_256_dir> <kernel_a_dir> <engram_a> <engram_b> [--tokens ...] [--gen 64] [--lru-mb 1200] [--vq4-dir d] [--mtp-dir d] [--mtp-k 8] [--bhdr-k 8] [--main-bhdr-k 16] [--mtp-top-k 4] [--mtp-min-margin 0.0] [--cca-hot csv] [--cca-hot-k 8] [--threads 4] [--io-threads 4]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <q4_256_dir> <kernel_a_dir> <engram_a> <engram_b> [--tokens ...] [--gen 64] [--lru-mb 1200] [--lru-policy lru|slru] [--vq4-dir d] [--mtp-dir d] [--mtp-k 8] [--bhdr-k 8] [--main-bhdr-k 16] [--mtp-top-k 4] [--mtp-min-margin 0.0] [--moe-top-k 8] [--cache-tail-min 0] [--cache-tail-prob 0.0] [--cca-hot csv] [--cca-hot-k 8] [--threads 4] [--io-threads 4]\n", argv[0]);
         return 1;
     }
     const char *dir_256 = argv[1], *dir_a = argv[2], *dir_ea = argv[3], *dir_eb = argv[4];
-    const char *tok_str = "9707", *vq4_dir = NULL, *rvq92_dir = NULL, *nvq2f68_dir = NULL, *mtp_dir = NULL, *cca_hot = NULL, *vision_dir = NULL, *img_patches = NULL, *gpu_mode = "auto", *lru_policy = "slru";
+    const char *tok_str = "9707", *vq4_dir = NULL, *rvq92_dir = NULL, *nvq2f68_dir = NULL, *mtp_dir = NULL, *cca_hot = NULL, *vision_dir = NULL, *img_patches = NULL, *gpu_mode = "auto", *lru_policy = "lru";
     size_t lru_mb = 1200, max_ctx = 4096;
     int gen_n = 64, threads = 4, io_threads = 4, mtp_k = 1, bhdr_k = 8, main_bhdr_k = 0, mtp_top_k = 4, cca_hot_k = 0, vq4_bits = 7, prefetch_k = 0, mnorm_prefetch = 0;
     int adaptive_mtp = 0, ngram_draft = 0, draft_vocab = 0;
-    float min_margin = 0.0f, mtp_p_stop = 0.0f, mtp_p_cum = 0.0f;
+    int moe_top_k = 8, cache_tail_min = 0;
+    float min_margin = 0.0f, mtp_p_stop = 0.0f, mtp_p_cum = 0.0f, cache_tail_prob = 0.0f;
     for (int i = 5; i < argc; i++) {
         if (!strcmp(argv[i], "--tokens") && i+1<argc) tok_str = argv[++i];
         else if (!strcmp(argv[i], "--gen") && i+1<argc) gen_n = atoi(argv[++i]);
@@ -1218,6 +1269,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--mtp-p-cum") && i+1<argc) mtp_p_cum = strtof(argv[++i], NULL);
         else if (!strcmp(argv[i], "--adaptive-mtp")) adaptive_mtp = 1;
         else if (!strcmp(argv[i], "--ngram-draft")) ngram_draft = 1;
+        else if (!strcmp(argv[i], "--moe-top-k") && i+1<argc) moe_top_k = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--cache-tail-min") && i+1<argc) cache_tail_min = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--cache-tail-prob") && i+1<argc) cache_tail_prob = strtof(argv[++i], NULL);
         else if (!strcmp(argv[i], "--cca-hot") && i+1<argc) cca_hot = argv[++i];
         else if (!strcmp(argv[i], "--cca-hot-k") && i+1<argc) cca_hot_k = atoi(argv[++i]);
     }
@@ -1232,7 +1286,14 @@ int main(int argc, char **argv) {
     eng.pref_mnorm = mnorm_prefetch > 0;
     eng.lru_slru = (strcmp(lru_policy, "lru") != 0);
     eng.draft_vocab = draft_vocab;
+    eng.moe_top_k = moe_top_k;
+    eng.cache_tail_min = cache_tail_min;
+    eng.cache_tail_prob = cache_tail_prob;
     eng.eos_id = 248044; eng.ple_ctx[0] = eng.eos_id; eng.ple_ctx[1] = eng.eos_id;
+    if (moe_top_k != 8 || cache_tail_min > 0) {
+        printf("ROUTING: moe_top_k=%d cache_tail_min=%d cache_tail_prob=%.3f (EMNLP 2026 Eq. 4 token_alpha)\n",
+               moe_top_k, cache_tail_min, cache_tail_prob);
+    }
 
     // Encode image BEFORE allocating 1.6 GiB LLM LRU so 441 MiB vision weights are freed at peak=441 MiB!
     if (vision_dir && img_patches) {
@@ -1472,7 +1533,7 @@ int main(int argc, char **argv) {
         int rem = n_prompt - i, ch = rem >= pch_max ? pch_max : rem, wl = (i + ch == n_prompt);
         int preds[MAX_K] = {0}; float lvs[MAX_K] = {0};
         eng.cur_pt = mrope_t + i; eng.cur_ph = mrope_h + i; eng.cur_pw = mrope_w + i;
-        forward_k(&eng, prompt + i, ch, wl, eng.mtp.enabled ? eng.mtp.main_bhdr_k : main_bhdr_k, NULL, preds, lvs, eng.mtp.enabled ? out_h : NULL);
+        forward_k(&eng, prompt + i, ch, wl ? 2 : 0, eng.mtp.enabled ? eng.mtp.main_bhdr_k : main_bhdr_k, NULL, preds, lvs, eng.mtp.enabled ? out_h : NULL);
         eng.cur_pt = eng.cur_ph = eng.cur_pw = NULL;
         if (eng.mtp.enabled) {
             for (int j = 0; j < ch; j++) {
@@ -1632,6 +1693,11 @@ int main(int argc, char **argv) {
                (unsigned long long)eng.pref_hits, (unsigned long long)eng.pref_actual_cold,
                100.0*(double)eng.pref_hits/(double)(eng.pref_actual_cold+1e-9), (unsigned long long)eng.pref_issued);
     printf("\n");
+    if (eng.canp_tail_kept + eng.canp_tail_skipped > 0) {
+        printf("CANP STATS: tail_kept=%llu tail_skipped=%llu (skip_rate=%.1f%%)\n",
+               (unsigned long long)eng.canp_tail_kept, (unsigned long long)eng.canp_tail_skipped,
+               100.0*(double)eng.canp_tail_skipped/(double)(eng.canp_tail_kept + eng.canp_tail_skipped));
+    }
     printf("[RSS] after_gen: maxrss = %.1f MiB\n", qmxy_maxrss_mib());
     qmxy_gpu_shutdown();
     return 0;

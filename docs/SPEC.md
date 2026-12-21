@@ -1,4 +1,4 @@
-# FEQ Binary Format & Runtime Specification (v2.0)
+# FEQ Binary Format & Runtime Specification (v3.0)
 
 This specification defines the exact on-disk byte layouts for **FEQ (Framework, Engine & Quantized Packaging)** so anyone can write exporters or runtime kernels for **any** dense LLM, sparse MoE, hybrid SSM/DeltaNet, or Vision-Language model in any language.
 
@@ -159,5 +159,31 @@ FEQ v2.0 upgrades the speculative drafting, I/O queuing, cache policy, and FP re
 - **eDRAM BPE-Prefix Draft Head (`--draft-vocab N`, default `65536`):** Scores the first `N` contiguous `lm_head` rows (`98.90%` vocab coverage at `65K`; `97.92%` at `49K` = `51.1 MB` inside `64 MB` eDRAM) plus EOS `{248044, 248046}` and any rare prompt/generated tokens `>= N`. Main verifier (`forward_k`) always stays exact full `248,320` vocab.
 - **Pre-Append Exact-Softmax Adaptive MTP (`--adaptive-mtp --mtp-p-stop 0.50 --mtp-p-cum 0.25`):** Computes exact softmax `p_top1` on the draft head, drops low-confidence drafts *before* appending to `vtoks[]` (avoiding wasted cold SSD reads), adapts draft depth via EMA, and enforces a 3-reject skip cooldown.
 - **Zero-Cost N-Gram Drafter (`--ngram-draft`):** Matches 3–5-grams from prompt+output history with `want_l=0` MTP KV catch-up.
-- **64-Slot Pipelined Async I/O + SLRU (`--lru-policy slru|lru`, `IO_MAX_REQS 128`):** Expands cold expert batch queue from `32 → 64` and separates speculative/prefetch probation (`use_count=0`), real-miss probation (`1`), and protected working set (`>=2`, capped at `75%`).
+- **64-Slot Pipelined Async I/O + Pure `LRU` Default (`--lru-policy lru|slru`, `IO_MAX_REQS 128`):** Expands cold expert batch queue from `32 → 64` and insertion-sorts miss `pread()` calls in ascending LBA offset order. FEQ v2.1 defaults to pure `LRU` (eliminating v2.0 SLRU prefill poisoning: median NVMe reads `-34.5%`, hit rate `52.0% → 63.1%`, `16/16` bit-exact SHA-256 vs v2.0; see `benchmarks/feq_v2_1_2026-12-21/REPORT.md`). Optional `--lru-policy slru` enables Spec-Shield LRU (`12.5%` cap on unconfirmed speculative-only slots).
+- **Last-Token-Only Prefill `lm_head` (`want_logits=2`):** Skips `7/8` wasted `248,320`-vocab `lm_head` matvecs on the final prefill chunk.
 - **Deterministic `K=1..8` Parity:** Fixed-rank MoE reduction (`slot_out[MAX_K][8][Q4_HIDDEN]`), unified `(wsc * lsc) * xs[b]` scale order across `nvq2f68` / `vq4_u32` / `vq4_u45`, and unified single-accumulator `f16_slice_fn` (`K=1`) with `f16_batch_slice_fn` (`K>=2`).
+
+---
+
+## 9. FEQ v3.0 Norm-Preserving & Cache-Aware Routing (`Eq. 4` + `CANP-Route`)
+
+Designed by **TheAiCollective.art** to eliminate cold NVMe tail misses in SSD-streaming MoE inference **without** re-encoding weights or triggering residual norm overshoot:
+
+1. **Norm-Preserving Test-Time Expert Reduction (`--moe-top-k R`, default `8`, range `4..8`):**
+   - Computes full softmax probabilities `p = softmax(router_logits)` over all `256` experts and captures exact Top-8 `(raw_i[0..7], raw_p[0..7])` along with the **original Top-8 probability mass** $W_8 = \sum_{j=0}^{7} p_{\text{raw}[j]}$.
+   - Following Ebing & Glavaš (*"Watch Your Norms: On Test-Time Expert Reduction in Multilingual MoEs"*, EMNLP 2026, Eq. 4 `token_alpha`), surviving Top-`R` weights are scaled by $\alpha_{\text{token}} = W_R / W_8$, which reduces algebraically to dividing each kept probability by $W_8$:
+     $$w_i = \frac{p_i}{W_8}$$
+   - For `R = 8`, behavior is 100% bit-exact identical to FEQ v2.1. For `R = 6`, routing is cache-independent and preserves **100% bit-exact `K=1` vs `MTP K=8` SHA-256 parity** via fixed-rank MoE reduction.
+
+2. **`CANP-Route` — Cache-Aware Norm-Preserving Routing (`--cache-tail-min M`, `--cache-tail-prob T`):**
+   - Always keeps the core Top-`M` experts (`k < M`) unconditionally for every token in the batch.
+   - Builds an intra-batch presence bitmap `in_batch[256]` marking all core Top-`M` experts (plus any tail expert meeting `p_k / W_8 >= T` when `T > 0`).
+   - For each tail rank `M <= k < R`, keeps expert `eid` **for free** if it is:
+     1. Pinned in `cca_hot`, OR
+     2. Already resident in the live LRU (`qmxy_lru_is_cached(e->lru, l, eid)`), OR
+     3. Already marked in `in_batch[eid]` (fetched by another token in the same speculative `K`-token batch), OR
+     4. Above the high-mass safety escape hatch (`T > 0 && p_k / W_8 >= T`).
+   - Otherwise skips the cold NVMe miss and leaves surviving weights scaled by $1 / W_8$ (exact Eq. 4 norm preservation).
+
+3. **Extended 8-Gram Suffix Drafter (`ngram_find_draft`):**
+   - Scans longest exact suffix match from `ng = 8` down to `3` across prompt + generated history (100% lossless; verified by exact full-vocab target model).
