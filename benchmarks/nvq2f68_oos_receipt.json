@@ -1,0 +1,19 @@
+{
+  "format": "FEQ-NVQ2F-68",
+  "bytes_per_256w": 68,
+  "bpw": 2.125,
+  "codebooks": 16,
+  "entries_per_cb": 16,
+  "dim": 2,
+  "group_weights": 64,
+  "source": "Q4_256_FWHT",
+  "layers": [1, 10, 20, 30, 39],
+  "train_exps": [0, 16],
+  "oos_exps": [16, 24],
+  "train_s": 0.76,
+  "oos_snr_fp32_cb_db": 10.7252,
+  "oos_snr_u7_cb_db": 10.7184,
+  "oos_snr_u6_cb_db": 10.6984,
+  "oos_cos_u6": 0.95648,
+  "per_layer_u6_db": {"L01": 10.696, "L10": 10.692, "L20": 10.697, "L30": 10.706, "L39": 10.700}
+}

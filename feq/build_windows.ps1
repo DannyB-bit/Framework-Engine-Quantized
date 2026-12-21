@@ -2,11 +2,13 @@
 # Usage (PowerShell):
 #   .\engine\build_windows.ps1              # Core ~29.6 GiB multimodal weights, builds .exe, runs autotune, starts chat
 #   .\engine\build_windows.ps1 -Full        # Also downloads optional 15.2 GiB exact Q4_256 experts
+#   .\engine\build_windows.ps1 -Nvq2f68     # Also downloads optional 8.0 GiB FEQ-NVQ2F-68 vpshufb experts (10.70 dB, 2.0-2.6x faster MoE!)
 #   .\engine\build_windows.ps1 -Rvq92       # Also downloads optional 10.8 GiB RVQ92_sym10 experts (13.72 dB, 16 GiB RAM!)
 #   .\engine\build_windows.ps1 -NoChat      # Build + download only
 #   .\engine\build_windows.ps1 -UseCuda     # Force CUDA backend if nvcc is installed
 param(
     [switch]$Full,
+    [switch]$Nvq2f68,
     [switch]$Rvq92,
     [switch]$NoChat,
     [switch]$UseCuda,
@@ -75,6 +77,7 @@ if ($Clang) {
 $Py = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "python3" }
 $DlArgs = @("$ScriptDir\download_weights.py", "--repo-id", $RepoId, "--weights-dir", $WeightsDir)
 if ($Full) { $DlArgs += "--full" }
+if ($Nvq2f68) { $DlArgs += "--nvq2f68" }
 if ($Rvq92) { $DlArgs += "--rvq92" }
 & $Py @DlArgs
 if ($LASTEXITCODE -ne 0) { throw "Weight download failed (exit $LASTEXITCODE). Re-run to resume." }

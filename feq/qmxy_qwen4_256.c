@@ -208,10 +208,11 @@ typedef struct {
     uint16_t *kv_k[Q4_NUM_LAYERS], *kv_v[Q4_NUM_LAYERS];
     size_t max_ctx, seq_pos;
 
-    int expert_mode; // 0 = Q4_256, 1 = VQ4_256, 2 = RVQ92_sym10
+    int expert_mode; // 0 = Q4_256, 1 = VQ4_256, 2 = RVQ92_sym10, 3 = NVQ2F-68
     QMXY_ALIGN(32) float vq4_lut[128][4];
     QMXY_ALIGN(32) float rvq_cb1[1024][8];
     QMXY_ALIGN(32) float rvq_cb2[1024][8];
+    QMXY_ALIGN(32) float nvq2f68_cb[16][16][2];
 
     uint8_t *cca_hot_gu[Q4_NUM_LAYERS][Q4_NUM_EXPERTS];
     uint8_t *cca_hot_dn[Q4_NUM_LAYERS][Q4_NUM_EXPERTS];
@@ -683,7 +684,9 @@ static void moe_b256_worker(int tid, int nt, void *v) {
             gu_p[m] = gu_o[m]; dn_p[m] = dno[m];
             for (int b = 0; b < 8; b++) { g_xsc_t8[b * 8 + m] = mb->xsc[t][b]; g_xsum_t8[b * 8 + m] = mb->xsum[t][b]; }
         }
-        if (em == 2) {
+        if (em == 3) {
+            qmxy_nvq2f68_batch_1t(mb->gu[u], 1024, Q4_HIDDEN, nu, g_xqk, g_xsc_t8, g_xsum_t8, gu_p);
+        } else if (em == 2) {
             qmxy_rvq92_sym10_batch_1t(mb->gu[u], 1024, Q4_HIDDEN, nu, g_xrk, gu_p);
         } else if (em == 1) {
             qmxy_vq4_u32_batch_1t(mb->gu[u], 1024, Q4_HIDDEN, nu, g_xqk, g_xsc_t8, g_xsum_t8, gu_p);
@@ -702,7 +705,9 @@ static void moe_b256_worker(int tid, int nt, void *v) {
                 d_xsum_t8[m] = xm[0]; d_xsum_t8[8 + m] = xm[1];
             }
         }
-        if (em == 2) {
+        if (em == 3) {
+            qmxy_nvq2f68_batch_1t(mb->dn[u], Q4_HIDDEN, 512, nu, d_xqk, d_xsc_t8, d_xsum_t8, dn_p);
+        } else if (em == 2) {
             qmxy_rvq92_sym10_batch_1t(mb->dn[u], Q4_HIDDEN, 512, nu, d_xrk, dn_p);
         } else if (em == 1) {
             qmxy_vq4_u32_batch_1t(mb->dn[u], Q4_HIDDEN, 512, nu, d_xqk, d_xsc_t8, d_xsum_t8, dn_p);
@@ -1113,7 +1118,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     const char *dir_256 = argv[1], *dir_a = argv[2], *dir_ea = argv[3], *dir_eb = argv[4];
-    const char *tok_str = "9707", *vq4_dir = NULL, *rvq92_dir = NULL, *mtp_dir = NULL, *cca_hot = NULL, *vision_dir = NULL, *img_patches = NULL, *gpu_mode = "auto";
+    const char *tok_str = "9707", *vq4_dir = NULL, *rvq92_dir = NULL, *nvq2f68_dir = NULL, *mtp_dir = NULL, *cca_hot = NULL, *vision_dir = NULL, *img_patches = NULL, *gpu_mode = "auto";
     size_t lru_mb = 1200, max_ctx = 4096;
     int gen_n = 64, threads = 4, io_threads = 4, mtp_k = 1, bhdr_k = 8, main_bhdr_k = 0, mtp_top_k = 4, cca_hot_k = 0, vq4_bits = 7, prefetch_k = 0;
     float min_margin = 0.0f;
@@ -1126,6 +1131,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--io-threads") && i+1<argc) io_threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--vq4-dir") && i+1<argc) vq4_dir = argv[++i];
         else if (!strcmp(argv[i], "--rvq92-dir") && i+1<argc) rvq92_dir = argv[++i];
+        else if (!strcmp(argv[i], "--nvq2f68-dir") && i+1<argc) nvq2f68_dir = argv[++i];
         else if (!strcmp(argv[i], "--vq4-bits") && i+1<argc) vq4_bits = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--prefetch-k") && i+1<argc) prefetch_k = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--vision-dir") && i+1<argc) vision_dir = argv[++i];
@@ -1283,7 +1289,20 @@ int main(int argc, char **argv) {
         printf("CCA hot core pinned: %d Q4_256 experts (%.1f MiB RAM)\n", eng.cca_hot_loaded, (double)eng.cca_hot_loaded*(Q4_256_GU_EXP+Q4_256_DN_EXP)/1048576.0);
     }
 
-    if (rvq92_dir) {
+    if (nvq2f68_dir) {
+        eng.expert_mode = 3;
+        snprintf(p, sizeof(p), "%s/nvq2f68_cb_16x16x2_f32.bin", nvq2f68_dir);
+        FILE *cf = fopen(p, "rb");
+        if (!cf || fread(eng.nvq2f68_cb, 1, sizeof(eng.nvq2f68_cb), cf) != sizeof(eng.nvq2f68_cb)) {
+            if (cf) fclose(cf);
+            fprintf(stderr, "ERROR: Missing NVQ2F-68 codebook at %s\n", p);
+            return 6;
+        }
+        fclose(cf);
+        qmxy_nvq2f68_init(eng.nvq2f68_cb);
+        eng.lru = qmxy_lru_create_single(nvq2f68_dir, "%s/layer_%02d.nvq2f68", 40, 256, 8192ULL*68ULL, 4096ULL*68ULL, lru_mb * 1048576ULL);
+        printf("EXPERT TIER: FEQ-NVQ2F-68 vpshufb (68 B/256w, 2.125 bpw, 10.70 dB OOS, 16x16x2 u6, %d LRU slots in %zu MiB)\n", qmxy_lru_slot_count(eng.lru), lru_mb);
+    } else if (rvq92_dir) {
         eng.expert_mode = 2;
         snprintf(p, sizeof(p), "%s/rvq92_cb1_sym10_1024x8_f32.bin", rvq92_dir);
         FILE *f1 = fopen(p, "rb");

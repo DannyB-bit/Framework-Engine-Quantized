@@ -137,7 +137,9 @@ Run the **complete, unmodified `Qwen/Qwen4-35B-A3B`** (`40L × 256 = 10,240` exp
 git clone https://github.com/DannyB-bit/Framework-Engine-Quantized.git
 cd Framework-Engine-Quantized
 ./feq/build_and_run.sh            # Core 29.61 GiB multimodal pack
-# ./feq/build_and_run.sh --full   # + optional 15.23 GiB exact Q4_256 experts
+# ./feq/build_and_run.sh --nvq2f68 # + optional 7.97 GiB FEQ-NVQ2F-68 vpshufb experts (+0.54 dB, 2.0-2.1x MoE!)
+# ./feq/build_and_run.sh --rvq92   # + optional 10.78 GiB RVQ92_sym10 middle-tier experts (13.72 dB)
+# ./feq/build_and_run.sh --full    # + optional 15.23 GiB exact Q4_256 experts
 ```
 
 **Windows 10/11 (PowerShell — MSVC `cl.exe`, LLVM `clang`, or MSYS2 `gcc` + optional CUDA):**
@@ -190,12 +192,13 @@ Tested on **`MacBookPro14,2`** (`i5-7267U` **2C/4T**, **8 GiB LPDDR3**, `64 MB e
 | **`Q4_0_FWHT`** (`144 B`) | `4.50 bpw` | `20.43 dB` OOS vs `20.15 dB` plain `Q4_0` (`+0.70 dB` L1, `lm_head KL = 0.0030`) | **Winner (dense)** |
 | **`Q4_256_FWHT`** (`130 B`) | `4.06 bpw` | LS-fitted single FP16 scale, saves **`~200 MiB`** dense RAM | **Winner (packed dense)** |
 | **`RVQ92_sym10`** (`92 B`, `2×32 KiB` L1d cb) | `2.88 bpw` | **`13.721 dB` OOS** (`cos=0.97854`) — beats `Q3_0_FWHT` (`112 B`, `13.258 dB`) by **`+0.463 dB`** in `18%` fewer bytes & `VQ4_256` by **`+3.559 dB`** | **LIVE (`--rvq92`, `16 GiB` tier)** |
-| **`VQ4_256`** (`66 B`, `2 KiB` LUT) | `2.06 bpw` | **`10.162 dB` OOS** (`cos=0.95061`) — crushes `Q2_0_FWHT` (`80 B`, `4.89 dB`) by **`+5.27 dB`** | **LIVE (default `8 GiB` tier)** |
+| **`FEQ-NVQ2F-68`** (`68 B`, `2 KiB` `16×16×2` cb) | `2.125 bpw` | **`10.698 dB` OOS** `u6` (`cos=0.95648`, `+0.536 dB` vs `VQ4_256`), **`2.86×`** kernel / **`2.0–2.1×`** end-to-end `MOE` (`1.10–1.22×` prefill; `vpshufb`/`vtbl`) | **LIVE (`--nvq2f68`, `7.97 GiB` fast tier)** |
+| **`VQ4_256`** (`66 B`, `2 KiB` LUT) | `2.06 bpw` | **`10.162 dB` OOS** (`cos=0.95061`) — crushes `Q2_0_FWHT` (`80 B`, `4.89 dB`) by **`+5.27 dB`** | **LIVE (default `8 GiB` core tier)** |
 | **`VQ8_256`** (`34 B`) | `1.06 bpw` | `4.909 dB` OOS (`cos=0.82286`, `anti128` vs `free256` flat within `0.003 dB`) — beats `Q2_0_FWHT` in `2.35×` fewer bytes; needs QAT past Shannon wall | Codec win / PTQ tapped out |
 | **`VQ16_256`** (`18 B`) | `0.56 bpw` | `2.37 dB`, `0.284` MoE8 cosine (`>92%` noise/layer) | **Rejected (entropy floor)** |
 
 > **Origin & Lineage (Language U / Glyphs / `ALIEN-CODE`):** FEQ's compact symbol codecs grew out of TheAiCollective.art's **Language U / glyph / `ALIEN-CODE`** research (*pack multi-weight geometry into compact symbols that execute straight in SIMD machine code*):
-> - **Live in runtime:** `VQ4_256` (`1 B` = `4` weights → `1 KiB` `u4/u5/u7` `maddubs` table) and **`RVQ92_sym10`** (`11-bit` antipodal dual-codebook + `peel4` coordinate-descent peeling + joint `2×2` LS, `32 KiB × 2` L1d-resident tables, `1.044 ms/exp` K=1 / `4.269 ms/exp` K=8 1T AVX2 on real `layer_00.rvq92`).
+> - **Live in runtime:** `VQ4_256` (`1 B` = `4` weights → `1 KiB` `u4/u5/u7` `maddubs` table), **`FEQ-NVQ2F-68`** (`16` in-register `16×2D` codebooks per 64w group via `vpshufb`/`vqtbl1q_u8`, **`2.0–2.1×` faster end-to-end `MOE`**, **`1.10–1.22×` faster prefill**; 40-run receipt in [`benchmarks/nvq2f68_2026-12-20/REPORT.md`](benchmarks/nvq2f68_2026-12-20/REPORT.md) — **note honestly:** decode on 8 GiB NVMe streaming stays ~parity `2.651` vs `2.588 t/s` unpaired med / `0.987×` paired med because SSD wait dominates; projected `~5.16 t/s` RAM-resident on 16 GiB+ hosts), and **`RVQ92_sym10`** (`11-bit` antipodal dual-codebook + `peel4` coordinate-descent peeling + joint `2×2` LS, `32 KiB × 2` L1d-resident tables, `1.044 ms/exp` K=1 / `4.269 ms/exp` K=8 1T AVX2 on real `layer_00.rvq92`).
 > - **Tournament-proven / not ready for raw PTQ chat:** `VQ8_256` (`4.909 dB` ceiling without QAT distillation).
 > - **Rejected honestly:** sub-1-bpw `VQ16_256` (`2.37 dB`), eDRAM `2× RVQ16` pointer gathers, and symbolic prompt/token compression (prompts stay on exact BPE + `main-bhdr-k=0` verifier).
 
@@ -248,15 +251,17 @@ Framework-Engine-Quantized/
 │   ├── build_and_run.sh / build_windows.ps1 / build_android.sh / download_weights.py
 │   ├── chat_qwen4.py / qwen4_bpe.py / prep_image_patches.py
 │   ├── codebooks/rvq92_cb{1,2}_sym10_1024x8_f32.bin # L1d-resident dual antipodal codebooks (32 KiB x 2)
+│   ├── codebooks/nvq2f68_cb_16x16x2_f32.bin         # 16x16x2 in-register vpshufb codebook (2 KiB)
 │   └── vq4_lut_128x4_f32.bin         # Reference 128x4 antipodal codebook (SHA-256 in docs/SPEC.md)
 ├── tools/
 │   ├── feq_quantize.py               # Generic ANY-model encoder/decoder + zero-dep --selftest
 │   ├── feq_repack_q4_256.c           # Fast C/AVX2 Q4_0_FWHT (144 B) -> Q4_256_FWHT (130 B) repacker
+│   ├── export_nvq2f68.c              # AVX2 16x16x2 trainer + 40L FEQ-NVQ2F-68 encoder (10.70 dB OOS)
 │   ├── export_rvq92_sym10.py         # Dual-GPU FP16-TC RVQ92_sym10 40L exporter (13.72 dB OOS)
 │   ├── export_vision_q8row.py        # HTTP Range-streaming ViT BF16 -> Q8_row exporter
 │   ├── QWEN4_EXPORT_PROVENANCE.md    # Exact export recipes & checksums for Qwen4-35B-A3B
 │   └── README.md                     # Porting guide for new LLM / MoE / VLM architectures
-└── benchmarks/                       # Sanitized Stage E-H JSONs + RVQ92/VQ8 OOS receipt + live Gen-AI bench
+└── benchmarks/                       # Sanitized Stage E-H JSONs + NVQ2F-68 40-run + RVQ92/VQ8 OOS + live Gen-AI bench
 ```
 
 ---

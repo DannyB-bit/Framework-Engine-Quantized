@@ -476,6 +476,90 @@ void qmxy_vq4_u32_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K
     }
 }
 
+// ---- FEQ-NVQ2F-68 portable + ARM64 NEON vqtbl1q_u8 kernel ----
+static uint8_t gp_nvq2f68_w0[16][16];
+static uint8_t gp_nvq2f68_w1[16][16];
+static float gp_nvq2f68_sc = 1.0f;
+
+void qmxy_nvq2f68_init(const float (*cb)[16][2]) {
+    float amax = 0.0f;
+    for (int c = 0; c < 16; c++)
+        for (int k = 0; k < 16; k++)
+            for (int j = 0; j < 2; j++) { float a = fabsf(cb[c][k][j]); if (a > amax) amax = a; }
+    gp_nvq2f68_sc = (amax > 1e-12f) ? (amax / 31.0f) : 1.0f;
+    float inv = 1.0f / gp_nvq2f68_sc;
+    for (int c = 0; c < 16; c++)
+        for (int k = 0; k < 16; k++) {
+            int q0 = (int)lrintf(cb[c][k][0] * inv) + 32;
+            int q1 = (int)lrintf(cb[c][k][1] * inv) + 32;
+            if (q0 < 0) q0 = 0; if (q0 > 63) q0 = 63;
+            if (q1 < 0) q1 = 0; if (q1 > 63) q1 = 63;
+            gp_nvq2f68_w0[c][k] = (uint8_t)q0;
+            gp_nvq2f68_w1[c][k] = (uint8_t)q1;
+        }
+}
+
+void qmxy_nvq2f68_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K,
+                           const int8_t *const *xq_k, const float *xsc_t8, const int32_t *xsum_t8,
+                           float *const *y_k) {
+    if (K < 1) return; if (K > 8) K = 8;
+    const size_t n_blk = cols / 256, rb = n_blk * QMXY_NVQ2F68_BYTES;
+    const float lsc = gp_nvq2f68_sc;
+#ifdef QMXY_USE_NEON
+    const uint8x16_t m0f = vdupq_n_u8(0x0F);
+#endif
+    for (size_t r = 0; r < out_rows; r++) {
+        const uint8_t *row = W + r * rb;
+        float acc[8] = {0};
+        for (size_t b = 0; b < n_blk; b++) {
+            const uint8_t *pa = row + b * QMXY_NVQ2F68_BYTES;
+            uint16_t h, cbm; memcpy(&h, pa, 2); memcpy(&cbm, pa + 2, 2);
+            float wsc = qmxy_f16_to_f32(h) * lsc;
+            const uint8_t *cd = pa + 4;
+            int32_t dot[8] = {0};
+            for (int g = 0; g < 4; g++) {
+                int c = (cbm >> (g * 4)) & 0x0F;
+                size_t xo = b * 256 + (size_t)g * 64;
+#ifdef QMXY_USE_NEON
+                uint8x16_t c16 = vld1q_u8(cd + g * 16);
+                uint8x16_t il = vandq_u8(c16, m0f), ih = vshrq_n_u8(c16, 4);
+                uint8x16_t t0 = vld1q_u8(gp_nvq2f68_w0[c]), t1 = vld1q_u8(gp_nvq2f68_w1[c]);
+                int8x16_t w0l = vreinterpretq_s8_u8(vqtbl1q_u8(t0, il)), w0h = vreinterpretq_s8_u8(vqtbl1q_u8(t0, ih));
+                int8x16_t w1l = vreinterpretq_s8_u8(vqtbl1q_u8(t1, il)), w1h = vreinterpretq_s8_u8(vqtbl1q_u8(t1, ih));
+                for (int t = 0; t < K; t++) {
+                    const int8_t *xp = xq_k[t] + xo;
+                    int16x8_t p = vmull_s8(vget_low_s8(w0l), vld1_s8(xp));
+                    p = vmlal_s8(p, vget_high_s8(w0l), vld1_s8(xp + 8));
+                    p = vmlal_s8(p, vget_low_s8(w0h), vld1_s8(xp + 16));
+                    p = vmlal_s8(p, vget_high_s8(w0h), vld1_s8(xp + 24));
+                    p = vmlal_s8(p, vget_low_s8(w1l), vld1_s8(xp + 32));
+                    p = vmlal_s8(p, vget_high_s8(w1l), vld1_s8(xp + 40));
+                    p = vmlal_s8(p, vget_low_s8(w1h), vld1_s8(xp + 48));
+                    p = vmlal_s8(p, vget_high_s8(w1h), vld1_s8(xp + 56));
+                    dot[t] += vaddlvq_s16(p);
+                }
+#else
+                const uint8_t *t0 = gp_nvq2f68_w0[c], *t1 = gp_nvq2f68_w1[c];
+                for (int j = 0; j < 16; j++) {
+                    uint8_t byte = cd[g * 16 + j];
+                    int lo = byte & 15, hi = byte >> 4;
+                    int32_t a0 = t0[lo], b0 = t1[lo], a1 = t0[hi], b1 = t1[hi];
+                    for (int t = 0; t < K; t++) {
+                        const int8_t *xp = xq_k[t] + xo;
+                        dot[t] += a0 * xp[j] + b0 * xp[32 + j] + a1 * xp[16 + j] + b1 * xp[48 + j];
+                    }
+                }
+#endif
+            }
+            for (int t = 0; t < K; t++) {
+                int32_t ex = dot[t] - (xsum_t8[b * 8 + t] << 5);
+                acc[t] += wsc * xsc_t8[b * 8 + t] * (float)ex;
+            }
+        }
+        for (int t = 0; t < K; t++) y_k[t][r] = acc[t];
+    }
+}
+
 void qmxy_vq4_build_actlut(const float *x_rot, size_t cols, const float (*lut)[4], float *act_lut) {
     size_t n_blk = cols / 256;
     for (size_t b = 0; b < n_blk; b++) {

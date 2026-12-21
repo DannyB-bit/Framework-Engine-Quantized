@@ -17,6 +17,7 @@ CROSS_ARM64=0
 NO_CHAT=0
 FULL_MODE=0
 RVQ92_MODE=0
+NVQ2F68_MODE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -24,6 +25,7 @@ while [[ $# -gt 0 ]]; do
     --no-chat) NO_CHAT=1; shift ;;
     --full) FULL_MODE=1; shift ;;
     --rvq92) RVQ92_MODE=1; shift ;;
+    --nvq2f68) NVQ2F68_MODE=1; shift ;;
     --weights-dir) WEIGHTS_DIR="$2"; shift 2 ;;
     *) shift ;;
   esac
@@ -57,6 +59,9 @@ if [[ "${FULL_MODE}" -eq 1 ]]; then
 fi
 if [[ "${RVQ92_MODE}" -eq 1 ]]; then
   DL_ARGS+=("--rvq92")
+fi
+if [[ "${NVQ2F68_MODE}" -eq 1 ]]; then
+  DL_ARGS+=("--nvq2f68")
 fi
 "${PYTHON}" "${SCRIPT_DIR}/download_weights.py" "${DL_ARGS[@]}"
 

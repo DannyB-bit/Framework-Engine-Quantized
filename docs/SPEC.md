@@ -91,6 +91,27 @@ To turn every cold MoE expert miss into **1 single DMA/NVMe read** instead of 2�
 
 ---
 
+## 3c. `FEQ-NVQ2F-68` (`68 bytes / 256 weights`, `2.125 bpw`) — In-Register `vpshufb`/`vtbl` Tier
+
+Replaces `VQ4_256`'s scalar L1d table loads (`g_vq4_u32[p[0..7]]`, `~2.05 GB/s` 1T on AVX2) with **16 specialized 2D 16-entry codebooks** selected per 64-weight group in `FWHT-256` space. Every 16-entry codebook fits directly in one `xmm` register (`vpshufb` on x86 AVX2 / `vqtbl1q_u8` on ARM64 NEON), eliminating per-weight memory lookups and activation reordering completely.
+
+On strict held-out `Qwen4-35B-A3B` experts (`L01/L10/L20/L30/L39`, train `0..15`, OOS `16..23`): **`10.725 dB` FP32 cb / `10.718 dB` `u7` / `10.698 dB` `u6` (`cos = 0.95648`)** — beating `VQ4_256` (`10.162 dB`, `cos = 0.95061`) by **`+0.536 dB`** at **`2.86×` faster** 1T GU compute (`6.13` vs `2.05 GB/s` on `i5-7267U`) in only `+3.0%` bytes.
+
+| Offset | Size | Type | Meaning |
+| ---: | ---: | :--- | :--- |
+| `0..1` | `2 B` | `fp16` | Least-squares-fitted block scale $s_0$. |
+| `2..3` | `2 B` | `uint16` | `cbm`: 4 packed 4-bit codebook IDs (`(cbm >> (4*g)) & 0xF` selects codebook `c ∈ [0..15]` for 64-weight group `g ∈ {0,1,2,3}`). |
+| `4..67` | `64 B` | `uint8[4][16]` | Per 64-weight group `g`, 16 packed bytes `cd[0..15]`. For lane `j ∈ [0..15]`: low nibble `cd[j] & 0xF` encodes `(w[g*64+j], w[g*64+32+j])`; high nibble `cd[j] >> 4` encodes `(w[g*64+16+j], w[g*64+48+j])`. Matches contiguous `x_q[g*64..g*64+63]` directly with zero activation shuffling. |
+
+- **Integer `maddubs` quantization (`u6`, `bias = 32`):** Each codebook component is quantized once at load time into `[0..63]`. Worst-case pair-sum inside `int16`: `2 × (2 × 63 × 127) = 32,004 ≤ 32,767` (zero overflow). Subtract `(xsum_256 << 5)` once per 256-weight block.
+- **Reference codebook:** `feq/codebooks/nvq2f68_cb_16x16x2_f32.bin` (`2,048 B`, `float32[16][16][2]`, SHA-256: `88eb12f2707009daab4270e70e05348eef48a87e77ce9e8c3570b937abd0ff7f`).
+- **Contiguous single-`pread()` expert layout (`layer_XX.nvq2f68`):**
+  - `gate_up = 8,192 × 68 = 557,056 B` (`136 × 4,096 B` exact)
+  - `down    = 4,096 × 68 = 278,528 B` (`68 × 4,096 B` exact)
+  - `pair    = 835,584 B` (`204 × 4,096 B` exact) × `256` experts = `213,909,504 B` per file (`40` layers = **`7.969 GiB`**)
+
+---
+
 ## 4. `Q8_row` (Embeddings & Lazy Vision Tower)
 
 Used where quantization noise hurts small vocab/patch manifolds (e.g., ViT linear layers, token embeddings):

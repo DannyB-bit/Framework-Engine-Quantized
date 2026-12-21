@@ -31,6 +31,7 @@ CACHE_DIR = Path.home() / ".cache" / "qwen4_anywhere"
 
 FIXED_ENGINE_MIB = 1850
 VQ4_ALL_EXPERTS_MIB = 7950
+NVQ2F68_ALL_EXPERTS_MIB = 8200
 RVQ92_ALL_EXPERTS_MIB = 11200
 Q4_ALL_EXPERTS_MIB = 15650
 
@@ -268,10 +269,12 @@ def recommend_config(weights_dir: Path | None = None, hw: dict | None = None,
     hw = hw or probe_hardware()
     has_q4_exp = False
     has_rvq92_exp = False
+    has_nvq2f68_exp = False
     has_vq4_exp = False
     if weights_dir is not None:
         has_q4_exp = (weights_dir / "q4_256" / "experts" / "layer_00.q4_256").exists()
         has_rvq92_exp = (weights_dir / "rvq92_experts" / "layer_00.rvq92").exists()
+        has_nvq2f68_exp = (weights_dir / "nvq2f68_experts" / "layer_00.nvq2f68").exists()
         has_vq4_exp = _find_vq4_file(weights_dir) is not None
 
     total = hw["total_ram_mib"]
@@ -288,9 +291,19 @@ def recommend_config(weights_dir: Path | None = None, hw: dict | None = None,
     elif has_rvq92_exp and budget_mib >= RVQ92_ALL_EXPERTS_MIB:
         exact_q4 = False; expert_tier = "rvq92"; lru_mb = RVQ92_ALL_EXPERTS_MIB; all_pinned = True
         mode_note = "all 10,240 RVQ92_sym10 (13.72 dB) experts pinned in RAM (0 NVMe reads)"
+    elif has_nvq2f68_exp and budget_mib >= NVQ2F68_ALL_EXPERTS_MIB:
+        exact_q4 = False; expert_tier = "nvq2f68"; lru_mb = NVQ2F68_ALL_EXPERTS_MIB; all_pinned = True
+        mode_note = "all 10,240 FEQ-NVQ2F-68 (10.70 dB, vpshufb) experts pinned in RAM (0 NVMe reads)"
     elif has_vq4_exp and budget_mib >= VQ4_ALL_EXPERTS_MIB:
         exact_q4 = False; expert_tier = "vq4_256"; bits = 7; lru_mb = VQ4_ALL_EXPERTS_MIB; all_pinned = True
         mode_note = "all 10,240 VQ4_256 u7 experts pinned in RAM (0 NVMe reads)"
+    elif has_nvq2f68_exp:
+        exact_q4 = False; expert_tier = "nvq2f68"
+        cap_lru = min(budget_mib, NVQ2F68_ALL_EXPERTS_MIB)
+        if total <= 9000:
+            cap_lru = min(cap_lru, 1200.0 if hw.get("is_android") else 1600.0)
+        lru_mb = int(max(512, (cap_lru // 100) * 100))
+        mode_note = "streaming FEQ-NVQ2F-68 (10.70 dB, vpshufb) experts from storage"
     elif not has_vq4_exp and has_rvq92_exp:
         exact_q4 = False; expert_tier = "rvq92"; lru_mb = int(max(512, min(budget_mib, RVQ92_ALL_EXPERTS_MIB)) // 100 * 100)
         mode_note = "streaming RVQ92_sym10 experts from storage"
@@ -320,7 +333,7 @@ def recommend_config(weights_dir: Path | None = None, hw: dict | None = None,
         thread_note = "heuristic (build qmxy_tune for live microbenchmark sweep)"
 
     warnings: list[str] = []
-    if not has_q4_exp and not has_rvq92_exp and not has_vq4_exp and weights_dir is not None:
+    if not has_q4_exp and not has_rvq92_exp and not has_nvq2f68_exp and not has_vq4_exp and weights_dir is not None:
         warnings.append(f"No expert weights found under {weights_dir}. Run build_and_run.sh / build_windows.ps1 / build_android.sh.")
     if hw.get("is_android") and total > 0 and total < 5500:
         warnings.append(f"Android device reports only {total/1024:.1f} GiB RAM; Android LMK may terminate 35B inference (<6 GiB RAM is tight).")
@@ -366,7 +379,7 @@ def main() -> None:
     print(f"RAM:     {hw['total_ram_mib']/1024:.2f} GiB total, {hw['avail_ram_mib']/1024:.2f} GiB available (LRU budget ~{res['notes']['budget_mib']:.0f} MiB)")
     if tune:
         print(f"GPU:     {tune.get('gpu_backend')} ({tune.get('gpu_name')}, parity={tune.get('gpu_parity_ok')}, {tune.get('gpu_ms')}ms vs CPU {tune.get('best_thread_ms')}ms -> prefer_gpu={tune.get('prefer_gpu')})")
-    tier = "Q4_256 (exact)" if rec["expert_tier"] == "q4_256" else ("RVQ92_sym10 (13.72 dB)" if rec["expert_tier"] == "rvq92" else f"VQ4_256 u{rec['bits']}")
+    tier = "Q4_256 (exact)" if rec["expert_tier"] == "q4_256" else ("FEQ-NVQ2F-68 (10.70 dB, vpshufb)" if rec["expert_tier"] == "nvq2f68" else ("RVQ92_sym10 (13.72 dB)" if rec["expert_tier"] == "rvq92" else f"VQ4_256 u{rec['bits']}"))
     print(f"Config:  tier={tier} | --lru-mb {rec['lru_mb']} | --threads {rec['threads']} | --io-threads {rec['io_threads']} | --gpu {rec['gpu']} | --mtp-k {rec['mtp_k']}")
     print(f"Mode:    {res['notes']['mode']} | {res['notes']['threads']}")
     for w in res["warnings"]:

@@ -15,6 +15,7 @@ build/
 weights/
 *.q4_256
 *.vq4
+*.nvq2f68
 *.q4img
 *.safetensors
 *.tmp

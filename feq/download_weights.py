@@ -24,6 +24,7 @@ def main() -> None:
     ap.add_argument("--weights-dir", default=os.environ.get("QWEN4_ANYWHERE_DIR", str(Path(__file__).resolve().parent.parent / "weights")))
     ap.add_argument("--full", action="store_true", help="Also download optional 15.23 GiB exact Q4_256 experts (--exact-q4)")
     ap.add_argument("--rvq92", action="store_true", help="Also download optional 10.78 GiB RVQ92_sym10 middle-tier experts (--rvq92)")
+    ap.add_argument("--nvq2f68", action="store_true", help="Also download optional 7.97 GiB FEQ-NVQ2F-68 fast vpshufb experts (--nvq2f68)")
     args = ap.parse_args()
 
     try:
@@ -49,8 +50,12 @@ def main() -> None:
     patterns = list(CORE_PATTERNS)
     if args.rvq92:
         patterns.append("weights/rvq92_experts/*")
+    if args.nvq2f68:
+        patterns.append("weights/nvq2f68_experts/*")
     ignore = [] if args.full else ["weights/q4_256/experts/*"]
     parts = ["CORE (~29.6 GiB)"]
+    if args.nvq2f68:
+        parts.append("FEQ-NVQ2F-68 (~8.0 GiB)")
     if args.rvq92:
         parts.append("RVQ92_sym10 (~10.8 GiB)")
     if args.full:

@@ -15,6 +15,7 @@ extern "C" {
 #define QMXY_Q4_256_BYTES   130     // 128B packed (8x16B groups) + 2B f16 scale per 256w (4.06 bpw, int16-safe!)
 #define QMXY_RVQ92_BYTES    92      // 2B s1_f16 + 2B s2_f16 + 44B idx1(32x11b) + 44B idx2(32x11b)
 #define QMXY_VQ4_BYTES      66      // 64B (sign<<7 | 7b idx) + 2B f16 scale
+#define QMXY_NVQ2F68_BYTES  68      // 2B s0_f16 + 2B cbm(4x4b cb IDs) + 64B codes(4x16B, 2D 16-ent)
 
 // Fast in-place normalized FWHT-256 (orthogonal involution: H(H(x)) == x!)
 void qmxy_fwht256_inplace(float *x);
@@ -68,6 +69,12 @@ void  qmxy_q4_256_matvec_batch_1t(const uint8_t *W, size_t out_rows, size_t cols
 void  qmxy_vq4_init_u32_lut(const float (*lut)[4]);
 void  qmxy_vq4_init_u32_lut_bits(const float (*lut)[4], int bits);
 void  qmxy_vq4_u32_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K,
+                            const int8_t *const *xq_k, const float *xsc_t8, const int32_t *xsum_t8,
+                            float *const *y_k);
+// In-register vpshufb/vtbl multi-codebook FEQ-NVQ2F-68 (68 B/256w, 2.125 bpw, 10.70 dB OOS, ~2.86x VQ4_256!):
+// cb is 16x16x2 float32 (2 KiB total); quantized to int16-safe u6 (bias=32, max 2*63*127*2 = 32,004 <= 32,767).
+void  qmxy_nvq2f68_init(const float (*cb)[16][2]);
+void  qmxy_nvq2f68_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K,
                             const int8_t *const *xq_k, const float *xsc_t8, const int32_t *xsum_t8,
                             float *const *y_k);
 void  qmxy_q4_256_matvec_preq_mt(const uint8_t *W, size_t out_rows, size_t cols,
