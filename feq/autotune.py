@@ -248,13 +248,15 @@ def compute_ram_budget(total_mib: float, avail_mib: float, is_android: bool = Fa
     if is_android:
         os_reserve = 1400.0 if total_mib <= 10000 else 2048.0
     elif total_mib <= 9000:
-        os_reserve = 700.0
+        os_reserve = 1200.0
     elif total_mib <= 18000:
         os_reserve = 1200.0
     else:
         os_reserve = 2048.0
     effective_free = avail_mib if avail_mib > 0 else max(0.0, total_mib * 0.55)
     hard_cap = max(512.0, total_mib - FIXED_ENGINE_MIB - os_reserve) if total_mib > 0 else 2200.0
+    if not is_android and total_mib > 0 and total_mib <= 9000:
+        hard_cap = min(hard_cap, 1600.0)
     return min(hard_cap, max(512.0, effective_free - FIXED_ENGINE_MIB * 0.35))
 
 

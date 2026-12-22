@@ -50,8 +50,7 @@ def choose_auto_mode(
         return "exact", "ram-abundant"
     if _EXACT_RE.search(user_text or ""):
         return "exact", "high-precision"
-    if not think and not has_image and len((user_text or "").strip()) < 160 and not _WORK_RE.search(user_text or ""):
-        return "canp", "fast-burst"
+    # Stay on turbo (moe_top_k=6) by default on constrained RAM so KV+DeltaNet prefix cache stays hot across turns.
     return "turbo", "balanced-100pct"
 
 
