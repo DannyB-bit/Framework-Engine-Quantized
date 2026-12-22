@@ -167,6 +167,40 @@ static void quant_k_q4_256(int K, size_t cols, float x_rot[][8192], int8_t xq[][
 }
 
 typedef struct {
+    int i8;
+    uint16_t *k16, *v16;
+    int8_t   *k8,  *v8;
+    float    *ks,  *vs;
+} kv_cache_t;
+
+static int kv_cache_alloc(kv_cache_t *kv, size_t max_ctx, int i8) {
+    memset(kv, 0, sizeof(*kv));
+    kv->i8 = i8 ? 1 : 0;
+    if (kv->i8) {
+        kv->k8 = calloc(max_ctx * 512, 1);
+        kv->v8 = calloc(max_ctx * 512, 1);
+        kv->ks = calloc(max_ctx * 2, sizeof(float));
+        kv->vs = calloc(max_ctx * 2, sizeof(float));
+        return (kv->k8 && kv->v8 && kv->ks && kv->vs) ? 0 : -1;
+    }
+    kv->k16 = calloc(max_ctx * 512, sizeof(uint16_t));
+    kv->v16 = calloc(max_ctx * 512, sizeof(uint16_t));
+    return (kv->k16 && kv->v16) ? 0 : -1;
+}
+
+static void kv_cache_zero(kv_cache_t *kv, size_t max_ctx) {
+    if (kv->i8) {
+        memset(kv->k8, 0, max_ctx * 512);
+        memset(kv->v8, 0, max_ctx * 512);
+        memset(kv->ks, 0, max_ctx * 2 * sizeof(float));
+        memset(kv->vs, 0, max_ctx * 2 * sizeof(float));
+    } else {
+        memset(kv->k16, 0, max_ctx * 512 * sizeof(uint16_t));
+        memset(kv->v16, 0, max_ctx * 512 * sizeof(uint16_t));
+    }
+}
+
+typedef struct {
     int enabled, mtp_k, bhdr_k, main_bhdr_k, mtp_top_k;
     float mtp_min_prob;
     tmap_t map_d, map_e;
@@ -182,7 +216,7 @@ typedef struct {
     float           fqn[256], fkn[256];
     const uint16_t *rt;
     const uint8_t  *sg, *su, *sgate, *sdn;
-    uint16_t *kv_k, *kv_v;
+    kv_cache_t kv;
     uint16_t *bhdr_c;
     int32_t  *bhdr_order, *bhdr_ranges;
     float     prev_h[Q4_HC_DIM];
@@ -205,7 +239,8 @@ typedef struct {
     float *lin_conv[Q4_NUM_LAYERS];
     int    lconv_head[Q4_NUM_LAYERS];
     float *ple_conv;
-    uint16_t *kv_k[Q4_NUM_LAYERS], *kv_v[Q4_NUM_LAYERS];
+    kv_cache_t kv[Q4_NUM_LAYERS];
+    int kv_i8;
     size_t max_ctx, seq_pos;
 
     int expert_mode; // 0 = Q4_256, 1 = VQ4_256, 2 = RVQ92_sym10, 3 = NVQ2F-68
@@ -621,10 +656,18 @@ static void lin_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][
 }
 
 static void full_attn_batch_impl(const eng_t *e, const uint8_t *wq, const uint8_t *wk, const uint8_t *wv, const uint8_t *wo,
-                                 const float *qn_w, const float *kn_w, uint16_t *kv_k, uint16_t *kv_v,
+                                 const float *qn_w, const float *kn_w, kv_cache_t *kv,
                                  size_t base_pos, int K, float x[][Q4_HIDDEN], float out[][Q4_HIDDEN]) {
     static float rot[MAX_K][8192], qg[MAX_K][8192], kc[MAX_K][512], vc[MAX_K][512];
-    static float qh[16][256], gh[16][256], kh[2][256], acat[4096], scores[2048];
+    static float qh[16][256], gh[16][256], kh[2][256], acat[4096];
+    static float *scores = NULL;
+    static size_t scores_cap = 0;
+    size_t need_scores = e->max_ctx > 2048 ? e->max_ctx : 2048;
+    if (scores_cap < need_scores) {
+        float *nb = realloc(scores, need_scores * sizeof(float));
+        if (!nb) { fprintf(stderr, "OOM growing attention scores (%zu)\n", need_scores); exit(18); }
+        scores = nb; scores_cap = need_scores;
+    }
     static QMXY_ALIGN(32) int8_t xq[MAX_K][8192];
     static QMXY_ALIGN(32) float xsc_t8[32 * 8];
     static QMXY_ALIGN(32) int32_t xsum_t8[32 * 8];
@@ -651,34 +694,92 @@ static void full_attn_batch_impl(const eng_t *e, const uint8_t *wq, const uint8_
                            e->cur_ph ? e->cur_ph[t] : (int)pos + e->rope_delta,
                            e->cur_pw ? e->cur_pw[t] : (int)pos + e->rope_delta,
                            10000000.0f);
-        uint16_t *ck = kv_k + pos * 512, *cv = kv_v + pos * 512;
-        for (int i = 0; i < 512; i++) { ck[i] = qmxy_f32_to_f16(((const float *)kh)[i]); cv[i] = qmxy_f32_to_f16(vc[t][i]); }
-        size_t len = pos + 1, st = (len > 2048) ? (len - 2048) : 0, span = len - st;
+        if (kv->i8) {
+            for (int kvh = 0; kvh < 2; kvh++) {
+                const float *src_k = kh[kvh];
+                const float *src_v = vc[t] + kvh * 256;
+                float mk = 0.0f, mv = 0.0f;
+                for (int j = 0; j < 256; j++) {
+                    float ak = fabsf(src_k[j]), av = fabsf(src_v[j]);
+                    if (ak > mk) mk = ak;
+                    if (av > mv) mv = av;
+                }
+                float sk = mk > 1e-12f ? mk / 127.0f : 1.0f;
+                float sv = mv > 1e-12f ? mv / 127.0f : 1.0f;
+                float ik = 1.0f / sk, iv = 1.0f / sv;
+                kv->ks[pos * 2 + kvh] = sk;
+                kv->vs[pos * 2 + kvh] = sv;
+                int8_t *dk = kv->k8 + pos * 512 + kvh * 256;
+                int8_t *dv = kv->v8 + pos * 512 + kvh * 256;
+                for (int j = 0; j < 256; j++) {
+                    int qk = (int)lrintf(src_k[j] * ik); if (qk < -127) qk = -127; else if (qk > 127) qk = 127;
+                    int qv = (int)lrintf(src_v[j] * iv); if (qv < -127) qv = -127; else if (qv > 127) qv = 127;
+                    dk[j] = (int8_t)qk; dv[j] = (int8_t)qv;
+                }
+            }
+        } else {
+            uint16_t *ck = kv->k16 + pos * 512, *cv = kv->v16 + pos * 512;
+            for (int i = 0; i < 512; i++) { ck[i] = qmxy_f32_to_f16(((const float *)kh)[i]); cv[i] = qmxy_f32_to_f16(vc[t][i]); }
+        }
+        size_t len = pos + 1, win = e->max_ctx, st = (len > win) ? (len - win) : 0, span = len - st;
         for (int h = 0; h < 16; h++) {
             int kvh = h / 8; const float *qvec = qh[h];
             for (size_t si = 0; si < span; si++) {
-                const uint16_t *kt = kv_k + (st + si) * 512 + kvh * 256;
+                size_t tp = st + si;
+                if (kv->i8) {
+                    const int8_t *kt = kv->k8 + tp * 512 + kvh * 256;
+                    float ksc = kv->ks[tp * 2 + kvh] * scale;
 #ifdef QMXY_ENG_AVX2
-                __m256 acc = _mm256_setzero_ps();
-                for (int j = 0; j < 256; j += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(qvec + j), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + j))), acc);
-                float o[8]; _mm256_storeu_ps(o, acc);
-                scores[si] = (o[0]+o[1]+o[2]+o[3]+o[4]+o[5]+o[6]+o[7]) * scale;
+                    __m256 acc = _mm256_setzero_ps();
+                    for (int j = 0; j < 256; j += 8) {
+                        __m256 kf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(kt + j))));
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(qvec + j), kf, acc);
+                    }
+                    float o[8]; _mm256_storeu_ps(o, acc);
+                    scores[si] = (o[0]+o[1]+o[2]+o[3]+o[4]+o[5]+o[6]+o[7]) * ksc;
 #else
-                float d = 0.0f; for (int j = 0; j < 256; j++) d += qvec[j] * qmxy_f16_to_f32(kt[j]);
-                scores[si] = d * scale;
+                    float d = 0.0f; for (int j = 0; j < 256; j++) d += qvec[j] * (float)kt[j];
+                    scores[si] = d * ksc;
 #endif
+                } else {
+                    const uint16_t *kt = kv->k16 + tp * 512 + kvh * 256;
+#ifdef QMXY_ENG_AVX2
+                    __m256 acc = _mm256_setzero_ps();
+                    for (int j = 0; j < 256; j += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(qvec + j), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + j))), acc);
+                    float o[8]; _mm256_storeu_ps(o, acc);
+                    scores[si] = (o[0]+o[1]+o[2]+o[3]+o[4]+o[5]+o[6]+o[7]) * scale;
+#else
+                    float d = 0.0f; for (int j = 0; j < 256; j++) d += qvec[j] * qmxy_f16_to_f32(kt[j]);
+                    scores[si] = d * scale;
+#endif
+                }
             }
             qmxy_softmax(scores, span);
             float *oh = acat + h * 256; memset(oh, 0, 256 * sizeof(float));
             for (size_t si = 0; si < span; si++) {
-                const uint16_t *vt = kv_v + (st + si) * 512 + kvh * 256;
+                size_t tp = st + si;
+                if (kv->i8) {
+                    const int8_t *vt = kv->v8 + tp * 512 + kvh * 256;
+                    float vw_s = scores[si] * kv->vs[tp * 2 + kvh];
 #ifdef QMXY_ENG_AVX2
-                __m256 vw = _mm256_set1_ps(scores[si]);
-                for (int j = 0; j < 256; j += 8) _mm256_storeu_ps(oh + j, _mm256_fmadd_ps(vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + j))), _mm256_loadu_ps(oh + j)));
+                    __m256 vw = _mm256_set1_ps(vw_s);
+                    for (int j = 0; j < 256; j += 8) {
+                        __m256 vf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(vt + j))));
+                        _mm256_storeu_ps(oh + j, _mm256_fmadd_ps(vw, vf, _mm256_loadu_ps(oh + j)));
+                    }
 #else
-                float vw = scores[si];
-                for (int j = 0; j < 256; j++) oh[j] += vw * qmxy_f16_to_f32(vt[j]);
+                    for (int j = 0; j < 256; j++) oh[j] += vw_s * (float)vt[j];
 #endif
+                } else {
+                    const uint16_t *vt = kv->v16 + tp * 512 + kvh * 256;
+#ifdef QMXY_ENG_AVX2
+                    __m256 vw = _mm256_set1_ps(scores[si]);
+                    for (int j = 0; j < 256; j += 8) _mm256_storeu_ps(oh + j, _mm256_fmadd_ps(vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + j))), _mm256_loadu_ps(oh + j)));
+#else
+                    float vw = scores[si];
+                    for (int j = 0; j < 256; j++) oh[j] += vw * qmxy_f16_to_f32(vt[j]);
+#endif
+                }
             }
             qmxy_sigmoid_mul_vec(oh, gh[h], 256);
         }
@@ -1026,7 +1127,7 @@ static void forward_k(eng_t *e, const int *toks, int K, int want_logits, int mai
         double th0 = now_s();
         hc_batch(e, e->p_hc_norm_a[l], e->p_hc_dn_a[l], e->p_hc_up_a[l], e->p_hc_inj_a[l], K, xh, mx, inj, 1);
         double th1 = now_s(); e->p_hc += th1 - th0;
-        if (is_full_attn(l)) { full_attn_batch_impl(e, e->p_fq[l], e->p_fk[l], e->p_fv[l], e->p_fo[l], e->p_fqn[l], e->p_fkn[l], e->kv_k[l], e->kv_v[l], e->seq_pos, K, mx, bo); e->p_full += now_s() - th1; }
+        if (is_full_attn(l)) { full_attn_batch_impl(e, e->p_fq[l], e->p_fk[l], e->p_fv[l], e->p_fo[l], e->p_fqn[l], e->p_fkn[l], &((eng_t *)e)->kv[l], e->seq_pos, K, mx, bo); e->p_full += now_s() - th1; }
         else { lin_batch(e, l, K, mx, bo, snaps); e->p_lin += now_s() - th1; }
         for (int t = 0; t < K; t++) for (int s = 0; s < Q4_HC_COUNT; s++) for (int i = 0; i < Q4_HIDDEN; i++) xh[t][s * Q4_HIDDEN + i] += inj[t][s] * bo[t][i];
         double th2 = now_s();
@@ -1157,8 +1258,7 @@ static int mtp_load(eng_t *e, const char *q256_dir, const char *mtp_dir, int mtp
     m->su = md(m, "mtp.layers.0.mlp.shared_expert.up_proj.weight");
     m->sgate = md(m, "mtp.layers.0.mlp.shared_expert_gate.weight");
     m->sdn = md(m, "mtp.layers.0.mlp.shared_expert.down_proj.weight");
-    m->kv_k = calloc(e->max_ctx * 512, sizeof(uint16_t)); m->kv_v = calloc(e->max_ctx * 512, sizeof(uint16_t));
-    if (!m->kv_k || !m->kv_v) { fprintf(stderr, "OOM allocating MTP KV cache\n"); return -3; }
+    if (kv_cache_alloc(&m->kv, e->max_ctx, e->kv_i8) != 0) { fprintf(stderr, "OOM allocating MTP KV cache\n"); return -3; }
     m->mtp_k = mtp_k < 1 ? 1 : (mtp_k > MAX_K ? MAX_K : mtp_k);
     m->bhdr_k = bhdr_k; m->main_bhdr_k = main_bhdr_k; m->mtp_top_k = mtp_top_k < 1 ? 1 : (mtp_top_k > 8 ? 8 : mtp_top_k);
     m->mtp_min_prob = min_prob; m->enabled = 1;
@@ -1189,7 +1289,7 @@ static int mtp_step(eng_t *e, const float *prev_h, int tok_in, size_t pos, int w
     for (int s = 0; s < 4; s++) for (int i = 0; i < Q4_HIDDEN; i++) xm[0][s * Q4_HIDDEN + i] = emb_p[i] + hso[s][i];
 
     hc_batch(e, m->hc_norm_a, m->hc_dn_a, m->hc_up_a, m->hc_inj_a, 1, xm, mx, inj, 1);
-    full_attn_batch_impl(e, m->fq, m->fk, m->fv, m->fo, m->fqn, m->fkn, m->kv_k, m->kv_v, pos, 1, mx, bo);
+    full_attn_batch_impl(e, m->fq, m->fk, m->fv, m->fo, m->fqn, m->fkn, &m->kv, pos, 1, mx, bo);
     for (int s = 0; s < 4; s++) for (int i = 0; i < Q4_HIDDEN; i++) xm[0][s * Q4_HIDDEN + i] += inj[0][s] * bo[0][i];
 
     hc_batch(e, m->hc_norm_m, m->hc_dn_m, m->hc_up_m, m->hc_inj_m, 1, xm, mx, inj, 1);
@@ -1373,8 +1473,7 @@ static void reset_turn_state(eng_t *e) {
     e->pref_issued = 0;
     for (int l = 0; l < Q4_NUM_LAYERS; l++) {
         if (is_full_attn(l)) {
-            memset(e->kv_k[l], 0, e->max_ctx * 512 * sizeof(uint16_t));
-            memset(e->kv_v[l], 0, e->max_ctx * 512 * sizeof(uint16_t));
+            kv_cache_zero(&e->kv[l], e->max_ctx);
         } else {
             memset(e->lin_conv[l], 0, 3 * Q4_LIN_QKV_DIM * sizeof(float));
             e->lconv_head[l] = 0;
@@ -1389,8 +1488,7 @@ static void reset_turn_state(eng_t *e) {
         e->mtp.draft_calls = 0;
         e->mtp.early_stops = 0;
         e->mtp.p_mtp_ms = 0.0;
-        memset(e->mtp.kv_k, 0, e->max_ctx * 512 * sizeof(uint16_t));
-        memset(e->mtp.kv_v, 0, e->max_ctx * 512 * sizeof(uint16_t));
+        kv_cache_zero(&e->mtp.kv, e->max_ctx);
     }
 }
 
@@ -1404,7 +1502,7 @@ int main(int argc, char **argv) {
     size_t lru_mb = 1200, max_ctx = 4096;
     int gen_n = 64, threads = 4, io_threads = 4, mtp_k = 1, bhdr_k = 8, main_bhdr_k = 0, mtp_top_k = 4, cca_hot_k = 0, vq4_bits = 7, prefetch_k = 0, mnorm_prefetch = 0;
     int adaptive_mtp = 0, ngram_draft = 0, draft_vocab = 0, live_stats = 0, serve_stdio = 0;
-    int moe_top_k = 8, cache_tail_min = 0, repeat_window = 64;
+    int moe_top_k = 8, cache_tail_min = 0, repeat_window = 64, kv_i8 = 0;
     float min_margin = 0.0f, mtp_p_stop = 0.0f, mtp_p_cum = 0.0f, cache_tail_prob = 0.0f, repeat_penalty = 1.0f;
     for (int i = 5; i < argc; i++) {
         if (!strcmp(argv[i], "--tokens") && i+1<argc) tok_str = argv[++i];
@@ -1441,6 +1539,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--cache-tail-prob") && i+1<argc) cache_tail_prob = strtof(argv[++i], NULL);
         else if (!strcmp(argv[i], "--repeat-penalty") && i+1<argc) repeat_penalty = strtof(argv[++i], NULL);
         else if (!strcmp(argv[i], "--repeat-window") && i+1<argc) repeat_window = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--kv-i8")) kv_i8 = 1;
         else if (!strcmp(argv[i], "--cca-hot") && i+1<argc) cca_hot = argv[++i];
         else if (!strcmp(argv[i], "--cca-hot-k") && i+1<argc) cca_hot_k = atoi(argv[++i]);
     }
@@ -1460,6 +1559,7 @@ int main(int argc, char **argv) {
     eng.cache_tail_prob = cache_tail_prob;
     eng.repeat_penalty = (repeat_penalty > 1.0f) ? repeat_penalty : 1.0f;
     eng.repeat_window = (repeat_window > 0 && repeat_window <= 128) ? repeat_window : 64;
+    eng.kv_i8 = kv_i8;
     eng.eos_id = 248044; eng.ple_ctx[0] = eng.eos_id; eng.ple_ctx[1] = eng.eos_id;
     if (moe_top_k != 8 || cache_tail_min > 0) {
         printf("ROUTING: moe_top_k=%d cache_tail_min=%d cache_tail_prob=%.3f (EMNLP 2026 Eq. 4 token_alpha)\n",
@@ -1643,8 +1743,7 @@ int main(int argc, char **argv) {
 
     for (int l = 0; l < Q4_NUM_LAYERS; l++) {
         if (is_full_attn(l)) {
-            eng.kv_k[l] = calloc(max_ctx * 512, 2); eng.kv_v[l] = calloc(max_ctx * 512, 2);
-            if (!eng.kv_k[l] || !eng.kv_v[l]) { fprintf(stderr, "OOM allocating KV cache L%d (max_ctx=%zu)\n", l, max_ctx); return 18; }
+            if (kv_cache_alloc(&eng.kv[l], max_ctx, eng.kv_i8) != 0) { fprintf(stderr, "OOM allocating KV cache L%d (max_ctx=%zu)\n", l, max_ctx); return 18; }
         } else {
             eng.lin_conv[l] = calloc(3 * Q4_LIN_QKV_DIM, 4);
             eng.ssm_i16[l].data = calloc(32 * 128 * 128, 2);
@@ -1656,6 +1755,11 @@ int main(int argc, char **argv) {
     eng.ple_conv = calloc(9 * Q4_HC_DIM, 4);
     if (!eng.ple_conv) { fprintf(stderr, "OOM allocating PLE conv\n"); return 18; }
     if (mtp_dir && mtp_load(&eng, dir_256, mtp_dir, mtp_k, bhdr_k, main_bhdr_k, mtp_top_k, min_margin) != 0) return 19;
+    {
+        double kv_mib = (double)max_ctx * 11.0 * (eng.kv_i8 ? 1040.0 : 2048.0) / 1048576.0;
+        printf("KV CACHE: %s (max_ctx=%zu, %.1f MiB total across 10L+MTP)\n",
+               eng.kv_i8 ? "INT8 real-time per-head (1.97x smaller)" : "FP16", max_ctx, kv_mib);
+    }
 
     static snap_t snap;
     if (eng.mtp.enabled && eng.mtp.mtp_k > 1) snap_alloc(&snap);

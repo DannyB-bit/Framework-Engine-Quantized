@@ -111,6 +111,8 @@ class Model:
         adaptive: bool = True,
         repeat_penalty: float = 1.08,
         repeat_window: int = 64,
+        max_ctx: int | None = None,
+        kv_i8: bool = True,
         auto_tune: bool = True,
         retune: bool = False,
     ) -> None:
@@ -134,6 +136,7 @@ class Model:
         self.cache_tail_prob = float(cache_tail_prob)
         self.repeat_penalty = float(repeat_penalty)
         self.repeat_window = int(repeat_window)
+        self.kv_i8 = bool(kv_i8)
         self._user_locked_lru = lru_mb is not None
         self.last_stats: dict = {}
         self.hw_info: dict | None = None
@@ -158,6 +161,7 @@ class Model:
             self.io_threads = rec["io_threads"] if io_threads is None else io_threads
             self.mtp_k = rec["mtp_k"] if mtp_k is None else mtp_k
             self.gpu = rec["gpu"] if gpu is None else gpu
+            self.max_ctx = int(rec.get("max_ctx", 4096)) if max_ctx is None else int(max_ctx)
         else:
             self.nvq2f68 = bool(nvq2f68)
             self.rvq92 = bool(rvq92)
@@ -168,6 +172,7 @@ class Model:
             self.io_threads = 8 if io_threads is None else io_threads
             self.mtp_k = 8 if mtp_k is None else mtp_k
             self.gpu = "off" if gpu is None else gpu
+            self.max_ctx = 4096 if max_ctx is None else int(max_ctx)
 
         self.mode = mode
         self.set_mode(mode)
@@ -396,8 +401,11 @@ class Model:
             "--threads", str(self.threads),
             "--io-threads", str(self.io_threads),
             "--main-bhdr-k", "0",
+            "--max-ctx", str(self.max_ctx),
             "--live-stats",
         ]
+        if self.kv_i8:
+            cmd.append("--kv-i8")
         if self.repeat_penalty > 1.0:
             cmd += ["--repeat-penalty", f"{self.repeat_penalty:.3f}", "--repeat-window", str(self.repeat_window)]
         if tail_min > 0:
@@ -707,6 +715,8 @@ class Model:
             "cache_tail_prob": self.cache_tail_prob,
             "lru_policy": self.lru_policy,
             "lru_mb": self.lru_mb,
+            "max_ctx": self.max_ctx,
+            "kv_i8": self.kv_i8,
             "threads": self.threads,
             "io_threads": self.io_threads,
             "gpu": self.gpu,

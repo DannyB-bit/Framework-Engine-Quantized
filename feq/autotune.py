@@ -349,6 +349,15 @@ def recommend_config(weights_dir: str | Path | None = None, hw: dict | None = No
     if hw.get("is_android") and total > 0 and total < 5500:
         warnings.append(f"Android device reports only {total/1024:.1f} GiB RAM; Android LMK may terminate 35B inference (<6 GiB RAM is tight).")
 
+    if total > 36000:
+        max_ctx = 32768
+    elif total > 18000:
+        max_ctx = 16384
+    elif total > 9000:
+        max_ctx = 8192
+    else:
+        max_ctx = 4096
+
     return {
         "hw": hw,
         "tune": tune,
@@ -357,6 +366,8 @@ def recommend_config(weights_dir: str | Path | None = None, hw: dict | None = No
             "expert_tier": expert_tier,
             "bits": bits,
             "lru_mb": lru_mb,
+            "max_ctx": max_ctx,
+            "kv_i8": True,
             "threads": threads,
             "io_threads": io_threads,
             "mtp_k": 8,
