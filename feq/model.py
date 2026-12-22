@@ -228,6 +228,7 @@ class Model:
         max_tokens: int,
         image_patches: str | None = None,
         mode_override: str | None = None,
+        lru_mb_override: int | None = None,
     ) -> list[str]:
         if mode_override is not None:
             if mode_override not in MODES:
@@ -236,8 +237,8 @@ class Model:
         else:
             top_k, tail_min = self.moe_top_k, self.cache_tail_min
 
-        lru_mb = self.lru_mb
-        if not self._user_locked_lru and self.hw_info is not None:
+        lru_mb = int(lru_mb_override) if lru_mb_override is not None else self.lru_mb
+        if lru_mb_override is None and not self._user_locked_lru and self.hw_info is not None:
             total_m, avail_m = probe_memory_only()
             if total_m > 0:
                 hw_now = dict(self.hw_info, total_ram_mib=total_m, avail_ram_mib=avail_m)
@@ -331,24 +332,39 @@ class Model:
                 req_mode = mode or self.mode
                 if req_mode not in VALID_MODES:
                     raise ValueError(f"Unknown mode {req_mode!r}; choose from {list(VALID_MODES)}")
+                live_lru_mb = self.lru_mb
+                avail_mib = None
+                if isinstance(self.hw_info, dict):
+                    raw_avail = self.hw_info.get("avail_ram_mib")
+                    if isinstance(raw_avail, (int, float)):
+                        avail_mib = float(raw_avail)
+                if not self._user_locked_lru and self.hw_info is not None:
+                    total_m, avail_m = probe_memory_only()
+                    if total_m > 0:
+                        avail_mib = float(avail_m)
+                        self.hw_info["total_ram_mib"] = float(total_m)
+                        self.hw_info["avail_ram_mib"] = float(avail_m)
+                        live_lru_mb = int(recommend_config(self.weights_dir, hw=self.hw_info, allow_bench=False)["recommended"]["lru_mb"])
+                        self.lru_mb = live_lru_mb
                 if req_mode == "auto":
                     last_user = next((c for r, c in reversed(history) if r == "user"), "")
-                    avail_mib = None
-                    if isinstance(self.hw_info, dict):
-                        raw_avail = self.hw_info.get("avail_ram_mib")
-                        if isinstance(raw_avail, (int, float)):
-                            avail_mib = float(raw_avail)
                     resolved_mode, auto_reason = choose_auto_mode(
                         last_user,
                         think=think,
                         has_image=bool(img_patches_path),
-                        lru_mb=self.lru_mb,
+                        lru_mb=live_lru_mb,
                         avail_ram_mib=avail_mib,
                     )
                 else:
                     resolved_mode, auto_reason = req_mode, "manual"
                 prompt_ids = build_prompt_ids(self.tok, history, think=think, system=system)
-                cmd = self._build_cmd(prompt_ids, max_tokens=max_tokens, image_patches=img_patches_path, mode_override=resolved_mode)
+                cmd = self._build_cmd(
+                    prompt_ids,
+                    max_tokens=max_tokens,
+                    image_patches=img_patches_path,
+                    mode_override=resolved_mode,
+                    lru_mb_override=live_lru_mb,
+                )
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False, bufsize=0)
                 assert proc.stdout is not None
                 buf = b""
@@ -395,6 +411,7 @@ class Model:
                 parsed_stats["mode"] = req_mode
                 parsed_stats["resolved_mode"] = resolved_mode
                 parsed_stats["auto_reason"] = auto_reason
+                parsed_stats["lru_mb"] = live_lru_mb
                 self.last_stats = dict(parsed_stats)
                 if stats_out is not None:
                     stats_out.clear()
