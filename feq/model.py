@@ -100,6 +100,7 @@ class Model:
         self.lru_policy = lru_policy
         self.cache_tail_prob = float(cache_tail_prob)
         self._user_locked_lru = lru_mb is not None
+        self.last_stats: dict = {}
         self.hw_info: dict | None = None
         self.tune_info: dict | None = None
 
@@ -337,9 +338,12 @@ class Model:
                 if rc != 0:
                     err = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
                     raise RuntimeError(f"FEQ engine exited with code {rc}: {err}")
+                parsed_stats = _parse_stats(tail_lines, len(prompt_ids), len(gen_ids))
+                parsed_stats["mode"] = mode or self.mode
+                self.last_stats = dict(parsed_stats)
                 if stats_out is not None:
                     stats_out.clear()
-                    stats_out.update(_parse_stats(tail_lines, len(prompt_ids), len(gen_ids)))
+                    stats_out.update(parsed_stats)
             finally:
                 if tf_ctx is not None:
                     tf_ctx.close()
@@ -387,5 +391,6 @@ class Model:
             "io_threads": self.io_threads,
             "gpu": self.gpu,
             "mtp_k": self.mtp_k,
+            "last_stats": dict(self.last_stats),
             "hw": self.hw_info,
         }

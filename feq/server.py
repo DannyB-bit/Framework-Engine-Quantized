@@ -1,7 +1,19 @@
-"""Zero-dependency OpenAI-compatible HTTP server for FEQ v3.0 (`/v1/chat/completions`, `/v1/models`, `/health`)."""
+"""Zero-dependency OpenAI-compatible HTTP server for FEQ v3.0.
+
+Endpoints:
+  GET  /health               Health check + active mode
+  GET  /v1/models            OpenAI-compatible model list
+  GET  /v1/feq/status        Live hardware config, routing mode, tier & last turn telemetry
+  POST /v1/feq/mode          Switch routing mode live: {"mode": "exact" | "turbo" | "canp"}
+  POST /v1/chat/completions  Text + multimodal base64 image_url (stream=false & SSE stream=true)
+"""
 from __future__ import annotations
 
+import base64
 import json
+import re
+import sys
+import tempfile
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,24 +22,66 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .model import Model
 
+_DATA_IMG_RE = re.compile(r"^data:image/([a-zA-Z0-9.+-]+);base64,(.+)$", re.S)
+_EXT_MAP = {"jpeg": "jpg", "jpg": "jpg", "png": "png", "webp": "webp", "gif": "gif", "heic": "heic"}
+
+
+def _extract_latest_image(messages: list) -> tuple[bytes, str] | None:
+    """Return (raw_bytes, ext) for the latest data:image/*;base64,... URL found in messages."""
+    found: tuple[bytes, str] | None = None
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                continue
+            iu = part.get("image_url")
+            url = iu.get("url", "") if isinstance(iu, dict) else (iu if isinstance(iu, str) else "")
+            m = _DATA_IMG_RE.match(url.strip())
+            if not m:
+                continue
+            raw_ext = m.group(1).lower().split("+")[0]
+            ext = _EXT_MAP.get(raw_ext, "png")
+            try:
+                found = (base64.b64decode(m.group(2)), ext)
+            except Exception:
+                continue
+    return found
+
 
 def _make_handler(model: "Model", model_name: str):
     class FEQHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args) -> None:
             return
 
+        def _send_cors_headers(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+
         def _send_json(self, code: int, payload: dict) -> None:
             body = json.dumps(payload).encode("utf-8")
             self.send_response(code)
+            self._send_cors_headers()
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._send_cors_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_GET(self) -> None:
-            if self.path.rstrip("/") == "/health":
+            route = self.path.split("?", 1)[0].rstrip("/")
+            if route == "/health":
                 self._send_json(200, {"status": "ok", "model": model_name, "mode": model.mode})
-            elif self.path.rstrip("/") == "/v1/models":
+            elif route == "/v1/models":
                 self._send_json(
                     200,
                     {
@@ -35,11 +89,29 @@ def _make_handler(model: "Model", model_name: str):
                         "data": [{"id": model_name, "object": "model", "created": int(time.time()), "owned_by": "TheAiCollective.art"}],
                     },
                 )
+            elif route == "/v1/feq/status":
+                self._send_json(200, {"ok": True, **model.info()})
             else:
                 self._send_json(404, {"error": {"message": f"Not found: {self.path}"}})
 
         def do_POST(self) -> None:
-            if self.path.rstrip("/") != "/v1/chat/completions":
+            route = self.path.split("?", 1)[0].rstrip("/")
+            if route == "/v1/feq/mode":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    req = json.loads(self.rfile.read(length).decode("utf-8"))
+                    mode = str(req.get("mode", "")).strip().lower()
+                    model.set_mode(mode)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": {"message": str(exc)}})
+                    return
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": {"message": f"Invalid JSON: {exc}"}})
+                    return
+                self._send_json(200, {"ok": True, **model.info()})
+                return
+
+            if route != "/v1/chat/completions":
                 self._send_json(404, {"error": {"message": f"Not found: {self.path}"}})
                 return
             try:
@@ -61,11 +133,21 @@ def _make_handler(model: "Model", model_name: str):
                 think = bool(req["think"])
             mode_ovr = req.get("mode") if req.get("mode") in ("exact", "turbo", "canp") else None
 
+            img_payload = _extract_latest_image(messages)
             cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
             created = int(time.time())
+            tf_ctx = None
+            img_path = None
             try:
+                if img_payload is not None:
+                    raw_bytes, ext = img_payload
+                    tf_ctx = tempfile.NamedTemporaryFile(suffix=f".{ext}", delete=True)
+                    tf_ctx.write(raw_bytes)
+                    tf_ctx.flush()
+                    img_path = tf_ctx.name
+
                 if not stream:
-                    res = model.chat(messages, think=think, max_tokens=max_tokens, mode=mode_ovr)
+                    res = model.chat(messages, think=think, max_tokens=max_tokens, image=img_path, mode=mode_ovr)
                     msg: dict = {"role": "assistant", "content": res["content"]}
                     if res["reasoning"]:
                         msg["reasoning_content"] = res["reasoning"]
@@ -78,16 +160,18 @@ def _make_handler(model: "Model", model_name: str):
                             "model": req.get("model") or model_name,
                             "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
                             "usage": res["usage"],
+                            "feq_stats": res["stats"],
                         },
                     )
                     return
 
                 self.send_response(200)
+                self._send_cors_headers()
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                for delta in model.stream(messages=messages, think=think, max_tokens=max_tokens, mode=mode_ovr):
+                for delta in model.stream(messages=messages, think=think, max_tokens=max_tokens, image=img_path, mode=mode_ovr):
                     evt = {
                         "id": cid,
                         "object": "chat.completion.chunk",
@@ -109,6 +193,11 @@ def _make_handler(model: "Model", model_name: str):
             except Exception as exc:
                 if not stream:
                     self._send_json(500, {"error": {"message": str(exc)}})
+                else:
+                    print(f"[feq.server] stream error: {exc}", file=sys.stderr, flush=True)
+            finally:
+                if tf_ctx is not None:
+                    tf_ctx.close()
 
     return FEQHandler
 
