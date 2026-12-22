@@ -358,6 +358,7 @@ def recommend_config(weights_dir: str | Path | None = None, hw: dict | None = No
     else:
         max_ctx = 4096
 
+    default_top_k = 8 if (all_pinned or lru_mb >= 8000) else 6
     return {
         "hw": hw,
         "tune": tune,
@@ -374,7 +375,7 @@ def recommend_config(weights_dir: str | Path | None = None, hw: dict | None = No
             "gpu": gpu_mode,
             "all_pinned": all_pinned,
             "lru_policy": "lru",
-            "moe_top_k": 8,
+            "moe_top_k": default_top_k,
             "cache_tail_min": 0,
         },
         "notes": {

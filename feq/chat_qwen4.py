@@ -75,7 +75,11 @@ def stream_reply(tok: SimpleBPE, prompt_ids: list[int], args, paths: dict[str, P
         "--threads", str(args.threads),
         "--io-threads", str(args.io_threads),
         "--main-bhdr-k", "0",
+        "--max-ctx", str(getattr(args, "max_ctx", 4096)),
+        "--repeat-penalty", "1.08", "--repeat-window", "64",
     ]
+    if getattr(args, "kv_i8", True):
+        cmd.append("--kv-i8")
     if args.cache_tail_min and args.cache_tail_min > 0:
         cmd += ["--cache-tail-min", str(args.cache_tail_min)]
         if args.cache_tail_prob and args.cache_tail_prob > 0.0:
@@ -252,6 +256,9 @@ def main():
             args.mtp_k = rec["mtp_k"]
         if args.gpu is None:
             args.gpu = rec["gpu"]
+        args.max_ctx = int(rec.get("max_ctx", 4096))
+        args.kv_i8 = bool(rec.get("kv_i8", True))
+        rec_top_k = int(rec.get("moe_top_k", 6))
         auto_banner = (
             f"[auto] {hw_info['os']} | {hw_info['cpu_brand']} ({hw_info['simd_path']}, {hw_info['physical_cores']}C/{hw_info['logical_threads']}T, "
             f"{hw_info['total_ram_mib']/1024:.1f} GiB RAM, {hw_info['avail_ram_mib']/1024:.1f} GiB free) -> "
@@ -274,6 +281,9 @@ def main():
             args.mtp_k = 8
         if args.gpu is None:
             args.gpu = "off"
+        args.max_ctx = 4096
+        args.kv_i8 = True
+        rec_top_k = 6
 
     if args.mode == "exact":
         if args.moe_top_k is None:
@@ -291,7 +301,7 @@ def main():
         if args.cache_tail_min is None:
             args.cache_tail_min = 6
     if args.moe_top_k is None:
-        args.moe_top_k = 8
+        args.moe_top_k = rec_top_k
     if args.cache_tail_min is None:
         args.cache_tail_min = 0
 
