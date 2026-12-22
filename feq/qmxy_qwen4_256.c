@@ -1229,6 +1229,17 @@ static int ngram_find_draft(const int *hist, int n_hist, int max_d, int *out_dra
     return 0;
 }
 
+static void emit_live_stats(eng_t *eng, int emitted, double td0) {
+    uint64_t h = 0, ms = 0, br = 0; size_t rb = 0;
+    qmxy_lru_stats(eng->lru, &h, &ms, &br, &rb);
+    double dt = now_s() - td0;
+    double tps = (emitted > 1 && dt > 1e-6) ? (double)(emitted - 1) / dt : 0.0;
+    double hit_pct = (h + ms) > 0 ? 100.0 * (double)h / (double)(h + ms) : 0.0;
+    double nvme_gib = (double)br / 1073741824.0;
+    fprintf(stderr, "LIVE_STATS %.3f %.1f %.2f %d\n", tps, hit_pct, nvme_gib, emitted > 0 ? emitted - 1 : 0);
+    fflush(stderr);
+}
+
 int main(int argc, char **argv) {
     if (argc < 5) {
         fprintf(stderr, "Usage: %s <q4_256_dir> <kernel_a_dir> <engram_a> <engram_b> [--tokens ...] [--gen 64] [--lru-mb 1200] [--lru-policy lru|slru] [--vq4-dir d] [--mtp-dir d] [--mtp-k 8] [--bhdr-k 8] [--main-bhdr-k 16] [--mtp-top-k 4] [--mtp-min-margin 0.0] [--moe-top-k 8] [--cache-tail-min 0] [--cache-tail-prob 0.0] [--cca-hot csv] [--cca-hot-k 8] [--threads 4] [--io-threads 4]\n", argv[0]);
@@ -1238,7 +1249,7 @@ int main(int argc, char **argv) {
     const char *tok_str = "9707", *vq4_dir = NULL, *rvq92_dir = NULL, *nvq2f68_dir = NULL, *mtp_dir = NULL, *cca_hot = NULL, *vision_dir = NULL, *img_patches = NULL, *gpu_mode = "auto", *lru_policy = "lru";
     size_t lru_mb = 1200, max_ctx = 4096;
     int gen_n = 64, threads = 4, io_threads = 4, mtp_k = 1, bhdr_k = 8, main_bhdr_k = 0, mtp_top_k = 4, cca_hot_k = 0, vq4_bits = 7, prefetch_k = 0, mnorm_prefetch = 0;
-    int adaptive_mtp = 0, ngram_draft = 0, draft_vocab = 0;
+    int adaptive_mtp = 0, ngram_draft = 0, draft_vocab = 0, live_stats = 0;
     int moe_top_k = 8, cache_tail_min = 0;
     float min_margin = 0.0f, mtp_p_stop = 0.0f, mtp_p_cum = 0.0f, cache_tail_prob = 0.0f;
     for (int i = 5; i < argc; i++) {
@@ -1269,6 +1280,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--mtp-p-cum") && i+1<argc) mtp_p_cum = strtof(argv[++i], NULL);
         else if (!strcmp(argv[i], "--adaptive-mtp")) adaptive_mtp = 1;
         else if (!strcmp(argv[i], "--ngram-draft")) ngram_draft = 1;
+        else if (!strcmp(argv[i], "--live-stats")) live_stats = 1;
         else if (!strcmp(argv[i], "--moe-top-k") && i+1<argc) moe_top_k = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cache-tail-min") && i+1<argc) cache_tail_min = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cache-tail-prob") && i+1<argc) cache_tail_prob = strtof(argv[++i], NULL);
@@ -1559,6 +1571,7 @@ int main(int argc, char **argv) {
     printf("GEN_IDS: %d", next_tok); fflush(stdout);
 
     double td0 = now_s();
+    if (live_stats) emit_live_stats(&eng, 1, td0);
     eng.p_ple=eng.p_hc=eng.p_lin=eng.p_lin_in=eng.p_lin_cv=eng.p_lin_dn=eng.p_lin_out=eng.p_full=eng.p_sh=eng.p_rt_t=eng.p_lru=eng.p_moe=eng.p_lm=0;
     eng.p_cnt=0; eng.mtp.p_mtp_ms=0; eng.mtp.draft_calls=0; eng.mtp.early_stops=0;
     static int tok_hist[4096]; int n_hist = 0;
@@ -1583,6 +1596,7 @@ int main(int argc, char **argv) {
             forward_k(&eng, &next_tok, 1, 1, main_bhdr_k, NULL, pr, lv, NULL);
             next_tok = pr[0]; eng.p_cnt++; emitted++;
             if (n_hist < 4096) tok_hist[n_hist++] = next_tok;
+            if (live_stats) emit_live_stats(&eng, emitted, td0);
             printf(",%d", next_tok); fflush(stdout);
         } else {
             int cap_k = (eng.mtp.enabled && eng.mtp.mtp_k > 1) ? eng.mtp.mtp_k : 5;
@@ -1638,7 +1652,9 @@ int main(int argc, char **argv) {
             eng.p_cnt++; s_draft += nd; s_steps++;
             int step_acc = 0;
             for (int j = 0; j <= nd; j++) {
-                int ot = preds[j]; printf(",%d", ot); fflush(stdout);
+                int ot = preds[j];
+                if (live_stats) emit_live_stats(&eng, emitted + 1, td0);
+                printf(",%d", ot); fflush(stdout);
                 emitted++; next_tok = ot;
                 if (n_hist < 4096) tok_hist[n_hist++] = ot;
                 if (eng.draft_vocab > 0 && ot >= eng.draft_vocab && ot < Q4_VOCAB && eng.draft_extra_n < 128) {

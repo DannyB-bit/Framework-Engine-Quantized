@@ -258,6 +258,7 @@ class Model:
             "--threads", str(self.threads),
             "--io-threads", str(self.io_threads),
             "--main-bhdr-k", "0",
+            "--live-stats",
         ]
         if tail_min > 0:
             cmd += ["--cache-tail-min", str(tail_min)]
@@ -365,8 +366,41 @@ class Model:
                     mode_override=resolved_mode,
                     lru_mb_override=live_lru_mb,
                 )
+                base_stats = {
+                    "mode": req_mode,
+                    "resolved_mode": resolved_mode,
+                    "auto_reason": auto_reason,
+                    "lru_mb": live_lru_mb,
+                    "prompt_tokens": len(prompt_ids),
+                }
+                self.last_stats = dict(base_stats)
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False, bufsize=0)
                 assert proc.stdout is not None
+                err_lines: list[str] = []
+
+                def _read_stderr() -> None:
+                    if proc.stderr is None:
+                        return
+                    for raw_line in iter(proc.stderr.readline, b""):
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if line.startswith("LIVE_STATS "):
+                            parts = line.split()
+                            if len(parts) >= 5:
+                                try:
+                                    self.last_stats = {
+                                        **base_stats,
+                                        "decode_tps": float(parts[1]),
+                                        "lru_hit_pct": float(parts[2]),
+                                        "nvme_gib": float(parts[3]),
+                                        "gen_tokens": int(parts[4]),
+                                    }
+                                except ValueError:
+                                    pass
+                        elif line:
+                            err_lines.append(line)
+
+                err_thread = threading.Thread(target=_read_stderr, daemon=True)
+                err_thread.start()
                 buf = b""
                 in_gen = False
                 num_buf = ""
@@ -404,8 +438,9 @@ class Model:
                                 tail_lines = proc.stdout.read().decode("utf-8", errors="replace").splitlines()
                                 break
                 rc = proc.wait()
+                err_thread.join(timeout=2.0)
                 if rc != 0:
-                    err = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+                    err = "\n".join(err_lines).strip()
                     raise RuntimeError(f"FEQ engine exited with code {rc}: {err}")
                 parsed_stats = _parse_stats(tail_lines, len(prompt_ids), len(gen_ids))
                 parsed_stats["mode"] = req_mode

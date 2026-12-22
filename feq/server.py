@@ -179,6 +179,8 @@ def _make_handler(model: "Model", model_name: str):
                         "model": req.get("model") or model_name,
                         "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}],
                     }
+                    if model.last_stats:
+                        evt["feq_stats"] = dict(model.last_stats)
                     self.wfile.write(f"data: {json.dumps(evt)}\n\n".encode("utf-8"))
                     self.wfile.flush()
                 done = {
@@ -188,6 +190,8 @@ def _make_handler(model: "Model", model_name: str):
                     "model": req.get("model") or model_name,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
                 }
+                if model.last_stats:
+                    done["feq_stats"] = dict(model.last_stats)
                 self.wfile.write(f"data: {json.dumps(done)}\n\ndata: [DONE]\n\n".encode("utf-8"))
                 self.wfile.flush()
             except Exception as exc:
