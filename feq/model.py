@@ -108,7 +108,7 @@ class Model:
         draft_vocab: int = 65536,
         mtp_top_k: int = 4,
         adaptive: bool = True,
-        repeat_penalty: float = 1.08,
+        repeat_penalty: float = 1.0,
         repeat_window: int = 64,
         max_ctx: int | None = None,
         kv_i8: bool = True,

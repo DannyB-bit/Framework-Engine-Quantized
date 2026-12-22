@@ -76,7 +76,6 @@ def stream_reply(tok: SimpleBPE, prompt_ids: list[int], args, paths: dict[str, P
         "--io-threads", str(args.io_threads),
         "--main-bhdr-k", "0",
         "--max-ctx", str(getattr(args, "max_ctx", 4096)),
-        "--repeat-penalty", "1.08", "--repeat-window", "64",
     ]
     if getattr(args, "kv_i8", True):
         cmd.append("--kv-i8")
