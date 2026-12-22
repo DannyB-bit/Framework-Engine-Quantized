@@ -1776,6 +1776,7 @@ int main(int argc, char **argv) {
             }
             if (wl) { next_tok = preds[ch - 1]; l1_val = lvs[ch - 1]; }
             i += ch;
+            if (live_stats) emit_live_stats(&eng, (i - prefill_start) + 1, tp0, h0, ms0, br0);
             if (pfx_enabled && eng.img_n == 0) {
                 if (i == sys_split && (!pfx_sys.valid || pfx_sys.len != sys_split ||
                     pfx_sys.saved_moe_top_k != eng.moe_top_k || pfx_sys.saved_cache_tail_min != eng.cache_tail_min ||
