@@ -109,6 +109,8 @@ class Model:
         draft_vocab: int = 65536,
         mtp_top_k: int = 4,
         adaptive: bool = True,
+        repeat_penalty: float = 1.08,
+        repeat_window: int = 64,
         auto_tune: bool = True,
         retune: bool = False,
     ) -> None:
@@ -130,6 +132,8 @@ class Model:
         self.adaptive = bool(adaptive)
         self.lru_policy = lru_policy
         self.cache_tail_prob = float(cache_tail_prob)
+        self.repeat_penalty = float(repeat_penalty)
+        self.repeat_window = int(repeat_window)
         self._user_locked_lru = lru_mb is not None
         self.last_stats: dict = {}
         self.hw_info: dict | None = None
@@ -376,6 +380,8 @@ class Model:
             "--main-bhdr-k", "0",
             "--live-stats",
         ]
+        if self.repeat_penalty > 1.0:
+            cmd += ["--repeat-penalty", f"{self.repeat_penalty:.3f}", "--repeat-window", str(self.repeat_window)]
         if tail_min > 0:
             cmd += ["--cache-tail-min", str(tail_min)]
             if self.cache_tail_prob > 0.0:

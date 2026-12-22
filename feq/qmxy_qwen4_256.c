@@ -248,6 +248,10 @@ typedef struct {
     int moe_top_k;         // 4..8, default 8 (exact baseline); <8 uses EMNLP 2026 Eq. 4 token_alpha
     int cache_tail_min;    // 0 = off; 4..7 = CANP-Route mandatory core count (tail ranks kept if cached/in-batch)
     float cache_tail_prob; // 0 = off; >0 = fetch cold tail expert if p_k / W8 >= cache_tail_prob
+    float repeat_penalty;  // 1.0 = off (exact baseline); >1.0 penalizes repeated generated tokens in last 64 steps
+    int repeat_window;     // default 64 recent generated tokens
+    int gen_hist[4096];    // generated tokens in current turn (prompt tokens never penalized)
+    int n_gen_hist;
     uint64_t canp_tail_kept, canp_tail_skipped;
     // Multimodal vision state (vision weights freed BEFORE LLM starts; only [img_n, 2048] floats kept!)
     float *img_embeds;
@@ -1088,6 +1092,24 @@ static void forward_k(eng_t *e, const int *toks, int K, int want_logits, int mai
         quant_k_q4_256(lm_k, Q4_HIDDEN, frot, xq, xsc_t8, xsum_t8, xqk);
         q4_256_batch_dispatch(e->p_lm_head, Q4_VOCAB, Q4_HIDDEN, lm_k, xqk, xsc_t8, xsum_t8, lp, e->num_threads);
         for (int t = 0; t < lm_k; t++) {
+            if (e->repeat_penalty > 1.0001f && e->n_gen_hist > 0) {
+                int win = e->repeat_window > 0 ? (e->repeat_window < 128 ? e->repeat_window : 128) : 64;
+                int seen[128], n_seen = 0;
+                int extra_n = (lm_off == 0) ? t : 0; // speculative slots 1..t see vtoks[1..t]
+                int total_g = e->n_gen_hist + extra_n;
+                int start = total_g > win ? total_g - win : 0;
+                for (int gi = total_g - 1; gi >= start && n_seen < 128; gi--) {
+                    int tid = (gi < e->n_gen_hist) ? e->gen_hist[gi] : toks[1 + (gi - e->n_gen_hist)];
+                    if (tid < 0 || tid >= Q4_VOCAB || tid == 248044 || tid == 248046 || tid == 248069) continue;
+                    int dup = 0;
+                    for (int s = 0; s < n_seen; s++) if (seen[s] == tid) { dup = 1; break; }
+                    if (!dup) {
+                        seen[n_seen++] = tid;
+                        float lv = logits[t][tid];
+                        logits[t][tid] = (lv > 0.0f) ? (lv / e->repeat_penalty) : (lv * e->repeat_penalty);
+                    }
+                }
+            }
             int bi = 0; float bv = logits[t][0];
             for (int i = 1; i < Q4_VOCAB; i++) if (logits[t][i] > bv) { bv = logits[t][i]; bi = i; }
             preds[lm_off + t] = bi; if (lvs) lvs[lm_off + t] = bv;
@@ -1376,8 +1398,8 @@ int main(int argc, char **argv) {
     size_t lru_mb = 1200, max_ctx = 4096;
     int gen_n = 64, threads = 4, io_threads = 4, mtp_k = 1, bhdr_k = 8, main_bhdr_k = 0, mtp_top_k = 4, cca_hot_k = 0, vq4_bits = 7, prefetch_k = 0, mnorm_prefetch = 0;
     int adaptive_mtp = 0, ngram_draft = 0, draft_vocab = 0, live_stats = 0, serve_stdio = 0;
-    int moe_top_k = 8, cache_tail_min = 0;
-    float min_margin = 0.0f, mtp_p_stop = 0.0f, mtp_p_cum = 0.0f, cache_tail_prob = 0.0f;
+    int moe_top_k = 8, cache_tail_min = 0, repeat_window = 64;
+    float min_margin = 0.0f, mtp_p_stop = 0.0f, mtp_p_cum = 0.0f, cache_tail_prob = 0.0f, repeat_penalty = 1.0f;
     for (int i = 5; i < argc; i++) {
         if (!strcmp(argv[i], "--tokens") && i+1<argc) tok_str = argv[++i];
         else if (!strcmp(argv[i], "--gen") && i+1<argc) gen_n = atoi(argv[++i]);
@@ -1411,6 +1433,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--moe-top-k") && i+1<argc) moe_top_k = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cache-tail-min") && i+1<argc) cache_tail_min = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cache-tail-prob") && i+1<argc) cache_tail_prob = strtof(argv[++i], NULL);
+        else if (!strcmp(argv[i], "--repeat-penalty") && i+1<argc) repeat_penalty = strtof(argv[++i], NULL);
+        else if (!strcmp(argv[i], "--repeat-window") && i+1<argc) repeat_window = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cca-hot") && i+1<argc) cca_hot = argv[++i];
         else if (!strcmp(argv[i], "--cca-hot-k") && i+1<argc) cca_hot_k = atoi(argv[++i]);
     }
@@ -1428,6 +1452,8 @@ int main(int argc, char **argv) {
     eng.moe_top_k = moe_top_k;
     eng.cache_tail_min = cache_tail_min;
     eng.cache_tail_prob = cache_tail_prob;
+    eng.repeat_penalty = (repeat_penalty > 1.0f) ? repeat_penalty : 1.0f;
+    eng.repeat_window = (repeat_window > 0 && repeat_window <= 128) ? repeat_window : 64;
     eng.eos_id = 248044; eng.ple_ctx[0] = eng.eos_id; eng.ple_ctx[1] = eng.eos_id;
     if (moe_top_k != 8 || cache_tail_min > 0) {
         printf("ROUTING: moe_top_k=%d cache_tail_min=%d cache_tail_prob=%.3f (EMNLP 2026 Eq. 4 token_alpha)\n",
@@ -1743,6 +1769,7 @@ int main(int argc, char **argv) {
         eng.rope_delta = cur_pos - n_prompt;
 
         // Fast K=8 batched prefill (when VQ4 or large LRU, use ch=4 for Q4_256 LRU safety)
+        eng.n_gen_hist = 0;
         static float out_h[MAX_K][Q4_HC_DIM];
         double tp0 = now_s(); int next_tok = -1; float l1_val = 0;
         int pch_max = (eng.expert_mode > 0) ? 8 : 4;
@@ -1807,6 +1834,7 @@ int main(int argc, char **argv) {
             }
         }
         if (n_hist < 4096) tok_hist[n_hist++] = next_tok;
+        if (eng.n_gen_hist < 4096) eng.gen_hist[eng.n_gen_hist++] = next_tok;
         if (adaptive_mtp && mtp_p_stop <= 0.0f) mtp_p_stop = 0.55f;
         if (adaptive_mtp && mtp_p_cum <= 0.0f) mtp_p_cum = 0.30f;
         int emitted = 1, s_draft = 0, s_acc = 0, s_steps = 0, ng_steps = 0, ng_acc = 0;
@@ -1818,6 +1846,7 @@ int main(int argc, char **argv) {
                 forward_k(&eng, &next_tok, 1, 1, main_bhdr_k, NULL, pr, lv, NULL);
                 next_tok = pr[0]; eng.p_cnt++; emitted++;
                 if (n_hist < 4096) tok_hist[n_hist++] = next_tok;
+                if (eng.n_gen_hist < 4096) eng.gen_hist[eng.n_gen_hist++] = next_tok;
                 if (live_stats) emit_live_stats(&eng, emitted, td0, h0, ms0, br0);
                 printf(",%d", next_tok); fflush(stdout);
             } else {
@@ -1879,6 +1908,7 @@ int main(int argc, char **argv) {
                     printf(",%d", ot); fflush(stdout);
                     emitted++; next_tok = ot;
                     if (n_hist < 4096) tok_hist[n_hist++] = ot;
+                    if (eng.n_gen_hist < 4096) eng.gen_hist[eng.n_gen_hist++] = ot;
                     if (eng.draft_vocab > 0 && ot >= eng.draft_vocab && ot < Q4_VOCAB && eng.draft_extra_n < 128) {
                         int dup = 0; for (int k = 0; k < eng.draft_extra_n; k++) if (eng.draft_extra[k] == ot) { dup = 1; break; }
                         if (!dup) eng.draft_extra[eng.draft_extra_n++] = ot;
