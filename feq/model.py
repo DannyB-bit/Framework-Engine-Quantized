@@ -323,6 +323,7 @@ class Model:
         with self._lock:
             tf_ctx = None
             img_patches_path: str | None = None
+            proc: subprocess.Popen | None = None
             try:
                 if image is not None:
                     tf_ctx = tempfile.NamedTemporaryFile(suffix=".q4img", delete=True)
@@ -452,6 +453,23 @@ class Model:
                     stats_out.clear()
                     stats_out.update(parsed_stats)
             finally:
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1.5)
+                        except Exception:
+                            pass
+                if proc is not None:
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            try:
+                                pipe.close()
+                            except Exception:
+                                pass
                 if tf_ctx is not None:
                     tf_ctx.close()
 

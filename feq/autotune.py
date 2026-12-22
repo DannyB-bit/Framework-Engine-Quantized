@@ -248,14 +248,14 @@ def compute_ram_budget(total_mib: float, avail_mib: float, is_android: bool = Fa
     if is_android:
         os_reserve = 1400.0 if total_mib <= 10000 else 2048.0
     elif total_mib <= 9000:
-        os_reserve = 900.0
+        os_reserve = 700.0
     elif total_mib <= 18000:
-        os_reserve = 1800.0
+        os_reserve = 1200.0
     else:
-        os_reserve = 3072.0
-    effective_free = avail_mib if avail_mib > 0 else max(0.0, total_mib * 0.50)
-    hard_cap = max(512.0, total_mib - FIXED_ENGINE_MIB - os_reserve) if total_mib > 0 else 1600.0
-    return min(hard_cap, max(512.0, effective_free - FIXED_ENGINE_MIB * 0.55))
+        os_reserve = 2048.0
+    effective_free = avail_mib if avail_mib > 0 else max(0.0, total_mib * 0.55)
+    hard_cap = max(512.0, total_mib - FIXED_ENGINE_MIB - os_reserve) if total_mib > 0 else 2200.0
+    return min(hard_cap, max(512.0, effective_free - FIXED_ENGINE_MIB * 0.35))
 
 
 def validate_lru_cap(requested_mb: int, total_mib: float, avail_mib: float, is_android: bool = False) -> tuple[int, str | None]:
@@ -309,7 +309,7 @@ def recommend_config(weights_dir: str | Path | None = None, hw: dict | None = No
         exact_q4 = False; expert_tier = "nvq2f68"
         cap_lru = min(budget_mib, NVQ2F68_ALL_EXPERTS_MIB)
         if total <= 9000:
-            cap_lru = min(cap_lru, 1200.0 if hw.get("is_android") else 1600.0)
+            cap_lru = min(cap_lru, 1200.0 if hw.get("is_android") else 2600.0)
         lru_mb = int(max(512, (cap_lru // 100) * 100))
         mode_note = "streaming FEQ-NVQ2F-68 (10.70 dB, vpshufb) experts from storage"
     elif not has_vq4_exp and has_rvq92_exp:
@@ -323,7 +323,7 @@ def recommend_config(weights_dir: str | Path | None = None, hw: dict | None = No
         bits = 7 if budget_mib >= 4096 else 5
         cap_lru = min(budget_mib, VQ4_ALL_EXPERTS_MIB)
         if total <= 9000:
-            cap_lru = min(cap_lru, 1200.0 if hw.get("is_android") else 1600.0)
+            cap_lru = min(cap_lru, 1200.0 if hw.get("is_android") else 2600.0)
         lru_mb = int(max(512, (cap_lru // 100) * 100))
         mode_note = f"streaming VQ4_256 u{bits} experts from storage"
 
@@ -331,12 +331,13 @@ def recommend_config(weights_dir: str | Path | None = None, hw: dict | None = No
     if tune:
         mt = int(tune.get("best_threads", 2))
         threads = min(mt, hw["physical_cores"]) if (not all_pinned and hw["physical_cores"] <= 2) else max(1, min(32, mt))
-        io_threads = 2 if all_pinned else int(tune.get("best_qd", 8))
+        raw_qd = int(tune.get("best_qd", 12))
+        io_threads = 2 if all_pinned else (raw_qd if hw.get("is_android") else max(12, min(16, raw_qd)))
         gpu_mode = "auto" if tune.get("prefer_gpu") else "off"
         thread_note = f"microbench-tuned (sweep={tune.get('thread_sweep')}, qd_bw={tune.get('best_qd_mib_s')} MiB/s)"
     else:
         threads = (2 if hw["logical_threads"] >= 2 else 1) if hw["physical_cores"] <= 2 else min(hw["physical_cores"], 32)
-        io_threads = 2 if all_pinned else (4 if hw.get("is_android") else 8)
+        io_threads = 2 if all_pinned else (4 if hw.get("is_android") else 12)
         gpu_mode = "auto"
         thread_note = "heuristic (build qmxy_tune for live microbenchmark sweep)"
 
