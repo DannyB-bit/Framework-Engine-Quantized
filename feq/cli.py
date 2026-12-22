@@ -17,7 +17,7 @@ def main(argv: list[str] | None = None) -> None:
         print(
             f"feq v{__version__} — TheAiCollective.art (Autonomous Recycled Tech)\n\n"
             "Commands:\n"
-            "  feq chat [args...]        Interactive multimodal terminal chat (+ /mode exact|turbo|canp)\n"
+            "  feq chat [args...]        Interactive multimodal terminal chat (+ /mode auto|exact|turbo|canp)\n"
             "  feq run \"prompt\" [opts]   One-shot text/vision generation\n"
             "  feq serve [opts]          OpenAI-compatible /v1/chat/completions HTTP server\n"
             "  feq tune [args...]        Inspect hardware & run microbenchmark tuner\n"
@@ -73,7 +73,7 @@ def main(argv: list[str] | None = None) -> None:
         ap = argparse.ArgumentParser(prog="feq run")
         ap.add_argument("prompt")
         ap.add_argument("--weights-dir", default="TheAiCollectiveART/Qwen4-35b-a3b-Anywhere")
-        ap.add_argument("--mode", choices=["exact", "turbo", "canp"], default="turbo")
+        ap.add_argument("--mode", choices=["auto", "exact", "turbo", "canp"], default="auto")
         ap.add_argument("--gen", type=int, default=256)
         ap.add_argument("--no-think", action="store_true")
         ap.add_argument("--nvq2f68", action="store_true", default=True)
@@ -94,7 +94,7 @@ def main(argv: list[str] | None = None) -> None:
     if cmd == "serve":
         ap = argparse.ArgumentParser(prog="feq serve")
         ap.add_argument("--weights-dir", default="TheAiCollectiveART/Qwen4-35b-a3b-Anywhere")
-        ap.add_argument("--mode", choices=["exact", "turbo", "canp"], default="turbo")
+        ap.add_argument("--mode", choices=["auto", "exact", "turbo", "canp"], default="auto")
         ap.add_argument("--host", default="127.0.0.1")
         ap.add_argument("--port", type=int, default=8080)
         ap.add_argument("--model-name", default="qwen4-35b-a3b")

@@ -21,6 +21,37 @@ MODES = {
     "turbo": (6, 0),
     "canp": (8, 6),
 }
+VALID_MODES = ("auto", "exact", "turbo", "canp")
+
+_EXACT_RE = re.compile(
+    r"\b(prove|proof|theorem|derive|integral|derivative|equation|security|audit|"
+    r"vulnerabilit|exploit|verify|double[- ]check|exact|rigorous|formal|crypto|"
+    r"invariant|benchmark|complexit)\b|\\\(|\\\[|\$\$",
+    re.I,
+)
+_WORK_RE = re.compile(
+    r"```|\b(bug|fix|error|crash|panic|compile|refactor|implement|write|build|"
+    r"rust|c\+\+|code|sql|function|struct|class|regex|calculate|solve|math)\b",
+    re.I,
+)
+
+
+def choose_auto_mode(
+    user_text: str,
+    *,
+    think: bool,
+    has_image: bool,
+    lru_mb: int,
+    avail_ram_mib: float | None = None,
+) -> tuple[str, str]:
+    """Pick (resolved_mode, reason) automatically from hardware headroom and prompt stakes."""
+    if lru_mb >= 8000 or (avail_ram_mib is not None and avail_ram_mib >= 12000):
+        return "exact", "ram-abundant"
+    if _EXACT_RE.search(user_text or ""):
+        return "exact", "high-precision"
+    if not think and not has_image and len((user_text or "").strip()) < 160 and not _WORK_RE.search(user_text or ""):
+        return "canp", "fast-burst"
+    return "turbo", "balanced-100pct"
 
 
 def _parse_stats(tail_lines: list[str], prompt_tokens: int, gen_tokens: int) -> dict:
@@ -60,7 +91,7 @@ class Model:
         self,
         weights_dir: str | Path,
         *,
-        mode: str = "exact",
+        mode: str = "auto",
         moe_top_k: int | None = None,
         cache_tail_min: int | None = None,
         cache_tail_prob: float = 0.0,
@@ -147,7 +178,7 @@ class Model:
         repo_or_dir: str | Path = DEFAULT_REPO,
         *,
         weights_dir: str | Path | None = None,
-        mode: str = "exact",
+        mode: str = "auto",
         nvq2f68: bool = True,
         rvq92: bool = False,
         exact_q4: bool = False,
@@ -183,10 +214,13 @@ class Model:
         return cls(local_root / "weights", mode=mode, nvq2f68=nvq2f68, rvq92=rvq92, exact_q4=exact_q4, **kwargs)
 
     def set_mode(self, mode: str) -> None:
-        if mode not in MODES:
-            raise ValueError(f"Unknown mode {mode!r}; choose from {sorted(MODES)}")
+        if mode not in VALID_MODES:
+            raise ValueError(f"Unknown mode {mode!r}; choose from {list(VALID_MODES)}")
         self.mode = mode
-        self.moe_top_k, self.cache_tail_min = MODES[mode]
+        if mode == "auto":
+            self.moe_top_k, self.cache_tail_min = MODES["turbo"]
+        else:
+            self.moe_top_k, self.cache_tail_min = MODES[mode]
 
     def _build_cmd(
         self,
@@ -294,8 +328,27 @@ class Model:
                     img_patches_path = tf_ctx.name
                     if history and history[-1][0] == "user" and "<|image_pad|>" not in history[-1][1]:
                         history[-1] = ("user", f"<|vision_start|><|image_pad|><|vision_end|>\n{history[-1][1]}")
+                req_mode = mode or self.mode
+                if req_mode not in VALID_MODES:
+                    raise ValueError(f"Unknown mode {req_mode!r}; choose from {list(VALID_MODES)}")
+                if req_mode == "auto":
+                    last_user = next((c for r, c in reversed(history) if r == "user"), "")
+                    avail_mib = None
+                    if isinstance(self.hw_info, dict):
+                        raw_avail = self.hw_info.get("avail_ram_mib")
+                        if isinstance(raw_avail, (int, float)):
+                            avail_mib = float(raw_avail)
+                    resolved_mode, auto_reason = choose_auto_mode(
+                        last_user,
+                        think=think,
+                        has_image=bool(img_patches_path),
+                        lru_mb=self.lru_mb,
+                        avail_ram_mib=avail_mib,
+                    )
+                else:
+                    resolved_mode, auto_reason = req_mode, "manual"
                 prompt_ids = build_prompt_ids(self.tok, history, think=think, system=system)
-                cmd = self._build_cmd(prompt_ids, max_tokens=max_tokens, image_patches=img_patches_path, mode_override=mode)
+                cmd = self._build_cmd(prompt_ids, max_tokens=max_tokens, image_patches=img_patches_path, mode_override=resolved_mode)
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False, bufsize=0)
                 assert proc.stdout is not None
                 buf = b""
@@ -339,7 +392,9 @@ class Model:
                     err = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
                     raise RuntimeError(f"FEQ engine exited with code {rc}: {err}")
                 parsed_stats = _parse_stats(tail_lines, len(prompt_ids), len(gen_ids))
-                parsed_stats["mode"] = mode or self.mode
+                parsed_stats["mode"] = req_mode
+                parsed_stats["resolved_mode"] = resolved_mode
+                parsed_stats["auto_reason"] = auto_reason
                 self.last_stats = dict(parsed_stats)
                 if stats_out is not None:
                     stats_out.clear()

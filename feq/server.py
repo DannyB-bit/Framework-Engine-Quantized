@@ -4,7 +4,7 @@ Endpoints:
   GET  /health               Health check + active mode
   GET  /v1/models            OpenAI-compatible model list
   GET  /v1/feq/status        Live hardware config, routing mode, tier & last turn telemetry
-  POST /v1/feq/mode          Switch routing mode live: {"mode": "exact" | "turbo" | "canp"}
+  POST /v1/feq/mode          Switch routing mode live: {"mode": "auto" | "exact" | "turbo" | "canp"}
   POST /v1/chat/completions  Text + multimodal base64 image_url (stream=false & SSE stream=true)
 """
 from __future__ import annotations
@@ -131,7 +131,7 @@ def _make_handler(model: "Model", model_name: str):
                 think = bool(req["extra_body"]["think"])
             elif "think" in req:
                 think = bool(req["think"])
-            mode_ovr = req.get("mode") if req.get("mode") in ("exact", "turbo", "canp") else None
+            mode_ovr = req.get("mode") if req.get("mode") in ("auto", "exact", "turbo", "canp") else None
 
             img_payload = _extract_latest_image(messages)
             cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
