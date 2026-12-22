@@ -166,17 +166,116 @@ static void quant_k_q4_256(int K, size_t cols, float x_rot[][8192], int8_t xq[][
     }
 }
 
+#define KV_SINK 4
+#define KV_RING 256
+#define KV_HOT  (KV_SINK + KV_RING)
+
 typedef struct {
-    int i8;
+    int i8;             // 0=FP16, 1=INT8, 2=KV-Glyph (4 sink + 256 ring INT8 + 2-bit vpshufb past glyphs)
     uint16_t *k16, *v16;
     int8_t   *k8,  *v8;
     float    *ks,  *vs;
+    uint8_t  *gk,  *gv; // [max_ctx * 128]: 4x 2-bit codes/byte -> 64 B per 256-dim KV head
+    float    *gks, *gvs;// [max_ctx * 2]: per-head RMS / 84.0837f scale
 } kv_cache_t;
+
+#ifndef QMXY_ENG_AVX2
+static const int8_t g_kv_lm4_i8[4] = { -127, -38, 38, 127 };
+#endif
+
+static inline void kv_glyph_encode_256(const int8_t *src_i8, float src_sc, uint8_t *dst64, float *dst_sc) {
+    float ssq = 0.0f;
+    for (int j = 0; j < 256; j++) { float v = (float)src_i8[j]; ssq += v * v; }
+    float rms_i8 = sqrtf(ssq * (1.0f / 256.0f));
+    float rms = rms_i8 * src_sc;
+    float t_pos = 0.9816f * rms_i8;
+    float t_neg = -t_pos;
+    *dst_sc = (rms > 1e-12f) ? (rms * (1.0f / 84.0837f)) : 0.0f;
+    for (int b = 0; b < 64; b++) {
+        uint8_t pk = 0;
+        for (int k = 0; k < 4; k++) {
+            float v = (float)src_i8[b * 4 + k];
+            uint8_t q = (v < t_neg) ? 0 : ((v < 0.0f) ? 1 : ((v < t_pos) ? 2 : 3));
+            pk |= (uint8_t)(q << (k * 2));
+        }
+        dst64[b] = pk;
+    }
+}
+
+static inline float kv_glyph_dot_256(const float *qvec, const uint8_t *g64, float gsc) {
+#ifdef QMXY_ENG_AVX2
+    const __m128i lut = _mm_setr_epi8(-127, -38, 38, 127, 0,0,0,0, 0,0,0,0, 0,0,0,0);
+    const __m128i m3  = _mm_set1_epi8(3);
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < 64; b += 2) {
+        uint32_t w = (uint32_t)g64[b] | ((uint32_t)g64[b + 1] << 8);
+        __m128i idx = _mm_setr_epi8(
+            (char)(w & 3), (char)((w >> 2) & 3), (char)((w >> 4) & 3), (char)((w >> 6) & 3),
+            (char)((w >> 8) & 3), (char)((w >> 10) & 3), (char)((w >> 12) & 3), (char)((w >> 14) & 3),
+            0,0,0,0, 0,0,0,0
+        );
+        __m128i q8 = _mm_shuffle_epi8(lut, _mm_and_si128(idx, m3));
+        __m256 qf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8));
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(qvec + b * 4), qf, acc);
+    }
+    float o[8]; _mm256_storeu_ps(o, acc);
+    return (o[0]+o[1]+o[2]+o[3]+o[4]+o[5]+o[6]+o[7]) * gsc;
+#else
+    float d = 0.0f;
+    for (int b = 0; b < 64; b++) {
+        uint8_t pk = g64[b];
+        d += qvec[b * 4 + 0] * (float)g_kv_lm4_i8[pk & 3];
+        d += qvec[b * 4 + 1] * (float)g_kv_lm4_i8[(pk >> 2) & 3];
+        d += qvec[b * 4 + 2] * (float)g_kv_lm4_i8[(pk >> 4) & 3];
+        d += qvec[b * 4 + 3] * (float)g_kv_lm4_i8[(pk >> 6) & 3];
+    }
+    return d * gsc;
+#endif
+}
+
+static inline void kv_glyph_axpy_256(float *oh, float vw_s, const uint8_t *g64) {
+#ifdef QMXY_ENG_AVX2
+    const __m128i lut = _mm_setr_epi8(-127, -38, 38, 127, 0,0,0,0, 0,0,0,0, 0,0,0,0);
+    const __m128i m3  = _mm_set1_epi8(3);
+    __m256 vw = _mm256_set1_ps(vw_s);
+    for (int b = 0; b < 64; b += 2) {
+        uint32_t w = (uint32_t)g64[b] | ((uint32_t)g64[b + 1] << 8);
+        __m128i idx = _mm_setr_epi8(
+            (char)(w & 3), (char)((w >> 2) & 3), (char)((w >> 4) & 3), (char)((w >> 6) & 3),
+            (char)((w >> 8) & 3), (char)((w >> 10) & 3), (char)((w >> 12) & 3), (char)((w >> 14) & 3),
+            0,0,0,0, 0,0,0,0
+        );
+        __m128i q8 = _mm_shuffle_epi8(lut, _mm_and_si128(idx, m3));
+        __m256 qf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8));
+        _mm256_storeu_ps(oh + b * 4, _mm256_fmadd_ps(vw, qf, _mm256_loadu_ps(oh + b * 4)));
+    }
+#else
+    for (int b = 0; b < 64; b++) {
+        uint8_t pk = g64[b];
+        oh[b * 4 + 0] += vw_s * (float)g_kv_lm4_i8[pk & 3];
+        oh[b * 4 + 1] += vw_s * (float)g_kv_lm4_i8[(pk >> 2) & 3];
+        oh[b * 4 + 2] += vw_s * (float)g_kv_lm4_i8[(pk >> 4) & 3];
+        oh[b * 4 + 3] += vw_s * (float)g_kv_lm4_i8[(pk >> 6) & 3];
+    }
+#endif
+}
 
 static int kv_cache_alloc(kv_cache_t *kv, size_t max_ctx, int i8) {
     memset(kv, 0, sizeof(*kv));
-    kv->i8 = i8 ? 1 : 0;
-    if (kv->i8) {
+    kv->i8 = (i8 == 2) ? 2 : (i8 ? 1 : 0);
+    if (kv->i8 == 2) {
+        size_t hot = (max_ctx < KV_HOT) ? max_ctx : KV_HOT;
+        kv->k8  = calloc(hot * 512, 1);
+        kv->v8  = calloc(hot * 512, 1);
+        kv->ks  = calloc(hot * 2, sizeof(float));
+        kv->vs  = calloc(hot * 2, sizeof(float));
+        kv->gk  = calloc(max_ctx * 128, 1);
+        kv->gv  = calloc(max_ctx * 128, 1);
+        kv->gks = calloc(max_ctx * 2, sizeof(float));
+        kv->gvs = calloc(max_ctx * 2, sizeof(float));
+        return (kv->k8 && kv->v8 && kv->ks && kv->vs && kv->gk && kv->gv && kv->gks && kv->gvs) ? 0 : -1;
+    }
+    if (kv->i8 == 1) {
         kv->k8 = calloc(max_ctx * 512, 1);
         kv->v8 = calloc(max_ctx * 512, 1);
         kv->ks = calloc(max_ctx * 2, sizeof(float));
@@ -189,7 +288,17 @@ static int kv_cache_alloc(kv_cache_t *kv, size_t max_ctx, int i8) {
 }
 
 static void kv_cache_zero(kv_cache_t *kv, size_t max_ctx) {
-    if (kv->i8) {
+    if (kv->i8 == 2) {
+        size_t hot = (max_ctx < KV_HOT) ? max_ctx : KV_HOT;
+        memset(kv->k8, 0, hot * 512);
+        memset(kv->v8, 0, hot * 512);
+        memset(kv->ks, 0, hot * 2 * sizeof(float));
+        memset(kv->vs, 0, hot * 2 * sizeof(float));
+        memset(kv->gk, 0, max_ctx * 128);
+        memset(kv->gv, 0, max_ctx * 128);
+        memset(kv->gks, 0, max_ctx * 2 * sizeof(float));
+        memset(kv->gvs, 0, max_ctx * 2 * sizeof(float));
+    } else if (kv->i8 == 1) {
         memset(kv->k8, 0, max_ctx * 512);
         memset(kv->v8, 0, max_ctx * 512);
         memset(kv->ks, 0, max_ctx * 2 * sizeof(float));
@@ -694,7 +803,40 @@ static void full_attn_batch_impl(const eng_t *e, const uint8_t *wq, const uint8_
                            e->cur_ph ? e->cur_ph[t] : (int)pos + e->rope_delta,
                            e->cur_pw ? e->cur_pw[t] : (int)pos + e->rope_delta,
                            10000000.0f);
-        if (kv->i8) {
+        if (kv->i8 == 2) {
+            size_t slot = (pos < KV_SINK) ? pos : (KV_SINK + ((pos - KV_SINK) & (KV_RING - 1)));
+            if (pos >= KV_SINK + KV_RING) {
+                size_t old = pos - KV_RING;
+                for (int kvh = 0; kvh < 2; kvh++) {
+                    kv_glyph_encode_256(kv->k8 + slot * 512 + kvh * 256, kv->ks[slot * 2 + kvh],
+                                        kv->gk + old * 128 + kvh * 64, &kv->gks[old * 2 + kvh]);
+                    kv_glyph_encode_256(kv->v8 + slot * 512 + kvh * 256, kv->vs[slot * 2 + kvh],
+                                        kv->gv + old * 128 + kvh * 64, &kv->gvs[old * 2 + kvh]);
+                }
+            }
+            for (int kvh = 0; kvh < 2; kvh++) {
+                const float *src_k = kh[kvh];
+                const float *src_v = vc[t] + kvh * 256;
+                float mk = 0.0f, mv = 0.0f;
+                for (int j = 0; j < 256; j++) {
+                    float ak = fabsf(src_k[j]), av = fabsf(src_v[j]);
+                    if (ak > mk) mk = ak;
+                    if (av > mv) mv = av;
+                }
+                float sk = mk > 1e-12f ? mk / 127.0f : 1.0f;
+                float sv = mv > 1e-12f ? mv / 127.0f : 1.0f;
+                float ik = 1.0f / sk, iv = 1.0f / sv;
+                kv->ks[slot * 2 + kvh] = sk;
+                kv->vs[slot * 2 + kvh] = sv;
+                int8_t *dk = kv->k8 + slot * 512 + kvh * 256;
+                int8_t *dv = kv->v8 + slot * 512 + kvh * 256;
+                for (int j = 0; j < 256; j++) {
+                    int qk = (int)lrintf(src_k[j] * ik); if (qk < -127) qk = -127; else if (qk > 127) qk = 127;
+                    int qv = (int)lrintf(src_v[j] * iv); if (qv < -127) qv = -127; else if (qv > 127) qv = 127;
+                    dk[j] = (int8_t)qk; dv[j] = (int8_t)qv;
+                }
+            }
+        } else if (kv->i8 == 1) {
             for (int kvh = 0; kvh < 2; kvh++) {
                 const float *src_k = kh[kvh];
                 const float *src_v = vc[t] + kvh * 256;
@@ -726,9 +868,12 @@ static void full_attn_batch_impl(const eng_t *e, const uint8_t *wq, const uint8_
             int kvh = h / 8; const float *qvec = qh[h];
             for (size_t si = 0; si < span; si++) {
                 size_t tp = st + si;
-                if (kv->i8) {
-                    const int8_t *kt = kv->k8 + tp * 512 + kvh * 256;
-                    float ksc = kv->ks[tp * 2 + kvh] * scale;
+                if (kv->i8 == 2 && tp >= KV_SINK && tp + KV_RING <= pos) {
+                    scores[si] = kv_glyph_dot_256(qvec, kv->gk + tp * 128 + kvh * 64, kv->gks[tp * 2 + kvh] * scale);
+                } else if (kv->i8 >= 1) {
+                    size_t sl = (kv->i8 == 2) ? ((tp < KV_SINK) ? tp : (KV_SINK + ((tp - KV_SINK) & (KV_RING - 1)))) : tp;
+                    const int8_t *kt = kv->k8 + sl * 512 + kvh * 256;
+                    float ksc = kv->ks[sl * 2 + kvh] * scale;
 #ifdef QMXY_ENG_AVX2
                     __m256 acc = _mm256_setzero_ps();
                     for (int j = 0; j < 256; j += 8) {
@@ -758,9 +903,12 @@ static void full_attn_batch_impl(const eng_t *e, const uint8_t *wq, const uint8_
             float *oh = acat + h * 256; memset(oh, 0, 256 * sizeof(float));
             for (size_t si = 0; si < span; si++) {
                 size_t tp = st + si;
-                if (kv->i8) {
-                    const int8_t *vt = kv->v8 + tp * 512 + kvh * 256;
-                    float vw_s = scores[si] * kv->vs[tp * 2 + kvh];
+                if (kv->i8 == 2 && tp >= KV_SINK && tp + KV_RING <= pos) {
+                    kv_glyph_axpy_256(oh, scores[si] * kv->gvs[tp * 2 + kvh], kv->gv + tp * 128 + kvh * 64);
+                } else if (kv->i8 >= 1) {
+                    size_t sl = (kv->i8 == 2) ? ((tp < KV_SINK) ? tp : (KV_SINK + ((tp - KV_SINK) & (KV_RING - 1)))) : tp;
+                    const int8_t *vt = kv->v8 + sl * 512 + kvh * 256;
+                    float vw_s = scores[si] * kv->vs[sl * 2 + kvh];
 #ifdef QMXY_ENG_AVX2
                     __m256 vw = _mm256_set1_ps(vw_s);
                     for (int j = 0; j < 256; j += 8) {
@@ -1373,7 +1521,7 @@ static void emit_live_stats(eng_t *eng, int emitted, double td0, uint64_t h0, ui
 
 typedef struct {
     int allocated, valid, len;
-    int saved_moe_top_k, saved_cache_tail_min;
+    int saved_moe_top_k, saved_cache_tail_min, saved_kv_mode;
     int tok_ids[2048];
     int ple_ctx[2];
     float *ple_conv;
@@ -1381,11 +1529,168 @@ typedef struct {
     int lconv_head[Q4_NUM_LAYERS];
     int16_t *ssm_data[Q4_NUM_LAYERS];
     float *ssm_sc[Q4_NUM_LAYERS];
+    int8_t *kv_k8[Q4_NUM_LAYERS + 1], *kv_v8[Q4_NUM_LAYERS + 1];
+    float  *kv_ks[Q4_NUM_LAYERS + 1], *kv_vs[Q4_NUM_LAYERS + 1];
+    size_t kv_hot_slots;
     int mtp_has_prev_h;
     float mtp_prev_h[Q4_HC_DIM];
 } prefix_ckpt_t;
 
-static int prefix_ckpt_alloc(prefix_ckpt_t *c) {
+typedef struct {
+    char magic[8];
+    uint32_t version, len, moe_top_k, cache_tail_min, kv_mode, expert_mode;
+    uint64_t hash64;
+} feq_glyph_hdr_t;
+
+static uint64_t pfx_hash64(const eng_t *e, const int *toks, int n) {
+    uint64_t h = 1469598103934665603ULL;
+    const int meta[5] = { e->moe_top_k, e->cache_tail_min, e->kv_i8, e->expert_mode, n };
+    for (int i = 0; i < 5; i++) { h ^= (uint64_t)(uint32_t)meta[i]; h *= 1099511628211ULL; }
+    for (int i = 0; i < n; i++) { h ^= (uint64_t)(uint32_t)toks[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+static void pfx_disk_path(const char *dir, uint64_t h, char *out, size_t out_sz) {
+    snprintf(out, out_sz, "%s/feq_%016llx.feqglyph", dir, (unsigned long long)h);
+}
+
+static int pfx_disk_save(const char *dir, const eng_t *e, const prefix_ckpt_t *c) {
+    if (!dir || !dir[0] || !c->valid || c->len <= 0 || c->len > 2048) return -1;
+    double t0 = now_s();
+    uint64_t h = pfx_hash64(e, c->tok_ids, c->len);
+    char final_p[1024], tmp_p[1040];
+    pfx_disk_path(dir, h, final_p, sizeof(final_p));
+    snprintf(tmp_p, sizeof(tmp_p), "%s.tmp", final_p);
+    FILE *f = fopen(tmp_p, "wb");
+    if (!f) return -1;
+    feq_glyph_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, "FEQGLYP1", 8);
+    hdr.version = 1; hdr.len = (uint32_t)c->len;
+    hdr.moe_top_k = (uint32_t)e->moe_top_k; hdr.cache_tail_min = (uint32_t)e->cache_tail_min;
+    hdr.kv_mode = (uint32_t)e->kv_i8; hdr.expert_mode = (uint32_t)e->expert_mode;
+    hdr.hash64 = h;
+    int ok = (fwrite(&hdr, sizeof(hdr), 1, f) == 1)
+          && (fwrite(c->tok_ids, sizeof(int), (size_t)c->len, f) == (size_t)c->len)
+          && (fwrite(c->ple_ctx, sizeof(int), 2, f) == 2)
+          && (fwrite(c->ple_conv, sizeof(float), 9 * Q4_HC_DIM, f) == 9 * Q4_HC_DIM);
+    for (int l = 0; ok && l < Q4_NUM_LAYERS; l++) {
+        if (!is_full_attn(l)) {
+            ok = (fwrite(c->lin_conv[l], sizeof(float), 3 * Q4_LIN_QKV_DIM, f) == 3 * Q4_LIN_QKV_DIM)
+              && (fwrite(&c->lconv_head[l], sizeof(int), 1, f) == 1)
+              && (fwrite(c->ssm_data[l], sizeof(int16_t), 32 * 128 * 128, f) == 32 * 128 * 128)
+              && (fwrite(c->ssm_sc[l], sizeof(float), 32, f) == 32);
+        }
+    }
+    ok = ok && (fwrite(&c->mtp_has_prev_h, sizeof(int), 1, f) == 1)
+            && (fwrite(c->mtp_prev_h, sizeof(float), Q4_HC_DIM, f) == Q4_HC_DIM);
+    size_t n_tok = (size_t)c->len;
+    for (int idx = 0; ok && idx <= Q4_NUM_LAYERS; idx++) {
+        if (idx < Q4_NUM_LAYERS && !is_full_attn(idx)) continue;
+        if (idx == Q4_NUM_LAYERS && !e->mtp.enabled) continue;
+        const kv_cache_t *kv = (idx < Q4_NUM_LAYERS) ? &e->kv[idx] : &e->mtp.kv;
+        if (e->kv_i8 == 2) {
+            size_t hot = (e->max_ctx < KV_HOT) ? e->max_ctx : KV_HOT;
+            ok = (fwrite(kv->k8, 1, hot * 512, f) == hot * 512)
+              && (fwrite(kv->v8, 1, hot * 512, f) == hot * 512)
+              && (fwrite(kv->ks, sizeof(float), hot * 2, f) == hot * 2)
+              && (fwrite(kv->vs, sizeof(float), hot * 2, f) == hot * 2)
+              && (fwrite(kv->gk, 1, n_tok * 128, f) == n_tok * 128)
+              && (fwrite(kv->gv, 1, n_tok * 128, f) == n_tok * 128)
+              && (fwrite(kv->gks, sizeof(float), n_tok * 2, f) == n_tok * 2)
+              && (fwrite(kv->gvs, sizeof(float), n_tok * 2, f) == n_tok * 2);
+        } else if (e->kv_i8 == 1) {
+            ok = (fwrite(kv->k8, 1, n_tok * 512, f) == n_tok * 512)
+              && (fwrite(kv->v8, 1, n_tok * 512, f) == n_tok * 512)
+              && (fwrite(kv->ks, sizeof(float), n_tok * 2, f) == n_tok * 2)
+              && (fwrite(kv->vs, sizeof(float), n_tok * 2, f) == n_tok * 2);
+        } else {
+            ok = (fwrite(kv->k16, sizeof(uint16_t), n_tok * 512, f) == n_tok * 512)
+              && (fwrite(kv->v16, sizeof(uint16_t), n_tok * 512, f) == n_tok * 512);
+        }
+    }
+    long fsz = ftell(f);
+    fclose(f);
+    if (!ok) { remove(tmp_p); return -1; }
+    if (rename(tmp_p, final_p) != 0) { remove(tmp_p); return -1; }
+    printf("PREFIX_CACHE_DISK_SAVED len=%d bytes=%ld ms=%.1f file=%016llx.feqglyph\n",
+           c->len, fsz, (now_s() - t0) * 1e3, (unsigned long long)h);
+    fflush(stdout);
+    return 0;
+}
+
+static int pfx_disk_load(const char *dir, eng_t *e, prefix_ckpt_t *c, const int *toks, int n) {
+    if (!dir || !dir[0] || !c->allocated || n <= 0 || n > 2048) return 0;
+    double t0 = now_s();
+    uint64_t h = pfx_hash64(e, toks, n);
+    char final_p[1024];
+    pfx_disk_path(dir, h, final_p, sizeof(final_p));
+    FILE *f = fopen(final_p, "rb");
+    if (!f) return 0;
+    feq_glyph_hdr_t hdr;
+    int ok = (fread(&hdr, sizeof(hdr), 1, f) == 1)
+          && (memcmp(hdr.magic, "FEQGLYP1", 8) == 0)
+          && hdr.version == 1 && (int)hdr.len == n
+          && (int)hdr.moe_top_k == e->moe_top_k && (int)hdr.cache_tail_min == e->cache_tail_min
+          && (int)hdr.kv_mode == e->kv_i8 && (int)hdr.expert_mode == e->expert_mode
+          && hdr.hash64 == h;
+    if (!ok) { fclose(f); return 0; }
+    ok = (fread(c->tok_ids, sizeof(int), (size_t)n, f) == (size_t)n)
+      && (memcmp(c->tok_ids, toks, (size_t)n * sizeof(int)) == 0)
+      && (fread(c->ple_ctx, sizeof(int), 2, f) == 2)
+      && (fread(c->ple_conv, sizeof(float), 9 * Q4_HC_DIM, f) == 9 * Q4_HC_DIM);
+    for (int l = 0; ok && l < Q4_NUM_LAYERS; l++) {
+        if (!is_full_attn(l)) {
+            ok = (fread(c->lin_conv[l], sizeof(float), 3 * Q4_LIN_QKV_DIM, f) == 3 * Q4_LIN_QKV_DIM)
+              && (fread(&c->lconv_head[l], sizeof(int), 1, f) == 1)
+              && (fread(c->ssm_data[l], sizeof(int16_t), 32 * 128 * 128, f) == 32 * 128 * 128)
+              && (fread(c->ssm_sc[l], sizeof(float), 32, f) == 32);
+        }
+    }
+    ok = ok && (fread(&c->mtp_has_prev_h, sizeof(int), 1, f) == 1)
+            && (fread(c->mtp_prev_h, sizeof(float), Q4_HC_DIM, f) == Q4_HC_DIM);
+    size_t n_tok = (size_t)n;
+    for (int idx = 0; ok && idx <= Q4_NUM_LAYERS; idx++) {
+        if (idx < Q4_NUM_LAYERS && !is_full_attn(idx)) continue;
+        if (idx == Q4_NUM_LAYERS && !e->mtp.enabled) continue;
+        kv_cache_t *kv = (idx < Q4_NUM_LAYERS) ? &e->kv[idx] : &e->mtp.kv;
+        if (e->kv_i8 == 2) {
+            size_t hot = (e->max_ctx < KV_HOT) ? e->max_ctx : KV_HOT;
+            ok = (fread(kv->k8, 1, hot * 512, f) == hot * 512)
+              && (fread(kv->v8, 1, hot * 512, f) == hot * 512)
+              && (fread(kv->ks, sizeof(float), hot * 2, f) == hot * 2)
+              && (fread(kv->vs, sizeof(float), hot * 2, f) == hot * 2)
+              && (fread(kv->gk, 1, n_tok * 128, f) == n_tok * 128)
+              && (fread(kv->gv, 1, n_tok * 128, f) == n_tok * 128)
+              && (fread(kv->gks, sizeof(float), n_tok * 2, f) == n_tok * 2)
+              && (fread(kv->gvs, sizeof(float), n_tok * 2, f) == n_tok * 2);
+            if (ok && c->kv_k8[idx]) {
+                memcpy(c->kv_k8[idx], kv->k8, hot * 512);
+                memcpy(c->kv_v8[idx], kv->v8, hot * 512);
+                memcpy(c->kv_ks[idx], kv->ks, hot * 2 * sizeof(float));
+                memcpy(c->kv_vs[idx], kv->vs, hot * 2 * sizeof(float));
+            }
+        } else if (e->kv_i8 == 1) {
+            ok = (fread(kv->k8, 1, n_tok * 512, f) == n_tok * 512)
+              && (fread(kv->v8, 1, n_tok * 512, f) == n_tok * 512)
+              && (fread(kv->ks, sizeof(float), n_tok * 2, f) == n_tok * 2)
+              && (fread(kv->vs, sizeof(float), n_tok * 2, f) == n_tok * 2);
+        } else {
+            ok = (fread(kv->k16, sizeof(uint16_t), n_tok * 512, f) == n_tok * 512)
+              && (fread(kv->v16, sizeof(uint16_t), n_tok * 512, f) == n_tok * 512);
+        }
+    }
+    fclose(f);
+    if (!ok) return 0;
+    c->len = n; c->saved_moe_top_k = e->moe_top_k; c->saved_cache_tail_min = e->cache_tail_min; c->saved_kv_mode = e->kv_i8;
+    c->valid = 1;
+    printf("PREFIX_CACHE_DISK_HIT reused=%d ms=%.1f file=%016llx.feqglyph\n",
+           n, (now_s() - t0) * 1e3, (unsigned long long)h);
+    fflush(stdout);
+    return 1;
+}
+
+static int prefix_ckpt_alloc(prefix_ckpt_t *c, int kv_mode, size_t max_ctx) {
     memset(c, 0, sizeof(*c));
     c->ple_conv = (float *)malloc(9 * Q4_HC_DIM * sizeof(float));
     if (!c->ple_conv) return -1;
@@ -1397,6 +1702,18 @@ static int prefix_ckpt_alloc(prefix_ckpt_t *c) {
             if (!c->lin_conv[l] || !c->ssm_data[l] || !c->ssm_sc[l]) return -1;
         }
     }
+    if (kv_mode == 2) {
+        size_t hot = (max_ctx < KV_HOT) ? max_ctx : KV_HOT;
+        c->kv_hot_slots = hot;
+        for (int idx = 0; idx <= Q4_NUM_LAYERS; idx++) {
+            if (idx < Q4_NUM_LAYERS && !is_full_attn(idx)) continue;
+            c->kv_k8[idx] = (int8_t *)malloc(hot * 512);
+            c->kv_v8[idx] = (int8_t *)malloc(hot * 512);
+            c->kv_ks[idx] = (float *)malloc(hot * 2 * sizeof(float));
+            c->kv_vs[idx] = (float *)malloc(hot * 2 * sizeof(float));
+            if (!c->kv_k8[idx] || !c->kv_v8[idx] || !c->kv_ks[idx] || !c->kv_vs[idx]) return -1;
+        }
+    }
     c->allocated = 1;
     return 0;
 }
@@ -1406,6 +1723,7 @@ static void prefix_ckpt_save(prefix_ckpt_t *c, const eng_t *e, const int *toks, 
     c->len = n;
     c->saved_moe_top_k = e->moe_top_k;
     c->saved_cache_tail_min = e->cache_tail_min;
+    c->saved_kv_mode = e->kv_i8;
     memcpy(c->tok_ids, toks, (size_t)n * sizeof(int));
     c->ple_ctx[0] = e->ple_ctx[0];
     c->ple_ctx[1] = e->ple_ctx[1];
@@ -1416,6 +1734,18 @@ static void prefix_ckpt_save(prefix_ckpt_t *c, const eng_t *e, const int *toks, 
             c->lconv_head[l] = e->lconv_head[l];
             memcpy(c->ssm_data[l], e->ssm_i16[l].data, 32 * 128 * 128 * sizeof(int16_t));
             memcpy(c->ssm_sc[l], e->ssm_i16[l].head_sc, 32 * sizeof(float));
+        }
+    }
+    if (e->kv_i8 == 2 && c->kv_hot_slots > 0) {
+        size_t hot = c->kv_hot_slots;
+        for (int idx = 0; idx <= Q4_NUM_LAYERS; idx++) {
+            if (idx < Q4_NUM_LAYERS && !is_full_attn(idx)) continue;
+            if (idx == Q4_NUM_LAYERS && !e->mtp.enabled) continue;
+            const kv_cache_t *kv = (idx < Q4_NUM_LAYERS) ? &e->kv[idx] : &e->mtp.kv;
+            memcpy(c->kv_k8[idx], kv->k8, hot * 512);
+            memcpy(c->kv_v8[idx], kv->v8, hot * 512);
+            memcpy(c->kv_ks[idx], kv->ks, hot * 2 * sizeof(float));
+            memcpy(c->kv_vs[idx], kv->vs, hot * 2 * sizeof(float));
         }
     }
     c->mtp_has_prev_h = e->mtp.enabled ? e->mtp.has_prev_h : 0;
@@ -1445,6 +1775,18 @@ static void reset_turn_state_keep_prefix(eng_t *e, const prefix_ckpt_t *c) {
             e->lconv_head[l] = c->lconv_head[l];
             memcpy(e->ssm_i16[l].data, c->ssm_data[l], 32 * 128 * 128 * sizeof(int16_t));
             memcpy(e->ssm_i16[l].head_sc, c->ssm_sc[l], 32 * sizeof(float));
+        }
+    }
+    if (e->kv_i8 == 2 && c->kv_hot_slots > 0) {
+        size_t hot = c->kv_hot_slots;
+        for (int idx = 0; idx <= Q4_NUM_LAYERS; idx++) {
+            if (idx < Q4_NUM_LAYERS && !is_full_attn(idx)) continue;
+            if (idx == Q4_NUM_LAYERS && !e->mtp.enabled) continue;
+            kv_cache_t *kv = (idx < Q4_NUM_LAYERS) ? &e->kv[idx] : &e->mtp.kv;
+            memcpy(kv->k8, c->kv_k8[idx], hot * 512);
+            memcpy(kv->v8, c->kv_v8[idx], hot * 512);
+            memcpy(kv->ks, c->kv_ks[idx], hot * 2 * sizeof(float));
+            memcpy(kv->vs, c->kv_vs[idx], hot * 2 * sizeof(float));
         }
     }
     if (e->mtp.enabled) {
@@ -1502,7 +1844,8 @@ int main(int argc, char **argv) {
     size_t lru_mb = 1200, max_ctx = 4096;
     int gen_n = 64, threads = 4, io_threads = 4, mtp_k = 1, bhdr_k = 8, main_bhdr_k = 0, mtp_top_k = 4, cca_hot_k = 0, vq4_bits = 7, prefetch_k = 0, mnorm_prefetch = 0;
     int adaptive_mtp = 0, ngram_draft = 0, draft_vocab = 0, live_stats = 0, serve_stdio = 0;
-    int moe_top_k = 8, cache_tail_min = 0, repeat_window = 64, kv_i8 = 0;
+    int moe_top_k = 8, cache_tail_min = 0, repeat_window = 64, kv_i8 = 0, kv_glyph = 0;
+    const char *pfx_cache_dir = NULL;
     float min_margin = 0.0f, mtp_p_stop = 0.0f, mtp_p_cum = 0.0f, cache_tail_prob = 0.0f, repeat_penalty = 1.0f;
     for (int i = 5; i < argc; i++) {
         if (!strcmp(argv[i], "--tokens") && i+1<argc) tok_str = argv[++i];
@@ -1540,6 +1883,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--repeat-penalty") && i+1<argc) repeat_penalty = strtof(argv[++i], NULL);
         else if (!strcmp(argv[i], "--repeat-window") && i+1<argc) repeat_window = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--kv-i8")) kv_i8 = 1;
+        else if (!strcmp(argv[i], "--kv-glyph")) kv_glyph = 1;
+        else if (!strcmp(argv[i], "--pfx-cache-dir") && i+1<argc) pfx_cache_dir = argv[++i];
         else if (!strcmp(argv[i], "--cca-hot") && i+1<argc) cca_hot = argv[++i];
         else if (!strcmp(argv[i], "--cca-hot-k") && i+1<argc) cca_hot_k = atoi(argv[++i]);
     }
@@ -1559,7 +1904,7 @@ int main(int argc, char **argv) {
     eng.cache_tail_prob = cache_tail_prob;
     eng.repeat_penalty = (repeat_penalty > 1.0f) ? repeat_penalty : 1.0f;
     eng.repeat_window = (repeat_window > 0 && repeat_window <= 128) ? repeat_window : 64;
-    eng.kv_i8 = kv_i8;
+    eng.kv_i8 = kv_glyph ? 2 : (kv_i8 ? 1 : 0);
     eng.eos_id = 248044; eng.ple_ctx[0] = eng.eos_id; eng.ple_ctx[1] = eng.eos_id;
     if (moe_top_k != 8 || cache_tail_min > 0) {
         printf("ROUTING: moe_top_k=%d cache_tail_min=%d cache_tail_prob=%.3f (EMNLP 2026 Eq. 4 token_alpha)\n",
@@ -1756,9 +2101,11 @@ int main(int argc, char **argv) {
     if (!eng.ple_conv) { fprintf(stderr, "OOM allocating PLE conv\n"); return 18; }
     if (mtp_dir && mtp_load(&eng, dir_256, mtp_dir, mtp_k, bhdr_k, main_bhdr_k, mtp_top_k, min_margin) != 0) return 19;
     {
-        double kv_mib = (double)max_ctx * 11.0 * (eng.kv_i8 ? 1040.0 : 2048.0) / 1048576.0;
+        double kv_mib = (eng.kv_i8 == 2)
+            ? 11.0 * ((double)((max_ctx < KV_HOT) ? max_ctx : KV_HOT) * 1040.0 + (double)max_ctx * 272.0) / 1048576.0
+            : (double)max_ctx * 11.0 * (eng.kv_i8 ? 1040.0 : 2048.0) / 1048576.0;
         printf("KV CACHE: %s (max_ctx=%zu, %.1f MiB total across 10L+MTP)\n",
-               eng.kv_i8 ? "INT8 real-time per-head (1.97x smaller)" : "FP16", max_ctx, kv_mib);
+               eng.kv_i8 == 2 ? "2-bit KV-Glyph Past + INT8 Present/Sink (vpshufb)" : (eng.kv_i8 == 1 ? "INT8 real-time per-head (1.97x smaller)" : "FP16"), max_ctx, kv_mib);
     }
 
     static snap_t snap;
@@ -1767,7 +2114,7 @@ int main(int argc, char **argv) {
     static prefix_ckpt_t pfx_sys, pfx_hist;
     int pfx_enabled = 0;
     if (serve_stdio) {
-        if (prefix_ckpt_alloc(&pfx_sys) == 0 && prefix_ckpt_alloc(&pfx_hist) == 0) {
+        if (prefix_ckpt_alloc(&pfx_sys, eng.kv_i8, max_ctx) == 0 && prefix_ckpt_alloc(&pfx_hist, eng.kv_i8, max_ctx) == 0) {
             pfx_enabled = 1;
         }
         printf("FEQ_DAEMON_READY\n");
@@ -1847,6 +2194,11 @@ int main(int argc, char **argv) {
                     prefill_start = best->len;
                     printf("PREFIX_CACHE_HIT reused=%d/%d\n", prefill_start, n_prompt);
                     fflush(stdout);
+                } else if (pfx_cache_dir && sys_split > 0 && pfx_disk_load(pfx_cache_dir, &eng, &pfx_sys, prompt, sys_split)) {
+                    reset_turn_state_keep_prefix(&eng, &pfx_sys);
+                    prefill_start = sys_split;
+                    printf("PREFIX_CACHE_HIT reused=%d/%d\n", prefill_start, n_prompt);
+                    fflush(stdout);
                 } else {
                     reset_turn_state(&eng);
                 }
@@ -1919,6 +2271,7 @@ int main(int argc, char **argv) {
                     pfx_sys.saved_moe_top_k != eng.moe_top_k || pfx_sys.saved_cache_tail_min != eng.cache_tail_min ||
                     memcmp(pfx_sys.tok_ids, prompt, (size_t)sys_split * sizeof(int)) != 0)) {
                     prefix_ckpt_save(&pfx_sys, &eng, prompt, sys_split);
+                    if (pfx_cache_dir) pfx_disk_save(pfx_cache_dir, &eng, &pfx_sys);
                 }
                 if (hist_split > sys_split && i == hist_split) {
                     prefix_ckpt_save(&pfx_hist, &eng, prompt, hist_split);

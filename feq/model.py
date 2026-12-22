@@ -113,6 +113,8 @@ class Model:
         repeat_window: int = 64,
         max_ctx: int | None = None,
         kv_i8: bool = True,
+        kv_glyph: bool = False,
+        pfx_cache_dir: str | Path | None = None,
         auto_tune: bool = True,
         retune: bool = False,
     ) -> None:
@@ -137,6 +139,18 @@ class Model:
         self.repeat_penalty = float(repeat_penalty)
         self.repeat_window = int(repeat_window)
         self.kv_i8 = bool(kv_i8)
+        self.kv_glyph = bool(kv_glyph)
+        if pfx_cache_dir is None:
+            self.pfx_cache_dir: Path | None = Path.home() / ".cache" / "feq" / "pfx_cache"
+        elif str(pfx_cache_dir):
+            self.pfx_cache_dir = Path(pfx_cache_dir).expanduser()
+        else:
+            self.pfx_cache_dir = None
+        if self.pfx_cache_dir is not None:
+            try:
+                self.pfx_cache_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                self.pfx_cache_dir = None
         self._user_locked_lru = lru_mb is not None
         self.last_stats: dict = {}
         self.hw_info: dict | None = None
@@ -404,8 +418,12 @@ class Model:
             "--max-ctx", str(self.max_ctx),
             "--live-stats",
         ]
-        if self.kv_i8:
+        if self.kv_glyph:
+            cmd.append("--kv-glyph")
+        elif self.kv_i8:
             cmd.append("--kv-i8")
+        if self.pfx_cache_dir is not None:
+            cmd += ["--pfx-cache-dir", str(self.pfx_cache_dir)]
         if self.repeat_penalty > 1.0:
             cmd += ["--repeat-penalty", f"{self.repeat_penalty:.3f}", "--repeat-window", str(self.repeat_window)]
         if tail_min > 0:
@@ -717,6 +735,8 @@ class Model:
             "lru_mb": self.lru_mb,
             "max_ctx": self.max_ctx,
             "kv_i8": self.kv_i8,
+            "kv_glyph": self.kv_glyph,
+            "pfx_cache_dir": str(self.pfx_cache_dir) if self.pfx_cache_dir else "",
             "threads": self.threads,
             "io_threads": self.io_threads,
             "gpu": self.gpu,
