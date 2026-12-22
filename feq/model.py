@@ -1,6 +1,7 @@
 """High-level Python API (`feq.Model`) wrapping the pure-C11 FEQ v3.0 engine."""
 from __future__ import annotations
 
+import atexit
 import os
 import re
 import subprocess
@@ -171,6 +172,122 @@ class Model:
             self.moe_top_k = int(moe_top_k)
         if cache_tail_min is not None:
             self.cache_tail_min = int(cache_tail_min)
+        self._daemon_proc: subprocess.Popen | None = None
+        self._daemon_lru_mb: int = 0
+        self._daemon_err_thread: threading.Thread | None = None
+        self._daemon_err_lines: list[str] = []
+        self._daemon_base_stats: dict = {}
+        atexit.register(self.close)
+
+    def _stop_daemon(self) -> None:
+        proc = self._daemon_proc
+        self._daemon_proc = None
+        self._daemon_lru_mb = 0
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                try:
+                    proc.stdin.write(b"QUIT\n")
+                    proc.stdin.flush()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        proc.kill()
+                        proc.wait(timeout=1.5)
+        except Exception:
+            pass
+        finally:
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+        self._daemon_err_thread = None
+
+    def close(self) -> None:
+        self._stop_daemon()
+
+    def _ensure_daemon(self, live_lru_mb: int) -> subprocess.Popen:
+        # Restart daemon if missing, crashed, or free RAM dropped sharply below allocated cache
+        if self._daemon_proc is not None and self._daemon_proc.poll() is None:
+            total_m = float(self.hw_info.get("total_ram_mib", 0)) if isinstance(self.hw_info, dict) else 0.0
+            avail_m = float(self.hw_info.get("avail_ram_mib", 0)) if isinstance(self.hw_info, dict) else 0.0
+            if total_m > 0 and avail_m > 0 and avail_m < 450 and self._daemon_lru_mb > 1000:
+                self._stop_daemon()
+            else:
+                return self._daemon_proc
+        else:
+            self._stop_daemon()
+
+        cmd = self._build_cmd([], max_tokens=1, image_patches=None, lru_mb_override=live_lru_mb)
+        # Drop --tokens ... from daemon startup command and add --serve-stdio
+        clean_cmd: list[str] = []
+        skip_next = False
+        for tok in cmd:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok == "--tokens":
+                skip_next = True
+                continue
+            clean_cmd.append(tok)
+        clean_cmd.append("--serve-stdio")
+
+        self._daemon_err_lines = []
+        proc = subprocess.Popen(
+            clean_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=False,
+            bufsize=0,
+        )
+        self._daemon_proc = proc
+        self._daemon_lru_mb = int(live_lru_mb)
+
+        def _read_daemon_stderr() -> None:
+            if proc.stderr is None:
+                return
+            for raw_line in iter(proc.stderr.readline, b""):
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line.startswith("LIVE_STATS "):
+                    parts = line.split()
+                    if len(parts) >= 5:
+                        try:
+                            self.last_stats = {
+                                **self._daemon_base_stats,
+                                "decode_tps": float(parts[1]),
+                                "lru_hit_pct": float(parts[2]),
+                                "nvme_gib": float(parts[3]),
+                                "gen_tokens": int(parts[4]),
+                            }
+                        except ValueError:
+                            pass
+                elif line:
+                    self._daemon_err_lines.append(line)
+
+        t = threading.Thread(target=_read_daemon_stderr, daemon=True)
+        t.start()
+        self._daemon_err_thread = t
+
+        assert proc.stdout is not None
+        while True:
+            raw = proc.stdout.readline()
+            if not raw:
+                err = "\n".join(self._daemon_err_lines).strip()
+                self._stop_daemon()
+                raise RuntimeError(f"FEQ warm daemon failed to start: {err}")
+            if raw.strip() == b"FEQ_DAEMON_READY":
+                break
+        return proc
 
     @classmethod
     def from_pretrained(
@@ -360,48 +477,68 @@ class Model:
                 else:
                     resolved_mode, auto_reason = req_mode, "manual"
                 prompt_ids = build_prompt_ids(self.tok, history, think=think, system=system)
-                cmd = self._build_cmd(
-                    prompt_ids,
-                    max_tokens=max_tokens,
-                    image_patches=img_patches_path,
-                    mode_override=resolved_mode,
-                    lru_mb_override=live_lru_mb,
-                )
+                top_k, tail_min = MODES[resolved_mode]
                 base_stats = {
                     "mode": req_mode,
                     "resolved_mode": resolved_mode,
                     "auto_reason": auto_reason,
-                    "lru_mb": live_lru_mb,
+                    "lru_mb": self._daemon_lru_mb if (image is None and self._daemon_proc is not None and self._daemon_proc.poll() is None) else live_lru_mb,
                     "prompt_tokens": len(prompt_ids),
                 }
                 self.last_stats = dict(base_stats)
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False, bufsize=0)
-                assert proc.stdout is not None
+
+                use_daemon = (image is None)
+                err_thread: threading.Thread | None = None
                 err_lines: list[str] = []
+                turn_completed = False
 
-                def _read_stderr() -> None:
-                    if proc.stderr is None:
-                        return
-                    for raw_line in iter(proc.stderr.readline, b""):
-                        line = raw_line.decode("utf-8", errors="replace").strip()
-                        if line.startswith("LIVE_STATS "):
-                            parts = line.split()
-                            if len(parts) >= 5:
-                                try:
-                                    self.last_stats = {
-                                        **base_stats,
-                                        "decode_tps": float(parts[1]),
-                                        "lru_hit_pct": float(parts[2]),
-                                        "nvme_gib": float(parts[3]),
-                                        "gen_tokens": int(parts[4]),
-                                    }
-                                except ValueError:
-                                    pass
-                        elif line:
-                            err_lines.append(line)
+                if use_daemon:
+                    proc = self._ensure_daemon(live_lru_mb)
+                    base_stats["lru_mb"] = self._daemon_lru_mb
+                    self._daemon_base_stats = dict(base_stats)
+                    self.last_stats = dict(base_stats)
+                    assert proc.stdin is not None and proc.stdout is not None
+                    tokens_csv = ",".join(str(x) for x in prompt_ids)
+                    proc.stdin.write(f"RUN {int(max_tokens)} {int(top_k)} {int(tail_min)} {tokens_csv}\n".encode("ascii"))
+                    proc.stdin.flush()
+                else:
+                    total_m = float(self.hw_info.get("total_ram_mib", 0)) if isinstance(self.hw_info, dict) else 0.0
+                    if total_m > 0 and total_m <= 12000:
+                        self._stop_daemon()
+                    cmd = self._build_cmd(
+                        prompt_ids,
+                        max_tokens=max_tokens,
+                        image_patches=img_patches_path,
+                        mode_override=resolved_mode,
+                        lru_mb_override=live_lru_mb,
+                    )
+                    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False, bufsize=0)
+                    assert proc.stdout is not None
 
-                err_thread = threading.Thread(target=_read_stderr, daemon=True)
-                err_thread.start()
+                    def _read_stderr() -> None:
+                        if proc.stderr is None:
+                            return
+                        for raw_line in iter(proc.stderr.readline, b""):
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if line.startswith("LIVE_STATS "):
+                                parts = line.split()
+                                if len(parts) >= 5:
+                                    try:
+                                        self.last_stats = {
+                                            **base_stats,
+                                            "decode_tps": float(parts[1]),
+                                            "lru_hit_pct": float(parts[2]),
+                                            "nvme_gib": float(parts[3]),
+                                            "gen_tokens": int(parts[4]),
+                                        }
+                                    except ValueError:
+                                        pass
+                            elif line:
+                                err_lines.append(line)
+
+                    err_thread = threading.Thread(target=_read_stderr, daemon=True)
+                    err_thread.start()
+
                 buf = b""
                 in_gen = False
                 num_buf = ""
@@ -436,34 +573,56 @@ class Model:
                                         printed_len = len(full)
                                         yield delta
                             if ch == "\n":
-                                tail_lines = proc.stdout.read().decode("utf-8", errors="replace").splitlines()
+                                if use_daemon:
+                                    while True:
+                                        tline = proc.stdout.readline()
+                                        if not tline:
+                                            break
+                                        s_line = tline.decode("utf-8", errors="replace").rstrip("\r\n")
+                                        if s_line == "FEQ_TURN_END":
+                                            turn_completed = True
+                                            break
+                                        tail_lines.append(s_line)
+                                else:
+                                    tail_lines = proc.stdout.read().decode("utf-8", errors="replace").splitlines()
+                                    turn_completed = True
                                 break
-                rc = proc.wait()
-                err_thread.join(timeout=2.0)
-                if rc != 0:
-                    err = "\n".join(err_lines).strip()
-                    raise RuntimeError(f"FEQ engine exited with code {rc}: {err}")
+                if not use_daemon:
+                    rc = proc.wait()
+                    if err_thread is not None:
+                        err_thread.join(timeout=2.0)
+                    if rc != 0:
+                        err = "\n".join(err_lines).strip()
+                        raise RuntimeError(f"FEQ engine exited with code {rc}: {err}")
+                elif not turn_completed:
+                    err = "\n".join(self._daemon_err_lines).strip()
+                    self._stop_daemon()
+                    raise RuntimeError(f"FEQ warm daemon disconnected mid-turn: {err}")
                 parsed_stats = _parse_stats(tail_lines, len(prompt_ids), len(gen_ids))
                 parsed_stats["mode"] = req_mode
                 parsed_stats["resolved_mode"] = resolved_mode
                 parsed_stats["auto_reason"] = auto_reason
-                parsed_stats["lru_mb"] = live_lru_mb
+                parsed_stats["lru_mb"] = base_stats["lru_mb"]
+                parsed_stats["warm_daemon"] = use_daemon
                 self.last_stats = dict(parsed_stats)
                 if stats_out is not None:
                     stats_out.clear()
                     stats_out.update(parsed_stats)
             finally:
-                if proc is not None and proc.poll() is None:
-                    try:
-                        proc.terminate()
-                        proc.wait(timeout=1.5)
-                    except Exception:
+                if proc is not None and proc is self._daemon_proc:
+                    if not locals().get("turn_completed", False):
+                        self._stop_daemon()
+                elif proc is not None:
+                    if proc.poll() is None:
                         try:
-                            proc.kill()
+                            proc.terminate()
                             proc.wait(timeout=1.5)
                         except Exception:
-                            pass
-                if proc is not None:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=1.5)
+                            except Exception:
+                                pass
                     for pipe in (proc.stdout, proc.stderr):
                         if pipe is not None:
                             try:

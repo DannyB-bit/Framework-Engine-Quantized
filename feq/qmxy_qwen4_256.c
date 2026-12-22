@@ -1229,15 +1229,56 @@ static int ngram_find_draft(const int *hist, int n_hist, int max_d, int *out_dra
     return 0;
 }
 
-static void emit_live_stats(eng_t *eng, int emitted, double td0) {
+static void emit_live_stats(eng_t *eng, int emitted, double td0, uint64_t h0, uint64_t ms0, uint64_t br0) {
     uint64_t h = 0, ms = 0, br = 0; size_t rb = 0;
     qmxy_lru_stats(eng->lru, &h, &ms, &br, &rb);
+    uint64_t dh = (h >= h0) ? (h - h0) : h;
+    uint64_t dms = (ms >= ms0) ? (ms - ms0) : ms;
+    uint64_t dbr = (br >= br0) ? (br - br0) : br;
     double dt = now_s() - td0;
     double tps = (emitted > 1 && dt > 1e-6) ? (double)(emitted - 1) / dt : 0.0;
-    double hit_pct = (h + ms) > 0 ? 100.0 * (double)h / (double)(h + ms) : 0.0;
-    double nvme_gib = (double)br / 1073741824.0;
+    double hit_pct = (dh + dms) > 0 ? 100.0 * (double)dh / (double)(dh + dms) : 0.0;
+    double nvme_gib = (double)dbr / 1073741824.0;
     fprintf(stderr, "LIVE_STATS %.3f %.1f %.2f %d\n", tps, hit_pct, nvme_gib, emitted > 0 ? emitted - 1 : 0);
     fflush(stderr);
+}
+
+static void reset_turn_state(eng_t *e) {
+    e->seq_pos = 0;
+    e->ple_ctx[0] = e->eos_id;
+    e->ple_ctx[1] = e->eos_id;
+    e->img_cursor = 0;
+    e->rope_delta = 0;
+    e->cur_pt = e->cur_ph = e->cur_pw = NULL;
+    e->canp_tail_kept = 0;
+    e->canp_tail_skipped = 0;
+    e->cca_hot_hits = 0;
+    e->cca_cold_hits = 0;
+    e->pref_active = 0;
+    e->pref_hits = 0;
+    e->pref_actual_cold = 0;
+    e->pref_issued = 0;
+    for (int l = 0; l < Q4_NUM_LAYERS; l++) {
+        if (is_full_attn(l)) {
+            memset(e->kv_k[l], 0, e->max_ctx * 512 * sizeof(uint16_t));
+            memset(e->kv_v[l], 0, e->max_ctx * 512 * sizeof(uint16_t));
+        } else {
+            memset(e->lin_conv[l], 0, 3 * Q4_LIN_QKV_DIM * sizeof(float));
+            e->lconv_head[l] = 0;
+            memset(e->ssm_i16[l].data, 0, 32 * 128 * 128 * sizeof(int16_t));
+            for (int h = 0; h < 32; h++) e->ssm_i16[l].head_sc[h] = 1.0f;
+        }
+    }
+    memset(e->ple_conv, 0, 9 * Q4_HC_DIM * sizeof(float));
+    if (e->mtp.enabled) {
+        e->mtp.has_prev_h = 0;
+        memset(e->mtp.prev_h, 0, sizeof(e->mtp.prev_h));
+        e->mtp.draft_calls = 0;
+        e->mtp.early_stops = 0;
+        e->mtp.p_mtp_ms = 0.0;
+        memset(e->mtp.kv_k, 0, e->max_ctx * 512 * sizeof(uint16_t));
+        memset(e->mtp.kv_v, 0, e->max_ctx * 512 * sizeof(uint16_t));
+    }
 }
 
 int main(int argc, char **argv) {
@@ -1249,7 +1290,7 @@ int main(int argc, char **argv) {
     const char *tok_str = "9707", *vq4_dir = NULL, *rvq92_dir = NULL, *nvq2f68_dir = NULL, *mtp_dir = NULL, *cca_hot = NULL, *vision_dir = NULL, *img_patches = NULL, *gpu_mode = "auto", *lru_policy = "lru";
     size_t lru_mb = 1200, max_ctx = 4096;
     int gen_n = 64, threads = 4, io_threads = 4, mtp_k = 1, bhdr_k = 8, main_bhdr_k = 0, mtp_top_k = 4, cca_hot_k = 0, vq4_bits = 7, prefetch_k = 0, mnorm_prefetch = 0;
-    int adaptive_mtp = 0, ngram_draft = 0, draft_vocab = 0, live_stats = 0;
+    int adaptive_mtp = 0, ngram_draft = 0, draft_vocab = 0, live_stats = 0, serve_stdio = 0;
     int moe_top_k = 8, cache_tail_min = 0;
     float min_margin = 0.0f, mtp_p_stop = 0.0f, mtp_p_cum = 0.0f, cache_tail_prob = 0.0f;
     for (int i = 5; i < argc; i++) {
@@ -1281,6 +1322,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--adaptive-mtp")) adaptive_mtp = 1;
         else if (!strcmp(argv[i], "--ngram-draft")) ngram_draft = 1;
         else if (!strcmp(argv[i], "--live-stats")) live_stats = 1;
+        else if (!strcmp(argv[i], "--serve-stdio")) serve_stdio = 1;
         else if (!strcmp(argv[i], "--moe-top-k") && i+1<argc) moe_top_k = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cache-tail-min") && i+1<argc) cache_tail_min = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--cache-tail-prob") && i+1<argc) cache_tail_prob = strtof(argv[++i], NULL);
@@ -1498,223 +1540,268 @@ int main(int argc, char **argv) {
     if (!eng.ple_conv) { fprintf(stderr, "OOM allocating PLE conv\n"); return 18; }
     if (mtp_dir && mtp_load(&eng, dir_256, mtp_dir, mtp_k, bhdr_k, main_bhdr_k, mtp_top_k, min_margin) != 0) return 19;
 
-    int raw_prompt[2048], n_raw = 0; char *tc = qmxy_strdup(tok_str);
-    for (char *s = strtok(tc, ","); s && n_raw < 2048; s = strtok(NULL, ",")) raw_prompt[n_raw++] = atoi(s); free(tc);
-    static int prompt[2048], mrope_t[2048], mrope_h[2048], mrope_w[2048];
-    int n_prompt = 0;
-    int n_pad_in = 0; for (int i = 0; i < n_raw; i++) if (raw_prompt[i] == 248056) n_pad_in++;
-    for (int i = 0; i < n_raw && n_prompt < 2048; i++) {
-        if (raw_prompt[i] == 248056 && eng.img_n > 0 && n_pad_in == 1) {
-            if (n_prompt > 0 && prompt[n_prompt - 1] != 248053) prompt[n_prompt++] = 248053;
-            for (int k = 0; k < eng.img_n && n_prompt < 2048; k++) prompt[n_prompt++] = 248056;
-            if (i + 1 >= n_raw || raw_prompt[i + 1] != 248054) prompt[n_prompt++] = 248054;
-        } else {
-            prompt[n_prompt++] = raw_prompt[i];
-        }
-    }
-    // Exact Qwen4 get_rope_index (modeling_qwen4_moe.py lines 2192-2216)
-    int cur_pos = 0;
-    for (int i = 0; i < n_prompt; ) {
-        if (prompt[i] == 248056 && eng.img_n > 0) {
-            int j = 0;
-            while (i + j < n_prompt && prompt[i + j] == 248056) {
-                int r = j / eng.img_gw, c = j % eng.img_gw;
-                mrope_t[i + j] = cur_pos;
-                mrope_h[i + j] = cur_pos + r;
-                mrope_w[i + j] = cur_pos + c;
-                j++;
-            }
-            cur_pos += (eng.img_gh > eng.img_gw) ? eng.img_gh : eng.img_gw;
-            i += j;
-        } else {
-            mrope_t[i] = mrope_h[i] = mrope_w[i] = cur_pos;
-            cur_pos++;
-            i++;
-        }
-    }
-    eng.rope_delta = cur_pos - n_prompt;
     static snap_t snap;
     if (eng.mtp.enabled && eng.mtp.mtp_k > 1) snap_alloc(&snap);
 
-    // Fast K=8 batched prefill (when VQ4 or large LRU, use ch=4 for Q4_256 LRU safety)
-    static float out_h[MAX_K][Q4_HC_DIM];
-    double tp0 = now_s(); int next_tok = -1; float l1_val = 0;
-    int pch_max = (eng.expert_mode > 0) ? 8 : 4;
-    int mtp_img_cursor = 0;
-    for (int i = 0; i < n_prompt; ) {
-        int rem = n_prompt - i, ch = rem >= pch_max ? pch_max : rem, wl = (i + ch == n_prompt);
-        int preds[MAX_K] = {0}; float lvs[MAX_K] = {0};
-        eng.cur_pt = mrope_t + i; eng.cur_ph = mrope_h + i; eng.cur_pw = mrope_w + i;
-        forward_k(&eng, prompt + i, ch, wl ? 2 : 0, eng.mtp.enabled ? eng.mtp.main_bhdr_k : main_bhdr_k, NULL, preds, lvs, eng.mtp.enabled ? out_h : NULL);
-        eng.cur_pt = eng.cur_ph = eng.cur_pw = NULL;
-        if (eng.mtp.enabled) {
-            for (int j = 0; j < ch; j++) {
-                const float *eo = NULL;
-                if (eng.img_embeds && prompt[i + j] == 248056 && mtp_img_cursor < eng.img_n) {
-                    eo = eng.img_embeds + (size_t)mtp_img_cursor * Q4_HIDDEN;
-                    mtp_img_cursor++;
-                }
-                if (eng.mtp.has_prev_h) {
-                    int pi = i + j - 1;
-                    eng.cur_pt = &mrope_t[pi]; eng.cur_ph = &mrope_h[pi]; eng.cur_pw = &mrope_w[pi];
-                    mtp_step(&eng, eng.mtp.prev_h, prompt[i + j], (size_t)pi, 0, NULL, NULL, NULL, eo);
-                    eng.cur_pt = eng.cur_ph = eng.cur_pw = NULL;
-                }
-                memcpy(eng.mtp.prev_h, out_h[j], Q4_HC_DIM * sizeof(float)); eng.mtp.has_prev_h = 1;
-            }
-        }
-        if (wl) { next_tok = preds[ch - 1]; l1_val = lvs[ch - 1]; }
-        i += ch;
+    if (serve_stdio) {
+        printf("FEQ_DAEMON_READY\n");
+        fflush(stdout);
     }
-    double tp_dt = now_s() - tp0;
-    printf("PREFILL %d tokens in %.2f s (%.2f tok/s) -> first_tok=%d (logit=%.3f)\n", n_prompt, tp_dt, (double)n_prompt / tp_dt, next_tok, l1_val);
-    printf("GEN_IDS: %d", next_tok); fflush(stdout);
+    static char cmd_buf[65536];
+    for (;;) {
+        const char *turn_tok_str = tok_str;
+        if (serve_stdio) {
+            if (!fgets(cmd_buf, sizeof(cmd_buf), stdin)) break;
+            size_t clen = strlen(cmd_buf);
+            while (clen > 0 && (cmd_buf[clen - 1] == '\n' || cmd_buf[clen - 1] == '\r')) cmd_buf[--clen] = '\0';
+            if (clen == 0) continue;
+            if (!strcmp(cmd_buf, "QUIT")) break;
+            if (strncmp(cmd_buf, "RUN ", 4) != 0) {
+                fprintf(stderr, "DAEMON_ERR unknown command\n"); fflush(stderr);
+                printf("FEQ_TURN_END\n"); fflush(stdout);
+                continue;
+            }
+            char *p1 = cmd_buf + 4;
+            int r_gen = 0, r_topk = 8, r_tail = 0;
+            int consumed = 0;
+            if (sscanf(p1, "%d %d %d %n", &r_gen, &r_topk, &r_tail, &consumed) < 3 || consumed <= 0) {
+                fprintf(stderr, "DAEMON_ERR bad RUN syntax\n"); fflush(stderr);
+                printf("FEQ_TURN_END\n"); fflush(stdout);
+                continue;
+            }
+            reset_turn_state(&eng);
+            gen_n = r_gen > 0 ? r_gen : 1;
+            eng.moe_top_k = (r_topk >= 4 && r_topk <= 8) ? r_topk : 8;
+            eng.cache_tail_min = (r_tail >= 0 && r_tail <= 7) ? r_tail : 0;
+            turn_tok_str = p1 + consumed;
+        }
+        uint64_t h0 = 0, ms0 = 0, br0 = 0; size_t rb0 = 0;
+        qmxy_lru_stats(eng.lru, &h0, &ms0, &br0, &rb0);
 
-    double td0 = now_s();
-    if (live_stats) emit_live_stats(&eng, 1, td0);
-    eng.p_ple=eng.p_hc=eng.p_lin=eng.p_lin_in=eng.p_lin_cv=eng.p_lin_dn=eng.p_lin_out=eng.p_full=eng.p_sh=eng.p_rt_t=eng.p_lru=eng.p_moe=eng.p_lm=0;
-    eng.p_cnt=0; eng.mtp.p_mtp_ms=0; eng.mtp.draft_calls=0; eng.mtp.early_stops=0;
-    static int tok_hist[4096]; int n_hist = 0;
-    // Populate extra draft tokens: always include EOS + any rare prompt tokens >= draft_vocab!
-    eng.draft_extra[0] = 248044; eng.draft_extra[1] = 248046; eng.draft_extra_n = 2;
-    for (int i = 0; i < n_prompt && n_hist < 4096; i++) {
-        tok_hist[n_hist++] = prompt[i];
-        if (eng.draft_vocab > 0 && prompt[i] >= eng.draft_vocab && prompt[i] < Q4_VOCAB && eng.draft_extra_n < 128) {
-            int dup = 0; for (int k = 0; k < eng.draft_extra_n; k++) if (eng.draft_extra[k] == prompt[i]) { dup = 1; break; }
-            if (!dup) eng.draft_extra[eng.draft_extra_n++] = prompt[i];
+        int raw_prompt[2048], n_raw = 0; char *tc = qmxy_strdup(turn_tok_str);
+        for (char *s = strtok(tc, ","); s && n_raw < 2048; s = strtok(NULL, ",")) raw_prompt[n_raw++] = atoi(s); free(tc);
+        static int prompt[2048], mrope_t[2048], mrope_h[2048], mrope_w[2048];
+        int n_prompt = 0;
+        int n_pad_in = 0; for (int i = 0; i < n_raw; i++) if (raw_prompt[i] == 248056) n_pad_in++;
+        for (int i = 0; i < n_raw && n_prompt < 2048; i++) {
+            if (raw_prompt[i] == 248056 && eng.img_n > 0 && n_pad_in == 1) {
+                if (n_prompt > 0 && prompt[n_prompt - 1] != 248053) prompt[n_prompt++] = 248053;
+                for (int k = 0; k < eng.img_n && n_prompt < 2048; k++) prompt[n_prompt++] = 248056;
+                if (i + 1 >= n_raw || raw_prompt[i + 1] != 248054) prompt[n_prompt++] = 248054;
+            } else {
+                prompt[n_prompt++] = raw_prompt[i];
+            }
         }
-    }
-    if (n_hist < 4096) tok_hist[n_hist++] = next_tok;
-    if (adaptive_mtp && mtp_p_stop <= 0.0f) mtp_p_stop = 0.55f;
-    if (adaptive_mtp && mtp_p_cum <= 0.0f) mtp_p_cum = 0.30f;
-    int emitted = 1, s_draft = 0, s_acc = 0, s_steps = 0, ng_steps = 0, ng_acc = 0;
-    float ema_acc = 0.65f; int rej_streak = 0, skip_cd = 0;
-    while (emitted < gen_n && eng.seq_pos < max_ctx) {
-        if (next_tok == 248044 || next_tok == 248046) break;
-        if ((!eng.mtp.enabled || eng.mtp.mtp_k <= 1) && !ngram_draft) {
-            int pr[MAX_K]; float lv[MAX_K];
-            forward_k(&eng, &next_tok, 1, 1, main_bhdr_k, NULL, pr, lv, NULL);
-            next_tok = pr[0]; eng.p_cnt++; emitted++;
-            if (n_hist < 4096) tok_hist[n_hist++] = next_tok;
-            if (live_stats) emit_live_stats(&eng, emitted, td0);
-            printf(",%d", next_tok); fflush(stdout);
-        } else {
-            int cap_k = (eng.mtp.enabled && eng.mtp.mtp_k > 1) ? eng.mtp.mtp_k : 5;
-            int max_d = cap_k - 1;
-            if (emitted + 1 + max_d > gen_n) max_d = gen_n - emitted - 1;
-            if ((int)(max_ctx - eng.seq_pos) - 1 < max_d) max_d = (int)(max_ctx - eng.seq_pos) - 1;
-            int vtoks[MAX_K]; vtoks[0] = next_tok; int nd = 0, used_ng = 0;
-            if (max_d > 0 && ngram_draft) {
-                int ng_buf[MAX_K];
-                int n_ng = ngram_find_draft(tok_hist, n_hist, max_d, ng_buf);
-                if (n_ng > 0) {
-                    for (int d = 0; d < n_ng; d++) vtoks[d + 1] = ng_buf[d];
-                    nd = n_ng; used_ng = 1; ng_steps++;
+        // Exact Qwen4 get_rope_index (modeling_qwen4_moe.py lines 2192-2216)
+        int cur_pos = 0;
+        for (int i = 0; i < n_prompt; ) {
+            if (prompt[i] == 248056 && eng.img_n > 0) {
+                int j = 0;
+                while (i + j < n_prompt && prompt[i + j] == 248056) {
+                    int r = j / eng.img_gw, c = j % eng.img_gw;
+                    mrope_t[i + j] = cur_pos;
+                    mrope_h[i + j] = cur_pos + r;
+                    mrope_w[i + j] = cur_pos + c;
+                    j++;
+                }
+                cur_pos += (eng.img_gh > eng.img_gw) ? eng.img_gh : eng.img_gw;
+                i += j;
+            } else {
+                mrope_t[i] = mrope_h[i] = mrope_w[i] = cur_pos;
+                cur_pos++;
+                i++;
+            }
+        }
+        eng.rope_delta = cur_pos - n_prompt;
+
+        // Fast K=8 batched prefill (when VQ4 or large LRU, use ch=4 for Q4_256 LRU safety)
+        static float out_h[MAX_K][Q4_HC_DIM];
+        double tp0 = now_s(); int next_tok = -1; float l1_val = 0;
+        int pch_max = (eng.expert_mode > 0) ? 8 : 4;
+        int mtp_img_cursor = 0;
+        for (int i = 0; i < n_prompt; ) {
+            int rem = n_prompt - i, ch = rem >= pch_max ? pch_max : rem, wl = (i + ch == n_prompt);
+            int preds[MAX_K] = {0}; float lvs[MAX_K] = {0};
+            eng.cur_pt = mrope_t + i; eng.cur_ph = mrope_h + i; eng.cur_pw = mrope_w + i;
+            forward_k(&eng, prompt + i, ch, wl ? 2 : 0, eng.mtp.enabled ? eng.mtp.main_bhdr_k : main_bhdr_k, NULL, preds, lvs, eng.mtp.enabled ? out_h : NULL);
+            eng.cur_pt = eng.cur_ph = eng.cur_pw = NULL;
+            if (eng.mtp.enabled) {
+                for (int j = 0; j < ch; j++) {
+                    const float *eo = NULL;
+                    if (eng.img_embeds && prompt[i + j] == 248056 && mtp_img_cursor < eng.img_n) {
+                        eo = eng.img_embeds + (size_t)mtp_img_cursor * Q4_HIDDEN;
+                        mtp_img_cursor++;
+                    }
+                    if (eng.mtp.has_prev_h) {
+                        int pi = i + j - 1;
+                        eng.cur_pt = &mrope_t[pi]; eng.cur_ph = &mrope_h[pi]; eng.cur_pw = &mrope_w[pi];
+                        mtp_step(&eng, eng.mtp.prev_h, prompt[i + j], (size_t)pi, 0, NULL, NULL, NULL, eo);
+                        eng.cur_pt = eng.cur_ph = eng.cur_pw = NULL;
+                    }
+                    memcpy(eng.mtp.prev_h, out_h[j], Q4_HC_DIM * sizeof(float)); eng.mtp.has_prev_h = 1;
                 }
             }
-            if (!used_ng && max_d > 0 && eng.mtp.enabled && eng.mtp.mtp_k > 1) {
-                if (adaptive_mtp && skip_cd > 0) {
-                    skip_cd--;
-                } else {
-                    int eff_d = max_d;
-                    if (adaptive_mtp) {
-                        int dyn = (ema_acc >= 0.72f) ? 6 : ((ema_acc >= 0.55f) ? 4 : ((ema_acc >= 0.38f) ? 3 : 2));
-                        if (dyn < eff_d) eff_d = dyn;
+            if (wl) { next_tok = preds[ch - 1]; l1_val = lvs[ch - 1]; }
+            i += ch;
+        }
+        double tp_dt = now_s() - tp0;
+        printf("PREFILL %d tokens in %.2f s (%.2f tok/s) -> first_tok=%d (logit=%.3f)\n", n_prompt, tp_dt, (double)n_prompt / tp_dt, next_tok, l1_val);
+        printf("GEN_IDS: %d", next_tok); fflush(stdout);
+
+        double td0 = now_s();
+        if (live_stats) emit_live_stats(&eng, 1, td0, h0, ms0, br0);
+        eng.p_ple=eng.p_hc=eng.p_lin=eng.p_lin_in=eng.p_lin_cv=eng.p_lin_dn=eng.p_lin_out=eng.p_full=eng.p_sh=eng.p_rt_t=eng.p_lru=eng.p_moe=eng.p_lm=0;
+        eng.p_cnt=0; eng.mtp.p_mtp_ms=0; eng.mtp.draft_calls=0; eng.mtp.early_stops=0;
+        static int tok_hist[4096]; int n_hist = 0;
+        // Populate extra draft tokens: always include EOS + any rare prompt tokens >= draft_vocab!
+        eng.draft_extra[0] = 248044; eng.draft_extra[1] = 248046; eng.draft_extra_n = 2;
+        for (int i = 0; i < n_prompt && n_hist < 4096; i++) {
+            tok_hist[n_hist++] = prompt[i];
+            if (eng.draft_vocab > 0 && prompt[i] >= eng.draft_vocab && prompt[i] < Q4_VOCAB && eng.draft_extra_n < 128) {
+                int dup = 0; for (int k = 0; k < eng.draft_extra_n; k++) if (eng.draft_extra[k] == prompt[i]) { dup = 1; break; }
+                if (!dup) eng.draft_extra[eng.draft_extra_n++] = prompt[i];
+            }
+        }
+        if (n_hist < 4096) tok_hist[n_hist++] = next_tok;
+        if (adaptive_mtp && mtp_p_stop <= 0.0f) mtp_p_stop = 0.55f;
+        if (adaptive_mtp && mtp_p_cum <= 0.0f) mtp_p_cum = 0.30f;
+        int emitted = 1, s_draft = 0, s_acc = 0, s_steps = 0, ng_steps = 0, ng_acc = 0;
+        float ema_acc = 0.65f; int rej_streak = 0, skip_cd = 0;
+        while (emitted < gen_n && eng.seq_pos < max_ctx) {
+            if (next_tok == 248044 || next_tok == 248046) break;
+            if ((!eng.mtp.enabled || eng.mtp.mtp_k <= 1) && !ngram_draft) {
+                int pr[MAX_K]; float lv[MAX_K];
+                forward_k(&eng, &next_tok, 1, 1, main_bhdr_k, NULL, pr, lv, NULL);
+                next_tok = pr[0]; eng.p_cnt++; emitted++;
+                if (n_hist < 4096) tok_hist[n_hist++] = next_tok;
+                if (live_stats) emit_live_stats(&eng, emitted, td0, h0, ms0, br0);
+                printf(",%d", next_tok); fflush(stdout);
+            } else {
+                int cap_k = (eng.mtp.enabled && eng.mtp.mtp_k > 1) ? eng.mtp.mtp_k : 5;
+                int max_d = cap_k - 1;
+                if (emitted + 1 + max_d > gen_n) max_d = gen_n - emitted - 1;
+                if ((int)(max_ctx - eng.seq_pos) - 1 < max_d) max_d = (int)(max_ctx - eng.seq_pos) - 1;
+                int vtoks[MAX_K]; vtoks[0] = next_tok; int nd = 0, used_ng = 0;
+                if (max_d > 0 && ngram_draft) {
+                    int ng_buf[MAX_K];
+                    int n_ng = ngram_find_draft(tok_hist, n_hist, max_d, ng_buf);
+                    if (n_ng > 0) {
+                        for (int d = 0; d < n_ng; d++) vtoks[d + 1] = ng_buf[d];
+                        nd = n_ng; used_ng = 1; ng_steps++;
                     }
-                    static float mhc[Q4_HC_DIM], mhn[Q4_HC_DIM];
-                    size_t mp0 = eng.seq_pos - 1;
-                    memcpy(mhc, eng.mtp.prev_h, Q4_HC_DIM * sizeof(float));
-                    int ct = next_tok;
-                    float cum_p = 1.0f;
-                    for (int d = 0; d < eff_d; d++) {
-                        float marg = 0.0f, prob = 1.0f;
-                        int dt = mtp_step(&eng, mhc, ct, mp0 + (size_t)d, 1, mhn, &marg, &prob, NULL);
-                        if (mtp_p_stop > 0.0f || mtp_p_cum > 0.0f) {
-                            cum_p *= prob;
-                            if ((mtp_p_stop > 0.0f && prob < mtp_p_stop) || (mtp_p_cum > 0.0f && cum_p < mtp_p_cum)) {
-                                eng.mtp.early_stops++;
-                                break; // Pre-append drop: NEVER waste NVMe cold reads on a doomed draft token!
+                }
+                if (!used_ng && max_d > 0 && eng.mtp.enabled && eng.mtp.mtp_k > 1) {
+                    if (adaptive_mtp && skip_cd > 0) {
+                        skip_cd--;
+                    } else {
+                        int eff_d = max_d;
+                        if (adaptive_mtp) {
+                            int dyn = (ema_acc >= 0.72f) ? 6 : ((ema_acc >= 0.55f) ? 4 : ((ema_acc >= 0.38f) ? 3 : 2));
+                            if (dyn < eff_d) eff_d = dyn;
+                        }
+                        static float mhc[Q4_HC_DIM], mhn[Q4_HC_DIM];
+                        size_t mp0 = eng.seq_pos - 1;
+                        memcpy(mhc, eng.mtp.prev_h, Q4_HC_DIM * sizeof(float));
+                        int ct = next_tok;
+                        float cum_p = 1.0f;
+                        for (int d = 0; d < eff_d; d++) {
+                            float marg = 0.0f, prob = 1.0f;
+                            int dt = mtp_step(&eng, mhc, ct, mp0 + (size_t)d, 1, mhn, &marg, &prob, NULL);
+                            if (mtp_p_stop > 0.0f || mtp_p_cum > 0.0f) {
+                                cum_p *= prob;
+                                if ((mtp_p_stop > 0.0f && prob < mtp_p_stop) || (mtp_p_cum > 0.0f && cum_p < mtp_p_cum)) {
+                                    eng.mtp.early_stops++;
+                                    break;
+                                }
+                                vtoks[d + 1] = dt; nd++; ct = dt;
+                                memcpy(mhc, mhn, Q4_HC_DIM * sizeof(float));
+                            } else {
+                                vtoks[d + 1] = dt; nd++; ct = dt;
+                                memcpy(mhc, mhn, Q4_HC_DIM * sizeof(float));
+                                if (eng.mtp.mtp_min_prob > 0.0f && marg < eng.mtp.mtp_min_prob && d + 1 < eff_d) { eng.mtp.early_stops++; break; }
                             }
-                            vtoks[d + 1] = dt; nd++; ct = dt;
-                            memcpy(mhc, mhn, Q4_HC_DIM * sizeof(float));
-                        } else {
-                            vtoks[d + 1] = dt; nd++; ct = dt;
-                            memcpy(mhc, mhn, Q4_HC_DIM * sizeof(float));
-                            if (eng.mtp.mtp_min_prob > 0.0f && marg < eng.mtp.mtp_min_prob && d + 1 < eff_d) { eng.mtp.early_stops++; break; }
                         }
                     }
                 }
-            }
-            int preds[MAX_K] = {0}; float lvs[MAX_K] = {0};
-            if (nd > 0 && !snap.allocated) snap_alloc(&snap);
-            size_t base_pos_before = eng.seq_pos;
-            forward_k(&eng, vtoks, nd + 1, 1, eng.mtp.enabled ? eng.mtp.main_bhdr_k : main_bhdr_k, (nd > 0) ? &snap : NULL, preds, lvs, eng.mtp.enabled ? out_h : NULL);
-            eng.p_cnt++; s_draft += nd; s_steps++;
-            int step_acc = 0;
-            for (int j = 0; j <= nd; j++) {
-                int ot = preds[j];
-                if (live_stats) emit_live_stats(&eng, emitted + 1, td0);
-                printf(",%d", ot); fflush(stdout);
-                emitted++; next_tok = ot;
-                if (n_hist < 4096) tok_hist[n_hist++] = ot;
-                if (eng.draft_vocab > 0 && ot >= eng.draft_vocab && ot < Q4_VOCAB && eng.draft_extra_n < 128) {
-                    int dup = 0; for (int k = 0; k < eng.draft_extra_n; k++) if (eng.draft_extra[k] == ot) { dup = 1; break; }
-                    if (!dup) eng.draft_extra[eng.draft_extra_n++] = ot;
-                }
-                if (eng.mtp.enabled) {
-                    if (used_ng && j < nd && ot == vtoks[j + 1]) {
-                        // Keep MTP KV cache exact for accepted n-gram tokens (skip lm_head: ~2 ms)!
-                        mtp_step(&eng, eng.mtp.prev_h, vtoks[j], base_pos_before - 1 + (size_t)j, 0, NULL, NULL, NULL, NULL);
+                int preds[MAX_K] = {0}; float lvs[MAX_K] = {0};
+                if (nd > 0 && !snap.allocated) snap_alloc(&snap);
+                size_t base_pos_before = eng.seq_pos;
+                forward_k(&eng, vtoks, nd + 1, 1, eng.mtp.enabled ? eng.mtp.main_bhdr_k : main_bhdr_k, (nd > 0) ? &snap : NULL, preds, lvs, eng.mtp.enabled ? out_h : NULL);
+                eng.p_cnt++; s_draft += nd; s_steps++;
+                int step_acc = 0;
+                for (int j = 0; j <= nd; j++) {
+                    int ot = preds[j];
+                    if (live_stats) emit_live_stats(&eng, emitted + 1, td0, h0, ms0, br0);
+                    printf(",%d", ot); fflush(stdout);
+                    emitted++; next_tok = ot;
+                    if (n_hist < 4096) tok_hist[n_hist++] = ot;
+                    if (eng.draft_vocab > 0 && ot >= eng.draft_vocab && ot < Q4_VOCAB && eng.draft_extra_n < 128) {
+                        int dup = 0; for (int k = 0; k < eng.draft_extra_n; k++) if (eng.draft_extra[k] == ot) { dup = 1; break; }
+                        if (!dup) eng.draft_extra[eng.draft_extra_n++] = ot;
                     }
-                    memcpy(eng.mtp.prev_h, out_h[j], Q4_HC_DIM * sizeof(float));
+                    if (eng.mtp.enabled) {
+                        if (used_ng && j < nd && ot == vtoks[j + 1]) {
+                            mtp_step(&eng, eng.mtp.prev_h, vtoks[j], base_pos_before - 1 + (size_t)j, 0, NULL, NULL, NULL, NULL);
+                        }
+                        memcpy(eng.mtp.prev_h, out_h[j], Q4_HC_DIM * sizeof(float));
+                    }
+                    if (ot == 248044 || ot == 248046 || emitted >= gen_n) { if (j < nd) snap_restore(&eng, &snap, j); break; }
+                    if (j < nd) {
+                        if (ot == vtoks[j + 1]) { s_acc++; step_acc++; if (used_ng) ng_acc++; }
+                        else { snap_restore(&eng, &snap, j); break; }
+                    }
                 }
-                if (ot == 248044 || ot == 248046 || emitted >= gen_n) { if (j < nd) snap_restore(&eng, &snap, j); break; }
-                if (j < nd) {
-                    if (ot == vtoks[j + 1]) { s_acc++; step_acc++; if (used_ng) ng_acc++; }
-                    else { snap_restore(&eng, &snap, j); break; }
+                if (adaptive_mtp && !used_ng && nd > 0) {
+                    float r = (float)step_acc / (float)nd;
+                    ema_acc = 0.70f * ema_acc + 0.30f * r;
+                    if (step_acc == 0) { if (++rej_streak >= 3) { skip_cd = 2; rej_streak = 0; } }
+                    else { rej_streak = 0; }
+                } else if (adaptive_mtp && !used_ng && nd == 0) {
+                    ema_acc = 0.85f * ema_acc + 0.15f * 0.25f;
                 }
-            }
-            if (adaptive_mtp && !used_ng && nd > 0) {
-                float r = (float)step_acc / (float)nd;
-                ema_acc = 0.70f * ema_acc + 0.30f * r;
-                if (step_acc == 0) { if (++rej_streak >= 3) { skip_cd = 2; rej_streak = 0; } }
-                else { rej_streak = 0; }
-            } else if (adaptive_mtp && !used_ng && nd == 0) {
-                ema_acc = 0.85f * ema_acc + 0.15f * 0.25f;
             }
         }
+        double td_dt = now_s() - td0;
+        printf("\n");
+        if ((eng.mtp.enabled && eng.mtp.mtp_k > 1) || ngram_draft) {
+            printf("MTP STATS: K=%d d_bhdr=%d m_bhdr=%d steps=%d drafted=%d accepted=%d (%.1f%%) avg_toks/step=%.2f early_stops=%llu | avg_mtp=%.2f ms (%llu calls) | ngram=%d/%d\n",
+                   eng.mtp.mtp_k, eng.mtp.bhdr_k, eng.mtp.main_bhdr_k, s_steps, s_draft, s_acc,
+                   s_draft ? 100.0 * s_acc / s_draft : 0.0, s_steps ? (double)(emitted - 1) / s_steps : 0.0,
+                   (unsigned long long)eng.mtp.early_stops, eng.mtp.draft_calls ? eng.mtp.p_mtp_ms / eng.mtp.draft_calls : 0.0,
+                   (unsigned long long)eng.mtp.draft_calls, ng_acc, ng_steps);
+        }
+        uint64_t h=0, ms=0, br=0; size_t rb=0; qmxy_lru_stats(eng.lru, &h, &ms, &br, &rb);
+        uint64_t dh = (h >= h0) ? (h - h0) : h;
+        uint64_t dms = (ms >= ms0) ? (ms - ms0) : ms;
+        uint64_t dbr = (br >= br0) ? (br - br0) : br;
+        double n = eng.p_cnt > 0 ? (double)eng.p_cnt : 1.0;
+        printf("PROFILE (ms/batch over %d): PLE=%.1f HC=%.1f LIN=%.1f(in=%.1f,cv=%.1f,dn=%.1f,out=%.1f) FULL=%.1f SH=%.1f RT=%.1f LRU=%.1f MOE=%.1f LM=%.1f | SUM=%.1f ms\n",
+               eng.p_cnt, eng.p_ple/n*1e3, eng.p_hc/n*1e3, eng.p_lin/n*1e3, eng.p_lin_in/n*1e3, eng.p_lin_cv/n*1e3, eng.p_lin_dn/n*1e3, eng.p_lin_out/n*1e3,
+               eng.p_full/n*1e3, eng.p_sh/n*1e3, eng.p_rt_t/n*1e3, eng.p_lru/n*1e3, eng.p_moe/n*1e3, eng.p_lm/n*1e3,
+               (eng.p_ple+eng.p_hc+eng.p_lin+eng.p_full+eng.p_sh+eng.p_rt_t+eng.p_lru+eng.p_moe+eng.p_lm)/n*1e3);
+        printf("DECODE %d tokens in %.2f s -> %.3f tok/s (avg %.1f ms/tok)\n",
+               emitted - 1, td_dt, (emitted > 1) ? (double)(emitted - 1) / td_dt : 0.0, (emitted > 1) ? td_dt / (emitted - 1) * 1e3 : 0.0);
+        printf("LRU STATS: hits=%llu misses=%llu (hit_rate=%.1f%%) nvme_read=%.2f GiB cap=%.1f MiB | CCA_hot=%llu cold=%llu",
+               (unsigned long long)dh, (unsigned long long)dms, 100.0*(double)dh/(double)(dh+dms+1e-9), (double)dbr/1073741824.0, (double)rb/1048576.0,
+               (unsigned long long)eng.cca_hot_hits, (unsigned long long)eng.cca_cold_hits);
+        if (eng.prefetch_k > 0)
+            printf(" | PREF: hit=%llu/%llu (%.1f%%) issued=%llu",
+                   (unsigned long long)eng.pref_hits, (unsigned long long)eng.pref_actual_cold,
+                   100.0*(double)eng.pref_hits/(double)(eng.pref_actual_cold+1e-9), (unsigned long long)eng.pref_issued);
+        printf("\n");
+        if (eng.canp_tail_kept + eng.canp_tail_skipped > 0) {
+            printf("CANP STATS: tail_kept=%llu tail_skipped=%llu (skip_rate=%.1f%%)\n",
+                   (unsigned long long)eng.canp_tail_kept, (unsigned long long)eng.canp_tail_skipped,
+                   100.0*(double)eng.canp_tail_skipped/(double)(eng.canp_tail_kept + eng.canp_tail_skipped));
+        }
+        printf("[RSS] after_gen: maxrss = %.1f MiB\n", qmxy_maxrss_mib());
+        if (serve_stdio) {
+            printf("FEQ_TURN_END\n");
+            fflush(stdout);
+        } else {
+            break;
+        }
     }
-    double td_dt = now_s() - td0;
-    printf("\n");
-    if ((eng.mtp.enabled && eng.mtp.mtp_k > 1) || ngram_draft) {
-        printf("MTP STATS: K=%d d_bhdr=%d m_bhdr=%d steps=%d drafted=%d accepted=%d (%.1f%%) avg_toks/step=%.2f early_stops=%llu | avg_mtp=%.2f ms (%llu calls) | ngram=%d/%d\n",
-               eng.mtp.mtp_k, eng.mtp.bhdr_k, eng.mtp.main_bhdr_k, s_steps, s_draft, s_acc,
-               s_draft ? 100.0 * s_acc / s_draft : 0.0, s_steps ? (double)(emitted - 1) / s_steps : 0.0,
-               (unsigned long long)eng.mtp.early_stops, eng.mtp.draft_calls ? eng.mtp.p_mtp_ms / eng.mtp.draft_calls : 0.0,
-               (unsigned long long)eng.mtp.draft_calls, ng_acc, ng_steps);
-    }
-    uint64_t h=0, ms=0, br=0; size_t rb=0; qmxy_lru_stats(eng.lru, &h, &ms, &br, &rb);
-    double n = eng.p_cnt > 0 ? (double)eng.p_cnt : 1.0;
-    printf("PROFILE (ms/batch over %d): PLE=%.1f HC=%.1f LIN=%.1f(in=%.1f,cv=%.1f,dn=%.1f,out=%.1f) FULL=%.1f SH=%.1f RT=%.1f LRU=%.1f MOE=%.1f LM=%.1f | SUM=%.1f ms\n",
-           eng.p_cnt, eng.p_ple/n*1e3, eng.p_hc/n*1e3, eng.p_lin/n*1e3, eng.p_lin_in/n*1e3, eng.p_lin_cv/n*1e3, eng.p_lin_dn/n*1e3, eng.p_lin_out/n*1e3,
-           eng.p_full/n*1e3, eng.p_sh/n*1e3, eng.p_rt_t/n*1e3, eng.p_lru/n*1e3, eng.p_moe/n*1e3, eng.p_lm/n*1e3,
-           (eng.p_ple+eng.p_hc+eng.p_lin+eng.p_full+eng.p_sh+eng.p_rt_t+eng.p_lru+eng.p_moe+eng.p_lm)/n*1e3);
-    printf("DECODE %d tokens in %.2f s -> %.3f tok/s (avg %.1f ms/tok)\n",
-           emitted - 1, td_dt, (emitted > 1) ? (double)(emitted - 1) / td_dt : 0.0, (emitted > 1) ? td_dt / (emitted - 1) * 1e3 : 0.0);
-    printf("LRU STATS: hits=%llu misses=%llu (hit_rate=%.1f%%) nvme_read=%.2f GiB cap=%.1f MiB | CCA_hot=%llu cold=%llu",
-           (unsigned long long)h, (unsigned long long)ms, 100.0*(double)h/(double)(h+ms+1e-9), (double)br/1073741824.0, (double)rb/1048576.0,
-           (unsigned long long)eng.cca_hot_hits, (unsigned long long)eng.cca_cold_hits);
-    if (eng.prefetch_k > 0)
-        printf(" | PREF: hit=%llu/%llu (%.1f%%) issued=%llu",
-               (unsigned long long)eng.pref_hits, (unsigned long long)eng.pref_actual_cold,
-               100.0*(double)eng.pref_hits/(double)(eng.pref_actual_cold+1e-9), (unsigned long long)eng.pref_issued);
-    printf("\n");
-    if (eng.canp_tail_kept + eng.canp_tail_skipped > 0) {
-        printf("CANP STATS: tail_kept=%llu tail_skipped=%llu (skip_rate=%.1f%%)\n",
-               (unsigned long long)eng.canp_tail_kept, (unsigned long long)eng.canp_tail_skipped,
-               100.0*(double)eng.canp_tail_skipped/(double)(eng.canp_tail_kept + eng.canp_tail_skipped));
-    }
-    printf("[RSS] after_gen: maxrss = %.1f MiB\n", qmxy_maxrss_mib());
     qmxy_gpu_shutdown();
     return 0;
 }
