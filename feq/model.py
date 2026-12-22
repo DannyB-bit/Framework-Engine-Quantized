@@ -261,12 +261,30 @@ class Model:
                 return
             for raw_line in iter(proc.stderr.readline, b""):
                 line = raw_line.decode("utf-8", errors="replace").strip()
-                if line.startswith("LIVE_STATS "):
+                if line.startswith("PREFILL_STATS "):
+                    parts = line.split()
+                    if len(parts) >= 6:
+                        try:
+                            prev = self.last_stats if isinstance(self.last_stats, dict) else {}
+                            self.last_stats = {
+                                **prev,
+                                **self._daemon_base_stats,
+                                "phase": "prefill",
+                                "prefill_tps": float(parts[1]),
+                                "lru_hit_pct": float(parts[2]),
+                                "nvme_gib": float(parts[3]),
+                                "prefill_done": int(parts[4]),
+                                "prefill_total": int(parts[5]),
+                            }
+                        except ValueError:
+                            pass
+                elif line.startswith("LIVE_STATS "):
                     parts = line.split()
                     if len(parts) >= 5:
                         try:
                             self.last_stats = {
                                 **self._daemon_base_stats,
+                                "phase": "decode",
                                 "decode_tps": float(parts[1]),
                                 "lru_hit_pct": float(parts[2]),
                                 "nvme_gib": float(parts[3]),

@@ -1251,18 +1251,24 @@ static int ngram_find_draft(const int *hist, int n_hist, int max_d, int *out_dra
     return 0;
 }
 
-static void emit_live_stats(eng_t *eng, int emitted, double td0, uint64_t h0, uint64_t ms0, uint64_t br0) {
+static void emit_phase_stats(const char *tag, eng_t *eng, int done, int total, double t0, uint64_t h0, uint64_t ms0, uint64_t br0) {
     uint64_t h = 0, ms = 0, br = 0; size_t rb = 0;
     qmxy_lru_stats(eng->lru, &h, &ms, &br, &rb);
     uint64_t dh = (h >= h0) ? (h - h0) : h;
     uint64_t dms = (ms >= ms0) ? (ms - ms0) : ms;
     uint64_t dbr = (br >= br0) ? (br - br0) : br;
-    double dt = now_s() - td0;
-    double tps = (emitted > 1 && dt > 1e-6) ? (double)(emitted - 1) / dt : 0.0;
+    double dt = now_s() - t0;
+    double tps = (done > 1 && dt > 1e-6) ? (double)(done - 1) / dt : 0.0;
     double hit_pct = (dh + dms) > 0 ? 100.0 * (double)dh / (double)(dh + dms) : 0.0;
     double nvme_gib = (double)dbr / 1073741824.0;
-    fprintf(stderr, "LIVE_STATS %.3f %.1f %.2f %d\n", tps, hit_pct, nvme_gib, emitted > 0 ? emitted - 1 : 0);
+    if (total > 0)
+        fprintf(stderr, "%s %.3f %.1f %.2f %d %d\n", tag, tps, hit_pct, nvme_gib, done, total);
+    else
+        fprintf(stderr, "%s %.3f %.1f %.2f %d\n", tag, tps, hit_pct, nvme_gib, done > 0 ? done - 1 : 0);
     fflush(stderr);
+}
+static void emit_live_stats(eng_t *eng, int emitted, double td0, uint64_t h0, uint64_t ms0, uint64_t br0) {
+    emit_phase_stats("LIVE_STATS", eng, emitted, 0, td0, h0, ms0, br0);
 }
 
 typedef struct {
@@ -1803,7 +1809,7 @@ int main(int argc, char **argv) {
             }
             if (wl) { next_tok = preds[ch - 1]; l1_val = lvs[ch - 1]; }
             i += ch;
-            if (live_stats) emit_live_stats(&eng, (i - prefill_start) + 1, tp0, h0, ms0, br0);
+            if (live_stats) emit_phase_stats("PREFILL_STATS", &eng, i - prefill_start, n_prompt - prefill_start, tp0, h0, ms0, br0);
             if (pfx_enabled && eng.img_n == 0) {
                 if (i == sys_split && (!pfx_sys.valid || pfx_sys.len != sys_split ||
                     pfx_sys.saved_moe_top_k != eng.moe_top_k || pfx_sys.saved_cache_tail_min != eng.cache_tail_min ||
