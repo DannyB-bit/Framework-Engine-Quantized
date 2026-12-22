@@ -187,3 +187,29 @@ Designed by **TheAiCollective.art** to eliminate cold NVMe tail misses in SSD-st
 
 3. **Extended 8-Gram Suffix Drafter (`ngram_find_draft`):**
    - Scans longest exact suffix match from `ng = 8` down to `3` across prompt + generated history (100% lossless; verified by exact full-vocab target model).
+
+---
+
+## 10. Runtime State Persistence, Quantized KV & Telemetry (`2641020`)
+
+1. **Persistent State-Glyph Disk Cache (`--pfx-cache-dir DIR`, `.feqglyph`):**
+   - File format `FEQGLYP1` (`feq_<fnv1a64>.feqglyph`, written atomically via `.tmp` + `rename()`).
+   - Hash binds `(moe_top_k, cache_tail_min, kv_mode, expert_mode, len, tok_ids[0..len-1])`.
+   - Stores exact `ple_ctx`, `ple_conv`, `30L` `lin_conv`/`lconv_head`, `30L` `INT16` DeltaNet SSM state, `mtp.prev_h`, and `10L+MTP` KV slices up to `len` (`~34–35 MiB` for a ~90–200 tok system prefix).
+   - Restores across complete daemon restarts in **`~18 ms`** with **100% bit-exact** parity (`PREFIX_CACHE_DISK_HIT`).
+
+2. **Real-Time Per-Head `INT8` KV Cache (`--kv-i8`, `1,040 B/tok/layer`):**
+   - Symmetric per-head, per-token quantization (`sc = max|v| / 127.0f`, `int8_t[512]` + `float[2]` scales for K and V).
+   - **`1.97×` smaller** than `FP16` (`88.0 → 44.7 MiB` @ `max_ctx=4096`, `10L+MTP`), AVX2 `_mm256_cvtepi8_epi32` + `_mm256_fmadd_ps` read path, dynamic `scores` up to full `max_ctx`.
+
+3. **Tiered `2-bit` `vpshufb` Past `KV-Glyph` (`--kv-glyph`, opt-in):**
+   - Keeps first `KV_SINK=4` tokens + rolling `KV_RING=256` Present tokens in exact `INT8` (rollback-safe under `MTP K=8`).
+   - Evicts older Past tokens (`pos >= 260`) into **`2-bit` symmetric Gaussian Lloyd-Max codebook glyphs** (`{-127, -38, +38, +127}` × `rms / 84.0837f`, `64 B` per 256-dim head = **`272 B/tok/layer`**).
+   - Decoded in-register via `_mm_shuffle_epi8` (`vpshufb`) with zero memory table loads: **`14.5 MiB` @ `4K` (`6.07×` vs `FP16`)**, **`96.5 MiB` @ `32K` (`7.3×` vs `FP16`)**.
+
+4. **Generated-Only Repeat Penalty (`--repeat-penalty`, default `1.0`):**
+   - Optional multiplicative penalty over last `--repeat-window` (default `64`) generated tokens only (skips prompt tokens, EOS `{248044, 248046}`, and `</think>` `248069`). Default stays **`1.0`** to preserve peak `MTP K=8` speculative acceptance (`76.1%`, `avg_toks/step=3.80`).
+
+5. **Separated Prefill vs Decode Telemetry (`PREFILL_STATS` / `LIVE_STATS`):**
+   - `PREFILL_STATS <tps> <hit_pct> <nvme_gib> <done> <total>` emitted during prefill chunks only.
+   - `LIVE_STATS <tps> <hit_pct> <nvme_gib> <gen_tokens>` emitted strictly during output decoding.

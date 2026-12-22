@@ -231,6 +231,17 @@ Replace only the graph runner (`feq/qmxy_qwen4_256.c` → `your_model.c`) follow
 
 <a id="honest-log"></a>
 
+## Runtime & Memory Upgrades (FEQ v3.0 · `2641020`)
+
+| Feature | Default / Flag | Verified Receipt (`Qwen4-35B-A3B`, `8 GiB` Mac) |
+| :--- | :--- | :--- |
+| **Persistent State-Glyph Disk Cache** | `--pfx-cache-dir` (**ON** by default, `~/.cache/feq/pfx_cache`) | Saves exact live KV + `INT16` DeltaNet + `PLE` + `MTP` prefix (`.feqglyph`). Restart restore in **`18.0 ms`**, **`6.2×` faster prefill** (`17.84 → 2.89 s`), **`3.4×` faster wall** (`21.60 → 6.35 s`), **100% bit-exact** (`logit=19.960`). |
+| **Real-Time Per-Head `INT8` KV Cache** | `--kv-i8` (**ON** in `feq.Model`/`chat`; `FP16` kept in binary) | **`1.97×` smaller KV RAM** (`88.0 → 44.7 MiB` @ `4K`), **`1.36×` faster `FULL` attn** (`51.1 → 37.6 ms` under pressure), 100% deterministic. |
+| **RAM-Auto-Scaled `--max-ctx` & `turbo` Default** | auto (`4K`/`8K`/`16K`/`32K`; `K=6` on `≤9 GiB`, `K=8` pinned) | Replaces old hardcoded `2048` sliding window; locks constrained-RAM laptops to **`turbo Eq. 4 K=6`** (`8/8` exam, `-44%` NVMe) across `autotune`, `Model`, `serve`, `run`, and `chat`. |
+| **`2-bit` `vpshufb` Past `KV-Glyph`** | `--kv-glyph` *(opt-in, default `false`)* | Keeps `4` attention sinks + `256` Present tokens in exact `INT8`; evicts older Past KV into `2-bit` Lloyd-Max codebook glyphs decoded in-register. **`14.5 MiB` @ `4K` (`6.07×` smaller vs `FP16`)**, **`96.5 MiB` @ `32K` (`7.3×` smaller)**. Recalled **`FALCON-42`** from `189` evicted `2-bit` tokens. |
+| **Repeat Penalty (Opt-In)** | `--repeat-penalty 1.0` *(default)* / `--repeat-window 64` | Default `1.0` preserves peak **`76.1%` `MTP K=8` accept** (`avg_toks/step=3.80`, **`+9.3%` tok/s** vs `1.08`). Opt-in `>1.0` penalizes only current-turn generated tokens (never prompt, EOS, or `</think>`). |
+| **Honest Prefill vs Decode Telemetry** | `PREFILL_STATS` / `LIVE_STATS` | Separates prompt-reading progress (`done/total`, `prefill_tps`) from real output `decode_tps`. |
+
 ## Honest What-Didn't-Work Log
 
 We publish **every** failed experiment right next to our wins — zero cherry-picking:
