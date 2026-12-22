@@ -545,6 +545,8 @@ class Model:
                 gen_ids: list[int] = []
                 printed_len = 0
                 tail_lines: list[str] = []
+                prefix_reused = 0
+                prefix_total = len(prompt_ids)
 
                 while True:
                     chunk = proc.stdout.read(1)
@@ -556,6 +558,15 @@ class Model:
                             in_gen = True
                             buf = b""
                         elif chunk == b"\n":
+                            hdr = buf.decode("utf-8", errors="replace").strip()
+                            if hdr.startswith("PREFIX_CACHE_HIT reused="):
+                                try:
+                                    r_part = hdr.split("reused=", 1)[1].split()[0]
+                                    rr, tt = r_part.split("/", 1)
+                                    prefix_reused = int(rr)
+                                    prefix_total = int(tt)
+                                except Exception:
+                                    pass
                             buf = b""
                     else:
                         ch = chunk.decode("ascii", errors="ignore")
@@ -604,6 +615,8 @@ class Model:
                 parsed_stats["auto_reason"] = auto_reason
                 parsed_stats["lru_mb"] = base_stats["lru_mb"]
                 parsed_stats["warm_daemon"] = use_daemon
+                parsed_stats["prefix_cache_reused"] = prefix_reused
+                parsed_stats["prefix_cache_total"] = prefix_total
                 self.last_stats = dict(parsed_stats)
                 if stats_out is not None:
                     stats_out.clear()

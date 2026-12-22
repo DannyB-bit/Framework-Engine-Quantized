@@ -1243,6 +1243,91 @@ static void emit_live_stats(eng_t *eng, int emitted, double td0, uint64_t h0, ui
     fflush(stderr);
 }
 
+typedef struct {
+    int allocated, valid, len;
+    int saved_moe_top_k, saved_cache_tail_min;
+    int tok_ids[2048];
+    int ple_ctx[2];
+    float *ple_conv;
+    float *lin_conv[Q4_NUM_LAYERS];
+    int lconv_head[Q4_NUM_LAYERS];
+    int16_t *ssm_data[Q4_NUM_LAYERS];
+    float *ssm_sc[Q4_NUM_LAYERS];
+    int mtp_has_prev_h;
+    float mtp_prev_h[Q4_HC_DIM];
+} prefix_ckpt_t;
+
+static int prefix_ckpt_alloc(prefix_ckpt_t *c) {
+    memset(c, 0, sizeof(*c));
+    c->ple_conv = (float *)malloc(9 * Q4_HC_DIM * sizeof(float));
+    if (!c->ple_conv) return -1;
+    for (int l = 0; l < Q4_NUM_LAYERS; l++) {
+        if (!is_full_attn(l)) {
+            c->lin_conv[l] = (float *)malloc(3 * Q4_LIN_QKV_DIM * sizeof(float));
+            c->ssm_data[l] = (int16_t *)malloc(32 * 128 * 128 * sizeof(int16_t));
+            c->ssm_sc[l]   = (float *)malloc(32 * sizeof(float));
+            if (!c->lin_conv[l] || !c->ssm_data[l] || !c->ssm_sc[l]) return -1;
+        }
+    }
+    c->allocated = 1;
+    return 0;
+}
+
+static void prefix_ckpt_save(prefix_ckpt_t *c, const eng_t *e, const int *toks, int n) {
+    if (!c->allocated || n <= 0 || n > 2048) return;
+    c->len = n;
+    c->saved_moe_top_k = e->moe_top_k;
+    c->saved_cache_tail_min = e->cache_tail_min;
+    memcpy(c->tok_ids, toks, (size_t)n * sizeof(int));
+    c->ple_ctx[0] = e->ple_ctx[0];
+    c->ple_ctx[1] = e->ple_ctx[1];
+    memcpy(c->ple_conv, e->ple_conv, 9 * Q4_HC_DIM * sizeof(float));
+    for (int l = 0; l < Q4_NUM_LAYERS; l++) {
+        if (!is_full_attn(l)) {
+            memcpy(c->lin_conv[l], e->lin_conv[l], 3 * Q4_LIN_QKV_DIM * sizeof(float));
+            c->lconv_head[l] = e->lconv_head[l];
+            memcpy(c->ssm_data[l], e->ssm_i16[l].data, 32 * 128 * 128 * sizeof(int16_t));
+            memcpy(c->ssm_sc[l], e->ssm_i16[l].head_sc, 32 * sizeof(float));
+        }
+    }
+    c->mtp_has_prev_h = e->mtp.enabled ? e->mtp.has_prev_h : 0;
+    if (e->mtp.enabled) memcpy(c->mtp_prev_h, e->mtp.prev_h, Q4_HC_DIM * sizeof(float));
+    c->valid = 1;
+}
+
+static void reset_turn_state_keep_prefix(eng_t *e, const prefix_ckpt_t *c) {
+    e->seq_pos = (size_t)c->len;
+    e->ple_ctx[0] = c->ple_ctx[0];
+    e->ple_ctx[1] = c->ple_ctx[1];
+    e->img_cursor = 0;
+    e->rope_delta = 0;
+    e->cur_pt = e->cur_ph = e->cur_pw = NULL;
+    e->canp_tail_kept = 0;
+    e->canp_tail_skipped = 0;
+    e->cca_hot_hits = 0;
+    e->cca_cold_hits = 0;
+    e->pref_active = 0;
+    e->pref_hits = 0;
+    e->pref_actual_cold = 0;
+    e->pref_issued = 0;
+    memcpy(e->ple_conv, c->ple_conv, 9 * Q4_HC_DIM * sizeof(float));
+    for (int l = 0; l < Q4_NUM_LAYERS; l++) {
+        if (!is_full_attn(l)) {
+            memcpy(e->lin_conv[l], c->lin_conv[l], 3 * Q4_LIN_QKV_DIM * sizeof(float));
+            e->lconv_head[l] = c->lconv_head[l];
+            memcpy(e->ssm_i16[l].data, c->ssm_data[l], 32 * 128 * 128 * sizeof(int16_t));
+            memcpy(e->ssm_i16[l].head_sc, c->ssm_sc[l], 32 * sizeof(float));
+        }
+    }
+    if (e->mtp.enabled) {
+        e->mtp.has_prev_h = c->mtp_has_prev_h;
+        memcpy(e->mtp.prev_h, c->mtp_prev_h, Q4_HC_DIM * sizeof(float));
+        e->mtp.draft_calls = 0;
+        e->mtp.early_stops = 0;
+        e->mtp.p_mtp_ms = 0.0;
+    }
+}
+
 static void reset_turn_state(eng_t *e) {
     e->seq_pos = 0;
     e->ple_ctx[0] = e->eos_id;
@@ -1543,7 +1628,12 @@ int main(int argc, char **argv) {
     static snap_t snap;
     if (eng.mtp.enabled && eng.mtp.mtp_k > 1) snap_alloc(&snap);
 
+    static prefix_ckpt_t pfx_sys, pfx_hist;
+    int pfx_enabled = 0;
     if (serve_stdio) {
+        if (prefix_ckpt_alloc(&pfx_sys) == 0 && prefix_ckpt_alloc(&pfx_hist) == 0) {
+            pfx_enabled = 1;
+        }
         printf("FEQ_DAEMON_READY\n");
         fflush(stdout);
     }
@@ -1569,7 +1659,6 @@ int main(int argc, char **argv) {
                 printf("FEQ_TURN_END\n"); fflush(stdout);
                 continue;
             }
-            reset_turn_state(&eng);
             gen_n = r_gen > 0 ? r_gen : 1;
             eng.moe_top_k = (r_topk >= 4 && r_topk <= 8) ? r_topk : 8;
             eng.cache_tail_min = (r_tail >= 0 && r_tail <= 7) ? r_tail : 0;
@@ -1590,6 +1679,45 @@ int main(int argc, char **argv) {
                 if (i + 1 >= n_raw || raw_prompt[i + 1] != 248054) prompt[n_prompt++] = 248054;
             } else {
                 prompt[n_prompt++] = raw_prompt[i];
+            }
+        }
+        // Prefix cache lookup (bit-exact KV + DeltaNet state reuse across daemon turns)
+        int prefill_start = 0, sys_split = -1, hist_split = -1;
+        if (serve_stdio) {
+            if (pfx_enabled && eng.img_n == 0) {
+                for (int i = 0; i < n_prompt - 1; i++) {
+                    if (prompt[i] == 248046) {
+                        int sp = i + 1;
+                        if (sys_split < 0 && sp >= 16 && sp < n_prompt) sys_split = sp;
+                        else if (sys_split > 0 && sp > sys_split && sp < n_prompt - 4) hist_split = sp;
+                    }
+                }
+                const prefix_ckpt_t *best = NULL;
+                if (pfx_hist.valid && pfx_hist.len > 0 && pfx_hist.len < n_prompt &&
+                    pfx_hist.saved_moe_top_k == eng.moe_top_k && pfx_hist.saved_cache_tail_min == eng.cache_tail_min &&
+                    memcmp(pfx_hist.tok_ids, prompt, (size_t)pfx_hist.len * sizeof(int)) == 0) {
+                    best = &pfx_hist;
+                } else if (pfx_sys.valid && pfx_sys.len > 0 && pfx_sys.len < n_prompt &&
+                           pfx_sys.saved_moe_top_k == eng.moe_top_k && pfx_sys.saved_cache_tail_min == eng.cache_tail_min &&
+                           memcmp(pfx_sys.tok_ids, prompt, (size_t)pfx_sys.len * sizeof(int)) == 0) {
+                    best = &pfx_sys;
+                    pfx_hist.valid = 0; /* KV beyond sys_split will be overwritten */
+                } else {
+                    pfx_sys.valid = 0;
+                    pfx_hist.valid = 0;
+                }
+                if (best) {
+                    reset_turn_state_keep_prefix(&eng, best);
+                    prefill_start = best->len;
+                    printf("PREFIX_CACHE_HIT reused=%d/%d\n", prefill_start, n_prompt);
+                    fflush(stdout);
+                } else {
+                    reset_turn_state(&eng);
+                }
+            } else {
+                pfx_sys.valid = 0;
+                pfx_hist.valid = 0;
+                reset_turn_state(&eng);
             }
         }
         // Exact Qwen4 get_rope_index (modeling_qwen4_moe.py lines 2192-2216)
@@ -1619,8 +1747,13 @@ int main(int argc, char **argv) {
         double tp0 = now_s(); int next_tok = -1; float l1_val = 0;
         int pch_max = (eng.expert_mode > 0) ? 8 : 4;
         int mtp_img_cursor = 0;
-        for (int i = 0; i < n_prompt; ) {
-            int rem = n_prompt - i, ch = rem >= pch_max ? pch_max : rem, wl = (i + ch == n_prompt);
+        for (int i = prefill_start; i < n_prompt; ) {
+            int rem = n_prompt - i, ch = rem >= pch_max ? pch_max : rem;
+            if (pfx_enabled && eng.img_n == 0) {
+                if (sys_split > i && i + ch > sys_split) ch = sys_split - i;
+                if (hist_split > i && i + ch > hist_split) ch = hist_split - i;
+            }
+            int wl = (i + ch == n_prompt);
             int preds[MAX_K] = {0}; float lvs[MAX_K] = {0};
             eng.cur_pt = mrope_t + i; eng.cur_ph = mrope_h + i; eng.cur_pw = mrope_w + i;
             forward_k(&eng, prompt + i, ch, wl ? 2 : 0, eng.mtp.enabled ? eng.mtp.main_bhdr_k : main_bhdr_k, NULL, preds, lvs, eng.mtp.enabled ? out_h : NULL);
@@ -1643,9 +1776,19 @@ int main(int argc, char **argv) {
             }
             if (wl) { next_tok = preds[ch - 1]; l1_val = lvs[ch - 1]; }
             i += ch;
+            if (pfx_enabled && eng.img_n == 0) {
+                if (i == sys_split && (!pfx_sys.valid || pfx_sys.len != sys_split ||
+                    pfx_sys.saved_moe_top_k != eng.moe_top_k || pfx_sys.saved_cache_tail_min != eng.cache_tail_min ||
+                    memcmp(pfx_sys.tok_ids, prompt, (size_t)sys_split * sizeof(int)) != 0)) {
+                    prefix_ckpt_save(&pfx_sys, &eng, prompt, sys_split);
+                }
+                if (hist_split > sys_split && i == hist_split) {
+                    prefix_ckpt_save(&pfx_hist, &eng, prompt, hist_split);
+                }
+            }
         }
         double tp_dt = now_s() - tp0;
-        printf("PREFILL %d tokens in %.2f s (%.2f tok/s) -> first_tok=%d (logit=%.3f)\n", n_prompt, tp_dt, (double)n_prompt / tp_dt, next_tok, l1_val);
+        printf("PREFILL %d tokens in %.2f s (%.2f tok/s) -> first_tok=%d (logit=%.3f)\n", n_prompt - prefill_start, tp_dt, (double)(n_prompt - prefill_start) / (tp_dt > 1e-6 ? tp_dt : 1e-6), next_tok, l1_val);
         printf("GEN_IDS: %d", next_tok); fflush(stdout);
 
         double td0 = now_s();
