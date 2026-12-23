@@ -196,6 +196,10 @@ static int              g_pnt = 4;
 
 static void *pool_worker(void *arg) {
     int tid = *(int *)arg;
+    int ncpu = qmxy_nproc();
+    if (ncpu >= 4 && !getenv("QMXY_NO_PIN")) {
+        qmxy_pin_thread_core(1 + ((tid - 1) % (ncpu - 1)));
+    }
     uint64_t my_gen = atomic_load_explicit(&g_pgen, memory_order_acquire);
     atomic_fetch_add_explicit(&g_pready, 1, memory_order_release);
     for (;;) {
@@ -1123,6 +1127,10 @@ void qmxy_nvq2f68_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K
             float acca = 0.0f, accb = 0.0f;
             for (size_t b = 0; b < n_blk; b++) {
                 const uint8_t *pa = ra + b * QMXY_NVQ2F68_BYTES, *pb = rb_p + b * QMXY_NVQ2F68_BYTES;
+                if (b + 2 < n_blk) {
+                    _mm_prefetch((const char *)(pa + 2 * QMXY_NVQ2F68_BYTES), _MM_HINT_T0);
+                    _mm_prefetch((const char *)(pb + 2 * QMXY_NVQ2F68_BYTES), _MM_HINT_T0);
+                }
                 float sa = (_cvtsh_ss(*(const uint16_t *)pa) * lsc) * xs[b];
                 float sb = (_cvtsh_ss(*(const uint16_t *)pb) * lsc) * xs[b];
                 uint16_t ma = *(const uint16_t *)(pa + 2), mb = *(const uint16_t *)(pb + 2);
@@ -1174,9 +1182,11 @@ void qmxy_nvq2f68_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K
     if (K <= 4) {
         for (; r < out_rows; r++) {
             const uint8_t *row = W + r * rb;
+            if (r + 1 < out_rows) _mm_prefetch((const char *)(row + rb), _MM_HINT_T0);
             __m128 acc0 = _mm_setzero_ps();
             for (size_t b = 0; b < n_blk; b++) {
                 const uint8_t *pa = row + b * QMXY_NVQ2F68_BYTES;
+                if (b + 2 < n_blk) _mm_prefetch((const char *)(pa + 2 * QMXY_NVQ2F68_BYTES), _MM_HINT_T0);
                 uint16_t ma = *(const uint16_t *)(pa + 2);
                 const uint8_t *ca = pa + 4;
                 __m256i a0=_mm256_setzero_si256(), a1=_mm256_setzero_si256(), a2=_mm256_setzero_si256(), a3=_mm256_setzero_si256();
@@ -1213,9 +1223,11 @@ void qmxy_nvq2f68_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K
     // K = 5..8 (prefill / wide MTP verify): register-shared vpshufb decode across all K tokens!
     for (; r < out_rows; r++) {
         const uint8_t *row = W + r * rb;
+        if (r + 1 < out_rows) _mm_prefetch((const char *)(row + rb), _MM_HINT_T0);
         __m128 acc0 = _mm_setzero_ps(), acc1 = _mm_setzero_ps();
         for (size_t b = 0; b < n_blk; b++) {
             const uint8_t *pa = row + b * QMXY_NVQ2F68_BYTES;
+            if (b + 2 < n_blk) _mm_prefetch((const char *)(pa + 2 * QMXY_NVQ2F68_BYTES), _MM_HINT_T0);
             uint16_t ma = *(const uint16_t *)(pa + 2);
             const uint8_t *ca = pa + 4;
             __m256i a0=_mm256_setzero_si256(), a1=_mm256_setzero_si256(), a2=_mm256_setzero_si256(), a3=_mm256_setzero_si256();
@@ -1785,10 +1797,11 @@ qmxy_expert_lru_t *qmxy_lru_create_single(const char *dir, const char *fmt, int 
     lru->fd_dn = malloc((size_t)n_layers * sizeof(qmxy_fd_t));
     if (!lru->fd_gu || !lru->fd_dn) { qmxy_lru_destroy(lru); return NULL; }
     int use_nc = getenv("QMXY_CACHE") ? 0 : 1;
+    int aligned4k = ((gu_bytes & 4095u) == 0 && (dn_bytes & 4095u) == 0);
     for (int l = 0; l < n_layers; l++) {
         char p[1024];
         snprintf(p, sizeof(p), fmt, dir, l);
-        lru->fd_gu[l] = qmxy_open_ro(p, use_nc);
+        lru->fd_gu[l] = aligned4k ? qmxy_open_ro_direct(p, use_nc) : qmxy_open_ro(p, use_nc);
         lru->fd_dn[l] = lru->fd_gu[l];
     }
     size_t map_n = (size_t)n_layers * (size_t)n_experts;

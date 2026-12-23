@@ -900,7 +900,9 @@ static int bhdr_lm_head_q256(const eng_t *e, const float *final_h, const float *
     QMXY_ALIGN(32) int8_t xq[Q4_HIDDEN]; QMXY_ALIGN(32) float xsc[8]; QMXY_ALIGN(32) int32_t xsum[8];
     qmxy_quantize_x_q4_256(final_rot_in, Q4_HIDDEN, xq, xsc, xsum);
     bhdr_q256_ctx_t ctx = { e->p_lm_head, m->bhdr_order, m->bhdr_ranges, top_c, bhdr_k, xq, xsc, xsum, {0}, {-1e30f,-1e30f,-1e30f,-1e30f}, {-1e30f,-1e30f,-1e30f,-1e30f} };
-    int nt = (bhdr_k < 4) ? bhdr_k : 4;
+    int nt_cap = (e->num_threads < 4) ? e->num_threads : 4;
+    if (nt_cap < 1) nt_cap = 1;
+    int nt = (bhdr_k < nt_cap) ? bhdr_k : nt_cap;
     qmxy_parallel_run(nt, bhdr_q256_scan, &ctx);
     int bi = ctx.bid[0]; float bv = ctx.bv[0], bv2 = ctx.bv2[0];
     for (int t = 1; t < nt; t++) {
@@ -2829,6 +2831,17 @@ int main(int argc, char **argv) {
     if (moe_top_k != 8 || cache_tail_min > 0) {
         printf("ROUTING: moe_top_k=%d cache_tail_min=%d cache_tail_prob=%.3f (EMNLP 2026 Eq. 4 token_alpha)\n",
                moe_top_k, cache_tail_min, cache_tail_prob);
+    }
+    {
+        double avail_mib = qmxy_avail_ram_mib();
+        if (avail_mib > 0.0) {
+            printf("HOST HEADROOM: avail=%.0f MiB lru_req=%zu MiB ncpu=%d threads=%d io_threads=%d\n",
+                   avail_mib, lru_mb, qmxy_nproc(), threads, io_threads);
+            if ((double)lru_mb > avail_mib * 0.80) {
+                fprintf(stderr, "WARNING: --lru-mb %zu exceeds 80%% of available RAM/commit (%.0f MiB); risk of swap/WDDM spill.\n",
+                        lru_mb, avail_mib);
+            }
+        }
     }
 
     // Encode image BEFORE allocating 1.6 GiB LLM LRU so 441 MiB vision weights are freed at peak=441 MiB!

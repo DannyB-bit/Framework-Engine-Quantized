@@ -42,8 +42,31 @@
   static inline qmxy_fd_t qmxy_open_ro(const char *path, int nocache) {
       // FILE_FLAG_OVERLAPPED enables true concurrent NVMe pread() from multiple I/O threads on one HANDLE.
       DWORD flags = FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED;
-      (void)nocache; // Unbuffered FILE_FLAG_NO_BUFFERING requires strict sector-aligned lengths; keep safe buffered+overlapped.
+      (void)nocache; // Use qmxy_open_ro_direct() for strictly 4 KiB-aligned expert packs.
       return CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, flags, NULL);
+  }
+  static inline qmxy_fd_t qmxy_open_ro_direct(const char *path, int nocache) {
+      DWORD flags = FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED;
+      if (nocache) {
+          HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                 flags | FILE_FLAG_NO_BUFFERING, NULL);
+          if (h != INVALID_HANDLE_VALUE) return h;
+      }
+      return CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, flags, NULL);
+  }
+  static inline double qmxy_avail_ram_mib(void) {
+      MEMORYSTATUSEX ms;
+      ms.dwLength = sizeof(ms);
+      if (GlobalMemoryStatusEx(&ms)) {
+          unsigned long long avail = (ms.ullAvailPhys < ms.ullAvailPageFile) ? ms.ullAvailPhys : ms.ullAvailPageFile;
+          return (double)avail / 1048576.0;
+      }
+      return 0.0;
+  }
+  static inline void qmxy_pin_thread_core(int logical_core) {
+      if (logical_core >= 0 && logical_core < 64) {
+          SetThreadAffinityMask(GetCurrentThread(), ((DWORD_PTR)1u) << logical_core);
+      }
   }
   static inline void qmxy_close_fd(qmxy_fd_t fd) {
       if (qmxy_fd_valid(fd)) CloseHandle(fd);
@@ -164,6 +187,11 @@
   #include <sys/stat.h>
   #include <time.h>
   #include <unistd.h>
+  #ifdef __APPLE__
+    #include <mach/mach.h>
+  #elif defined(__linux__)
+    #include <sched.h>
+  #endif
   #define qmxy_strdup strdup
 
   typedef int qmxy_fd_t;
@@ -246,6 +274,45 @@
       return (n > 0) ? (int)n : 2;
   }
   static inline int qmxy_access_ro(const char *path) { return access(path, R_OK); }
+  static inline qmxy_fd_t qmxy_open_ro_direct(const char *path, int nocache) {
+      return qmxy_open_ro(path, nocache);
+  }
+  static inline double qmxy_avail_ram_mib(void) {
+  #ifdef __APPLE__
+      vm_size_t page_sz = 0;
+      mach_port_t host = mach_host_self();
+      if (host_page_size(host, &page_sz) != KERN_SUCCESS) return 0.0;
+      vm_statistics64_data_t vm;
+      mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+      if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &cnt) != KERN_SUCCESS) return 0.0;
+      uint64_t avail = ((uint64_t)vm.free_count + (uint64_t)vm.inactive_count + (uint64_t)vm.speculative_count) * (uint64_t)page_sz;
+      return (double)avail / 1048576.0;
+  #elif defined(__linux__)
+      FILE *f = fopen("/proc/meminfo", "r");
+      if (!f) return 0.0;
+      char line[256];
+      unsigned long long kb = 0;
+      while (fgets(line, sizeof(line), f)) {
+          if (sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
+      }
+      fclose(f);
+      return (double)kb / 1024.0;
+  #else
+      return 0.0;
+  #endif
+  }
+  static inline void qmxy_pin_thread_core(int logical_core) {
+  #ifdef __linux__
+      if (logical_core >= 0 && logical_core < CPU_SETSIZE) {
+          cpu_set_t set;
+          CPU_ZERO(&set);
+          CPU_SET(logical_core, &set);
+          sched_setaffinity(0, sizeof(set), &set);
+      }
+  #else
+      (void)logical_core;
+  #endif
+  }
 
   typedef pthread_t qmxy_thread_t;
   typedef pthread_mutex_t qmxy_mutex_t;
