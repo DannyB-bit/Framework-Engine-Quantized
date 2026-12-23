@@ -35,7 +35,7 @@
 
 ## FEQ v3.0 — What TheAiCollective.art Lab Uncovered & Built
 
-After auditing **1,903** `Qwen/Qwen4-35B-A3B` quantized repositories on Hugging Face alongside our own codecs, we proved that **`FEQ-NVQ2F-68`** (`2.125 bpw`, `10.70 dB` OOS, `6.13 GB/s`) is already at the lossless post-training quantization floor — and that the real remaining ceiling on 8 GiB laptops was **cold NVMe SSD tail reads** (`LRU + MOE = 65–71%` of wall time).
+After extensive independent research and profiling by **TheAiCollective.art**, we proved that **`FEQ-NVQ2F-68`** (`2.125 bpw`, `10.70 dB` OOS, `6.13 GB/s`) is already at the lossless post-training quantization floor — and that the real remaining ceiling on 8 GiB laptops was **cold NVMe SSD tail reads** (`LRU + MOE = 65–71%` of wall time).
 
 ### The 4 Pillars of FEQ v3.0
 
