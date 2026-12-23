@@ -502,6 +502,8 @@ typedef struct {
     double          p_dfly2_ms;
 } dfly2_ctx_t;
 
+#include "qmxy_dflash2.h"
+
 typedef struct {
     tmap_t dense_map, exact_map;
     uint8_t *dense_blob, *exact_blob;
@@ -589,6 +591,7 @@ typedef struct {
     float *img_embeds;
     int img_n, img_gh, img_gw, img_cursor, rope_delta;
     dfly2_ctx_t dfly2;
+    dflash2_ctx_t dflash2;
     const int *cur_pt, *cur_ph, *cur_pw;
     double p_ple, p_hc, p_lin, p_lin_in, p_lin_cv, p_lin_dn, p_lin_out, p_full, p_sh, p_rt_t, p_lru, p_moe, p_lm;
     int p_cnt;
@@ -1879,6 +1882,10 @@ static void forward_k(eng_t *e, const int *toks, int K, int want_logits, int mai
         }
         double th0 = now_s();
         hc_batch(e, e->p_hc_norm_a[l], e->p_hc_dn_a[l], e->p_hc_up_a[l], e->p_hc_inj_a[l], K, xh, mx, inj, 1);
+        if (e->dflash2.enabled) {
+            int dti = dflash2_tap_idx(l);
+            if (dti >= 0) for (int t = 0; t < K; t++) memcpy(e->dflash2.tap_buf[t] + dti * Q4_HIDDEN, mx[t], Q4_HIDDEN * sizeof(float));
+        }
         double th1 = now_s(); e->p_hc += th1 - th0;
         if (is_full_attn(l)) { full_attn_batch_impl(e, e->p_fq[l], e->p_fk[l], e->p_fv[l], e->p_fo[l], e->p_fqn[l], e->p_fkn[l], &((eng_t *)e)->kv[l], e->seq_pos, K, mx, bo); e->p_full += now_s() - th1; }
         else { lin_batch(e, l, K, mx, bo, snaps); e->p_lin += now_s() - th1; }
@@ -2588,6 +2595,9 @@ static int dfly2_draft_block(eng_t *e, int anchor_tok, const float *prev_h_pre4,
     return nd;
 }
 
+#define QMXY_DFLASH2_IMPL
+#include "qmxy_dflash2.h"
+
 static int ngram_find_draft(const int *hist, int n_hist, int max_d, int *out_draft) {
     if (n_hist < 4 || max_d <= 0) return 0;
     for (int ng = 8; ng >= 3; ng--) {
@@ -3000,6 +3010,12 @@ static void reset_turn_state_keep_prefix(eng_t *e, const prefix_ckpt_t *c) {
         e->dfly2.draft_calls = 0;
         e->dfly2.early_stops = 0;
         e->dfly2.p_dfly2_ms = 0.0;
+    }
+    if (e->dflash2.enabled) {
+        e->dflash2.kv_len = 0;
+        e->dflash2.draft_calls = 0;
+        e->dflash2.early_stops = 0;
+        e->dflash2.p_dflash2_ms = 0.0;
     }
 }
 
@@ -3651,6 +3667,7 @@ static int lmsp_prefill_segment(eng_t *e, const int *toks, int T, size_t seq_pos
 
     QMXY_ALIGN(32) float rot_tmp[4096];
     const float inv_sq128 = 1.0f / sqrtf(128.0f);
+    float *df2_taps = e->dflash2.enabled ? (float *)malloc((size_t)T * 5 * Q4_HIDDEN * sizeof(float)) : NULL;
 
     for (int l = 0; l < Q4_NUM_LAYERS; l++) {
         if (l == 1) {
@@ -3665,6 +3682,10 @@ static int lmsp_prefill_segment(eng_t *e, const int *toks, int T, size_t seq_pos
         double th0 = now_s();
         lmsp_hc_all(e, e->p_hc_norm_a[l], e->p_hc_dn_a[l], e->p_hc_up_a[l], e->p_hc_inj_a[l],
                     T, xh, mx_f, inj_m, xn_f, up_f, low_f, gq_flat, gsc_flat, gsum_flat, gemm_nt);
+        if (df2_taps) {
+            int dti = dflash2_tap_idx(l);
+            if (dti >= 0) for (int t = 0; t < T; t++) memcpy(df2_taps + (size_t)t * (5 * Q4_HIDDEN) + dti * Q4_HIDDEN, mx_f[t], Q4_HIDDEN * sizeof(float));
+        }
         double th1 = now_s(); e->p_hc += th1 - th0; d_hc += th1 - th0;
 
         // 2. Full or Linear Attention across ALL T tokens (1x dense weight read per layer!)
@@ -3947,6 +3968,10 @@ static int lmsp_prefill_segment(eng_t *e, const int *toks, int T, size_t seq_pos
         }
     }
 
+    if (df2_taps) {
+        dflash2_append_ctx(&e->dflash2, df2_taps, T, seq_pos0, e->num_threads);
+        free(df2_taps);
+    }
     e->seq_pos = seq_pos0 + (size_t)T;
     if (out_last_h) memcpy(out_last_h, xh[T - 1], Q4_HC_DIM * sizeof(float));
 
@@ -4014,6 +4039,9 @@ int main(int argc, char **argv) {
     const char *dfly2_path = NULL;
     int dfly2_gamma = 7, dfly2_draft_vocab = 0, dfly2_bhdr_k = 0, dfly2_disable_mtp = 0;
     float dfly2_p_stop = 0.0f, dfly2_p_cum = 0.0f;
+    const char *dflash2_path = NULL;
+    int dflash2_gamma = 7, dflash2_bhdr_k = 24;
+    float dflash2_p_stop = 0.0f;
     size_t pfx_cache_max_mb = 512;
     float min_margin = 0.0f, mtp_p_stop = 0.0f, mtp_p_cum = 0.0f, cache_tail_prob = 0.0f, repeat_penalty = 1.0f;
     float temperature = 0.0f, top_p = 0.95f;
@@ -4069,6 +4097,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--dfly2-p-stop") && i+1<argc) dfly2_p_stop = strtof(argv[++i], NULL);
         else if (!strcmp(argv[i], "--dfly2-p-cum") && i+1<argc) dfly2_p_cum = strtof(argv[++i], NULL);
         else if (!strcmp(argv[i], "--dfly2-disable-mtp")) dfly2_disable_mtp = 1;
+        else if (!strcmp(argv[i], "--dflash2-path") && i+1<argc) dflash2_path = argv[++i];
+        else if (!strcmp(argv[i], "--dflash2-gamma") && i+1<argc) dflash2_gamma = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--dflash2-bhdr-k") && i+1<argc) dflash2_bhdr_k = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--dflash2-p-stop") && i+1<argc) dflash2_p_stop = strtof(argv[++i], NULL);
         else if (!strcmp(argv[i], "--cca-hot") && i+1<argc) cca_hot = argv[++i];
         else if (!strcmp(argv[i], "--cca-hot-k") && i+1<argc) cca_hot_k = atoi(argv[++i]);
     }
@@ -4284,6 +4316,22 @@ int main(int argc, char **argv) {
     }
     if (!eng.lru) { fprintf(stderr, "ERROR: Failed to allocate expert LRU (%zu MiB). Lower --lru-mb or close background apps.\n", lru_mb); return 6; }
     qmxy_lru_set_policy(eng.lru, eng.lru_slru);
+    char hot_exp_path[1024]; hot_exp_path[0] = '\0';
+    if (pfx_cache_dir && pfx_cache_dir[0] && !getenv("FEQ_NO_HOT_PREWARM")) {
+        snprintf(hot_exp_path, sizeof(hot_exp_path), "%s/hot_experts.bin", pfx_cache_dir);
+        /* Auto-prewarm on 16+ GiB systems (lru_mb >= 3200) or when FEQ_HOT_PREWARM=1; avoids dense-weight eviction on 8 GiB laptops. */
+        if (lru_mb >= 3200 || getenv("FEQ_HOT_PREWARM")) {
+            double tpw0 = now_s();
+            int n_pw = qmxy_lru_prewarm_hot(eng.lru, hot_exp_path, eng.io_threads);
+            if (n_pw > 0) {
+                qmxy_fd_t dummy_fd1, dummy_fd2; size_t gb=0, db=0, pb=0; int sf=0;
+                qmxy_lru_get_layer_io(eng.lru, 0, &dummy_fd1, &dummy_fd2, &gb, &db, &pb, &sf);
+                printf("HOT_PREWARM loaded=%d/%d slots (%.2f GiB) in %.2f s\n",
+                       n_pw, qmxy_lru_slot_count(eng.lru), ((double)n_pw * (double)pb) / 1073741824.0, now_s() - tpw0);
+                fflush(stdout);
+            }
+        }
+    }
 
     for (int l = 0; l < Q4_NUM_LAYERS; l++) {
         if (is_full_attn(l)) {
@@ -4299,13 +4347,21 @@ int main(int argc, char **argv) {
     eng.ple_conv = calloc(9 * Q4_HC_DIM, 4);
     if (!eng.ple_conv) { fprintf(stderr, "OOM allocating PLE conv\n"); return 18; }
     if (mtp_dir && !(dfly2_path && dfly2_disable_mtp) && mtp_load(&eng, dir_256, mtp_dir, mtp_k, bhdr_k, main_bhdr_k, mtp_top_k, min_margin) != 0) return 19;
-    if (dfly2_path && dfly2_bhdr_k > 0 && !eng.mtp.bhdr_c && mtp_dir) {
+    if (((dfly2_path && dfly2_bhdr_k > 0) || (dflash2_path && dflash2_bhdr_k > 0)) && !eng.mtp.bhdr_c && mtp_dir) {
         size_t csz = 0, osz = 0, rsz = 0;
         snprintf(p, sizeof(p), "%s/bhdr_centroids_f16.bin", mtp_dir); eng.mtp.bhdr_c = (uint16_t *)mmap_ro_file(p, &csz);
         snprintf(p, sizeof(p), "%s/bhdr_order_i32.bin", mtp_dir);     eng.mtp.bhdr_order = (int32_t *)mmap_ro_file(p, &osz);
         snprintf(p, sizeof(p), "%s/bhdr_ranges_i32.bin", mtp_dir);    eng.mtp.bhdr_ranges = (int32_t *)mmap_ro_file(p, &rsz);
     }
     if (dfly2_path && dfly2_load(&eng, dfly2_path, dfly2_gamma, dfly2_draft_vocab, dfly2_bhdr_k, dfly2_p_stop, dfly2_p_cum) != 0) return 20;
+    if (dflash2_path) {
+        if (dflash2_init(&eng.dflash2, dflash2_path, max_ctx) != 0) return 21;
+        eng.dflash2.gamma = (dflash2_gamma >= 1 && dflash2_gamma <= 7) ? dflash2_gamma : 7;
+        eng.dflash2.bhdr_k = (dflash2_bhdr_k >= 0 && dflash2_bhdr_k <= 256) ? dflash2_bhdr_k : 24;
+        eng.dflash2.p_stop = dflash2_p_stop;
+        printf("DFLASH2: enabled (FEQDFL3 5L+GroupedConv+CandidateSelector, gamma=%d, bhdr_k=%d, p_stop=%.2f)\n",
+               eng.dflash2.gamma, eng.dflash2.bhdr_k, eng.dflash2.p_stop);
+    }
     {
         double kv_mib = (eng.kv_i8 == 2)
             ? 11.0 * ((double)((max_ctx < KV_HOT) ? max_ctx : KV_HOT) * 1040.0 + (double)max_ctx * 344.0) / 1048576.0
@@ -4315,7 +4371,7 @@ int main(int argc, char **argv) {
     }
 
     static snap_t snap;
-    if ((eng.mtp.enabled && eng.mtp.mtp_k > 1) || eng.dfly2.enabled || ngram_draft) snap_alloc(&snap);
+    if ((eng.mtp.enabled && eng.mtp.mtp_k > 1) || eng.dfly2.enabled || eng.dflash2.enabled || ngram_draft) snap_alloc(&snap);
 
     static prefix_ckpt_t pfx_sys, pfx_hist;
     static char pfx_last_tail_path[1024];
@@ -4561,7 +4617,9 @@ int main(int argc, char **argv) {
             int preds[MAX_K] = {0}; float lvs[MAX_K] = {0};
             eng.cur_pt = mrope_t + i; eng.cur_ph = mrope_h + i; eng.cur_pw = mrope_w + i;
             int want_h = (eng.mtp.enabled || eng.dfly2.enabled);
+            size_t p_before = eng.seq_pos;
             forward_k(&eng, prompt + i, ch, wl ? 2 : 0, eng.mtp.enabled ? eng.mtp.main_bhdr_k : main_bhdr_k, NULL, preds, lvs, want_h ? out_h : NULL, NULL);
+            if (eng.dflash2.enabled) dflash2_append_ctx(&eng.dflash2, eng.dflash2.tap_buf[0], ch, p_before, eng.num_threads);
             eng.cur_pt = eng.cur_ph = eng.cur_pw = NULL;
             if (eng.dfly2.enabled) {
                 memcpy(eng.dfly2.prev_h, out_h[ch - 1], Q4_HC_DIM * sizeof(float));
@@ -4621,6 +4679,7 @@ int main(int argc, char **argv) {
         eng.p_ple=eng.p_hc=eng.p_lin=eng.p_lin_in=eng.p_lin_cv=eng.p_lin_dn=eng.p_lin_out=eng.p_full=eng.p_sh=eng.p_rt_t=eng.p_lru=eng.p_moe=eng.p_lm=0;
         eng.p_cnt=0; eng.mtp.p_mtp_ms=0; eng.mtp.draft_calls=0; eng.mtp.early_stops=0;
         eng.dfly2.p_dfly2_ms=0; eng.dfly2.draft_calls=0; eng.dfly2.early_stops=0;
+        eng.dflash2.p_dflash2_ms=0; eng.dflash2.draft_calls=0; eng.dflash2.early_stops=0;
         static int tok_hist[4096]; int n_hist = 0;
         // Populate extra draft tokens: always include EOS + any rare prompt tokens >= draft_vocab!
         eng.draft_extra[0] = 248044; eng.draft_extra[1] = 248046; eng.draft_extra_n = 2;
@@ -4639,7 +4698,7 @@ int main(int argc, char **argv) {
         float ema_acc = 0.65f; int rej_streak = 0, skip_cd = 0;
         while (emitted < gen_n && eng.seq_pos < max_ctx) {
             if (next_tok == 248044 || next_tok == 248046) break;
-            if ((!eng.mtp.enabled || eng.mtp.mtp_k <= 1) && !eng.dfly2.enabled && !ngram_draft) {
+            if ((!eng.mtp.enabled || eng.mtp.mtp_k <= 1) && !eng.dfly2.enabled && !eng.dflash2.enabled && !ngram_draft) {
                 int pr[MAX_K]; float lv[MAX_K];
                 forward_k(&eng, &next_tok, 1, 1, main_bhdr_k, NULL, pr, lv, NULL, NULL);
                 next_tok = pr[0]; eng.p_cnt++; emitted++;
@@ -4648,7 +4707,7 @@ int main(int argc, char **argv) {
                 if (live_stats) emit_live_stats(&eng, emitted, td0, h0, ms0, br0);
                 printf(",%d", next_tok); fflush(stdout);
             } else {
-                int cap_k = eng.dfly2.enabled ? (eng.dfly2.gamma + 1) : ((eng.mtp.enabled && eng.mtp.mtp_k > 1) ? eng.mtp.mtp_k : 5);
+                int cap_k = eng.dflash2.enabled ? (eng.dflash2.gamma + 1) : (eng.dfly2.enabled ? (eng.dfly2.gamma + 1) : ((eng.mtp.enabled && eng.mtp.mtp_k > 1) ? eng.mtp.mtp_k : 5));
                 int max_d = cap_k - 1;
                 if (emitted + 1 + max_d > gen_n) max_d = gen_n - emitted - 1;
                 if ((int)(max_ctx - eng.seq_pos) - 1 < max_d) max_d = (int)(max_ctx - eng.seq_pos) - 1;
@@ -4662,7 +4721,13 @@ int main(int argc, char **argv) {
                         nd = n_ng; used_ng = 1; ng_steps++;
                     }
                 }
-                if (!used_ng && max_d > 0 && eng.dfly2.enabled) {
+                if (!used_ng && max_d > 0 && eng.dflash2.enabled) {
+                    int dbuf[DFLASH2_BS];
+                    int n_df = dflash2_draft_block(&eng, next_tok, eng.seq_pos, max_d, dbuf);
+                    for (int d = 0; d < n_df; d++) vtoks[d + 1] = dbuf[d];
+                    nd = n_df;
+                    has_draft_q = 0;
+                } else if (!used_ng && max_d > 0 && eng.dfly2.enabled) {
                     int dbuf[DFLY2_BS];
                     int n_df = dfly2_draft_block(&eng, next_tok, eng.dfly2.prev_h, eng.seq_pos, max_d, dbuf, NULL);
                     for (int d = 0; d < n_df; d++) vtoks[d + 1] = dbuf[d];
@@ -4734,6 +4799,11 @@ int main(int argc, char **argv) {
                         else { snap_restore(&eng, &snap, j); break; }
                     }
                 }
+                if (eng.dflash2.enabled) {
+                    int n_ctx_acc = step_acc + 1;
+                    if (n_ctx_acc > nd + 1) n_ctx_acc = nd + 1;
+                    dflash2_append_ctx(&eng.dflash2, eng.dflash2.tap_buf[0], n_ctx_acc, base_pos_before, eng.num_threads);
+                }
                 if (adaptive_mtp && !used_ng && nd > 0) {
                     float r = (float)step_acc / (float)nd;
                     ema_acc = 0.70f * ema_acc + 0.30f * r;
@@ -4746,7 +4816,13 @@ int main(int argc, char **argv) {
         }
         double td_dt = now_s() - td0;
         printf("\n");
-        if (eng.dfly2.enabled) {
+        if (eng.dflash2.enabled) {
+            printf("DFLASH2 STATS: gamma=%d bhdr_k=%d p_stop=%.2f steps=%d drafted=%d accepted=%d (%.1f%%) avg_toks/step=%.2f early_stops=%llu | avg_dflash2=%.2f ms (%llu calls) | ngram=%d/%d\n",
+                   eng.dflash2.gamma, eng.dflash2.bhdr_k, eng.dflash2.p_stop, s_steps, s_draft, s_acc,
+                   s_draft ? 100.0 * s_acc / s_draft : 0.0, s_steps ? (double)(emitted - 1) / s_steps : 0.0,
+                   (unsigned long long)eng.dflash2.early_stops, eng.dflash2.draft_calls ? eng.dflash2.p_dflash2_ms / eng.dflash2.draft_calls : 0.0,
+                   (unsigned long long)eng.dflash2.draft_calls, ng_acc, ng_steps);
+        } else if (eng.dfly2.enabled) {
             printf("DFLY2 STATS: gamma=%d dv=%d steps=%d drafted=%d accepted=%d (%.1f%%) avg_toks/step=%.2f early_stops=%llu | avg_dfly2=%.2f ms (%llu calls) | ngram=%d/%d\n",
                    eng.dfly2.gamma, eng.dfly2.draft_vocab, s_steps, s_draft, s_acc,
                    s_draft ? 100.0 * s_acc / s_draft : 0.0, s_steps ? (double)(emitted - 1) / s_steps : 0.0,
@@ -4784,6 +4860,7 @@ int main(int argc, char **argv) {
                    100.0*(double)eng.canp_tail_skipped/(double)(eng.canp_tail_kept + eng.canp_tail_skipped));
         }
         printf("[RSS] after_gen: maxrss = %.1f MiB\n", qmxy_maxrss_mib());
+        if (hot_exp_path[0]) qmxy_lru_save_hot_freq(eng.lru, hot_exp_path);
         if (serve_stdio) {
             printf("FEQ_TURN_END\n");
             fflush(stdout);

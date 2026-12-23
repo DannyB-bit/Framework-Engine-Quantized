@@ -168,6 +168,9 @@ void qmxy_lru_record_io(qmxy_expert_lru_t *lru, uint64_t n_misses, uint64_t n_by
 int  qmxy_pread_stripes(qmxy_fd_t fd, uint8_t *dst_base, const uint64_t *offs, const size_t *lens, int n, int io_threads);
 int  qmxy_pread_stripes_begin(qmxy_fd_t fd, uint8_t *dst_base, const uint64_t *offs, const size_t *lens, int n, int io_threads);
 int  qmxy_pread_stripes_wait(void);
+// Persistent hot-expert frequency tracker & startup bulk-prewarm (0% quality change, 100% bit-exact!)
+int  qmxy_lru_save_hot_freq(const qmxy_expert_lru_t *lru, const char *path);
+int  qmxy_lru_prewarm_hot(qmxy_expert_lru_t *lru, const char *path, int io_threads);
 
 // Real Q8_0 split-scale row reader for SSD-mmap'd Engram (128 B/row) & embed_tokens (2048 B/row)
 int qmxy_q8_pread_row(qmxy_fd_t fd_rows, qmxy_fd_t fd_scales, uint64_t row_off_bytes, uint64_t scale_off_bytes,

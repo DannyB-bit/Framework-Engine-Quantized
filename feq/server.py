@@ -132,7 +132,7 @@ def _make_handler(model: "Model", model_name: str):
             elif "think" in req:
                 think = bool(req["think"])
             mode_ovr = req.get("mode") if req.get("mode") in ("auto", "exact", "turbo", "canp") else None
-            temperature = float(req["temperature"]) if req.get("temperature") is not None else 0.6
+            temperature = float(req["temperature"]) if req.get("temperature") is not None else 0.35
             top_p = float(req["top_p"]) if req.get("top_p") is not None else 0.9
             top_k = int(req["top_k"]) if req.get("top_k") is not None else 20
             repeat_penalty = float(req["repeat_penalty"]) if req.get("repeat_penalty") is not None else (1.06 if temperature > 0.0 else 1.0)
