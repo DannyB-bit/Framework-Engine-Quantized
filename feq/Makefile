@@ -80,7 +80,7 @@ else
 endif
 
 CORE_SRCS := qmxy_kernels.c qmxy_ops.c qmxy_vision.c
-HDRS := qmxy_platform.h qmxy_kernels.h qmxy_ops.h qmxy_vision.h qmxy_f16_compat.h qmxy_gpu.h qmxy_gpu_compat.h qmxy_kernels_portable.c
+HDRS := qmxy_platform.h qmxy_kernels.h qmxy_ops.h qmxy_vision.h qmxy_f16_compat.h qmxy_gpu.h qmxy_gpu_compat.h qmxy_kernels_portable.c qmxy_dflash2.h
 TARGETS := qmxy_qwen4_256$(EXE) qmxy_tune$(EXE)
 
 .PHONY: all clean info

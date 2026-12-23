@@ -3071,7 +3071,7 @@ int qmxy_lru_prewarm_hot(qmxy_expert_lru_t *lru, const char *path, int io_thread
     if (n_nz == 0) { free(items); return 0; }
     qsort(items, (size_t)n_nz, sizeof(hot_exp_item_t), cmp_hot_exp_desc);
     /* Cap startup prewarm at 40% of LRU slots (override via FEQ_HOT_PREWARM_PCT) so mmap'd dense weights stay 100% resident on 8 GiB laptops! */
-    int pct = 40;
+    int pct = (lru->n_slots >= 10240) ? 100 : ((lru->n_slots >= 4096) ? 85 : 40);
     const char *env_pct = getenv("FEQ_HOT_PREWARM_PCT");
     if (env_pct && atoi(env_pct) > 0 && atoi(env_pct) <= 100) pct = atoi(env_pct);
     int slot_cap = (lru->n_slots * pct) / 100;
