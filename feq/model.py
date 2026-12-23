@@ -429,7 +429,24 @@ class Model:
             cmd += ["--cache-tail-min", str(tail_min)]
             if self.cache_tail_prob > 0.0:
                 cmd += ["--cache-tail-prob", str(self.cache_tail_prob)]
-        if self.mtp_k and self.mtp_k > 1:
+        dfly2_path = Path(self.weights_dir) / "dfly2_r2_feq.bin"
+        use_dfly2 = (
+            self.mtp_k and self.mtp_k > 1
+            and dfly2_path.is_file()
+            and os.environ.get("FEQ_DRAFTER", "auto").lower() != "mtp"
+        )
+        if use_dfly2:
+            cmd += [
+                "--mtp-dir", str(self.paths["mtp"]),
+                "--dfly2-path", str(dfly2_path),
+                "--dfly2-disable-mtp",
+                "--dfly2-gamma", str(min(7, max(1, self.mtp_k - 1))),
+                "--dfly2-bhdr-k", "24",
+                "--dfly2-p-stop", "0.68",
+                "--draft-vocab", str(self.draft_vocab),
+                "--ngram-draft",
+            ]
+        elif self.mtp_k and self.mtp_k > 1:
             cmd += ["--mtp-dir", str(self.paths["mtp"]), "--mtp-k", str(self.mtp_k)]
             if self.adaptive:
                 cmd += [
