@@ -557,3 +557,212 @@ void qmxy_deltanet_layer_mt(qmxy_ssm_i16_t *st_i16, float *st_f32, int use_i16,
     dn_layer_ctx_t ctx = { st_i16, st_f32, use_i16, q_norm16, k_norm16, v32, a32, b32, A_log32, dt_bias32, z4096, nw128, dn_out4096 };
     qmxy_parallel_run(num_threads, dn_head_slice_fn, &ctx);
 }
+
+typedef struct {
+    qmxy_ssm_i16_t *st_i16;
+    int T;
+    const float *q_all, *k_all, *v_all, *a_all, *b_all;
+    const float *A_log32, *dt_bias32, *z_all, *nw128;
+    float *out_all;
+    int rel_sys;  int16_t *sys_data;  float *sys_sc;
+    int rel_hist; int16_t *hist_data; float *hist_sc;
+    int exact_i16_step;
+} dn_seq_ctx_t;
+
+static inline void dn_pack_i16_buf(const float *buf, int16_t *sd, float *sc_out) {
+    float amax = 0.0f;
+#ifdef QMXY_OPS_AVX2
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    __m256 vamax = _mm256_setzero_ps();
+    for (size_t i = 0; i < 16384; i += 8) vamax = _mm256_max_ps(vamax, _mm256_and_ps(_mm256_load_ps(buf + i), abs_mask));
+    float ta[8]; _mm256_storeu_ps(ta, vamax);
+    amax = ta[0]; for (int j = 1; j < 8; j++) if (ta[j] > amax) amax = ta[j];
+    float nsc = (amax > 1e-12f) ? (amax / 32767.0f) : 1.0f;
+    __m256 vinv = _mm256_set1_ps(1.0f / nsc);
+    for (size_t i = 0; i < 16384; i += 8) {
+        __m256i qi = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_load_ps(buf + i), vinv));
+        _mm_storeu_si128((__m128i *)(sd + i), _mm_packs_epi32(_mm256_castsi256_si128(qi), _mm256_extracti128_si256(qi, 1)));
+    }
+#else
+    for (size_t i = 0; i < 16384; i++) { float a = fabsf(buf[i]); if (a > amax) amax = a; }
+    float nsc = (amax > 1e-12f) ? (amax / 32767.0f) : 1.0f;
+    float inv = 1.0f / nsc;
+    for (size_t i = 0; i < 16384; i++) {
+        int qi = (int)lrintf(buf[i] * inv);
+        if (qi < -32767) qi = -32767; else if (qi > 32767) qi = 32767;
+        sd[i] = (int16_t)qi;
+    }
+#endif
+    *sc_out = nsc;
+}
+
+static void dn_seq_slice_fn(int tid, int nt, void *vctx) {
+    dn_seq_ctx_t *c = (dn_seq_ctx_t *)vctx;
+    int per = (32 + nt - 1) / nt;
+    int h0 = tid * per, h1 = h0 + per;
+    if (h1 > 32) h1 = 32;
+    QMXY_ALIGN(32) float buf[128 * 128];
+#ifdef QMXY_OPS_AVX2
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+#endif
+    for (int vh = h0; vh < h1; vh++) {
+        int kh = vh / 2;
+        int16_t *sd = c->st_i16->data + (size_t)vh * 16384;
+        float sc = c->st_i16->head_sc[vh];
+        float a_log_e = expf(c->A_log32[vh]);
+        float dt_b = c->dt_bias32[vh];
+        if (!c->exact_i16_step) {
+#ifdef QMXY_OPS_AVX2
+            __m256 vsc = _mm256_set1_ps(sc);
+            for (size_t i = 0; i < 16384; i += 8) {
+                _mm256_store_ps(buf + i, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(sd + i)))), vsc));
+            }
+#else
+            for (size_t i = 0; i < 16384; i++) buf[i] = (float)sd[i] * sc;
+#endif
+        }
+        for (int t = 0; t < c->T; t++) {
+            float beta = qmxy_sigmoid(c->b_all[(size_t)t * 32 + vh]);
+            float g = -a_log_e * qmxy_softplus(c->a_all[(size_t)t * 32 + vh] + dt_b);
+            float decay = expf(g);
+            const float *qv = c->q_all + (size_t)t * 2048 + kh * 128;
+            const float *kv = c->k_all + (size_t)t * 2048 + kh * 128;
+            const float *vv = c->v_all + (size_t)t * 4096 + vh * 128;
+            QMXY_ALIGN(32) float pred[128], delta[128], vo[128];
+            memset(pred, 0, sizeof(pred));
+            memset(vo, 0, sizeof(vo));
+            if (c->exact_i16_step) {
+                float sc_g = sc * decay;
+#ifdef QMXY_OPS_AVX2
+                __m256 vsc_g = _mm256_set1_ps(sc_g);
+                for (int i = 0; i < 128; i++) {
+                    float *row = buf + i * 128;
+                    const int16_t *srow = sd + i * 128;
+                    __m256 vki = _mm256_set1_ps(kv[i]);
+                    for (int j = 0; j < 128; j += 8) {
+                        __m256 s = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(srow + j)))), vsc_g);
+                        _mm256_store_ps(row + j, s);
+                        _mm256_store_ps(pred + j, _mm256_fmadd_ps(s, vki, _mm256_load_ps(pred + j)));
+                    }
+                }
+#else
+                for (int i = 0; i < 128; i++) {
+                    float *row = buf + i * 128, ki = kv[i];
+                    const int16_t *srow = sd + i * 128;
+                    for (int j = 0; j < 128; j++) { float s = (float)srow[j] * sc_g; row[j] = s; pred[j] += s * ki; }
+                }
+#endif
+                for (int j = 0; j < 128; j++) delta[j] = beta * (vv[j] - pred[j]);
+#ifdef QMXY_OPS_AVX2
+                __m256 vamax = _mm256_setzero_ps();
+                for (int i = 0; i < 128; i++) {
+                    float *row = buf + i * 128;
+                    __m256 vki = _mm256_set1_ps(kv[i]);
+                    __m256 vqi = _mm256_set1_ps(qv[i]);
+                    for (int j = 0; j < 128; j += 8) {
+                        __m256 s = _mm256_fmadd_ps(vki, _mm256_load_ps(delta + j), _mm256_load_ps(row + j));
+                        _mm256_store_ps(row + j, s);
+                        vamax = _mm256_max_ps(vamax, _mm256_and_ps(s, abs_mask));
+                        _mm256_store_ps(vo + j, _mm256_fmadd_ps(s, vqi, _mm256_load_ps(vo + j)));
+                    }
+                }
+                float ta[8]; _mm256_storeu_ps(ta, vamax);
+                float amax = ta[0]; for (int j = 1; j < 8; j++) if (ta[j] > amax) amax = ta[j];
+                float nsc = (amax > 1e-12f) ? (amax / 32767.0f) : 1.0f;
+                __m256 vinv = _mm256_set1_ps(1.0f / nsc);
+                for (size_t i = 0; i < 16384; i += 8) {
+                    __m256i qi = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_load_ps(buf + i), vinv));
+                    _mm_storeu_si128((__m128i *)(sd + i), _mm_packs_epi32(_mm256_castsi256_si128(qi), _mm256_extracti128_si256(qi, 1)));
+                }
+                sc = nsc;
+#else
+                float amax = 0.0f;
+                for (int i = 0; i < 128; i++) {
+                    float *row = buf + i * 128, ki = kv[i], qi = qv[i];
+                    for (int j = 0; j < 128; j++) {
+                        float s = row[j] + ki * delta[j]; row[j] = s;
+                        float a = fabsf(s); if (a > amax) amax = a;
+                        vo[j] += s * qi;
+                    }
+                }
+                float nsc = (amax > 1e-12f) ? (amax / 32767.0f) : 1.0f;
+                float inv = 1.0f / nsc;
+                for (size_t i = 0; i < 16384; i++) {
+                    int qi = (int)lrintf(buf[i] * inv);
+                    if (qi < -32767) qi = -32767; else if (qi > 32767) qi = 32767;
+                    sd[i] = (int16_t)qi;
+                }
+                sc = nsc;
+#endif
+                if (t + 1 == c->rel_sys && c->sys_data && c->sys_sc) {
+                    memcpy(c->sys_data + (size_t)vh * 16384, sd, 16384 * sizeof(int16_t));
+                    c->sys_sc[vh] = sc;
+                }
+                if (t + 1 == c->rel_hist && c->hist_data && c->hist_sc) {
+                    memcpy(c->hist_data + (size_t)vh * 16384, sd, 16384 * sizeof(int16_t));
+                    c->hist_sc[vh] = sc;
+                }
+            } else {
+#ifdef QMXY_OPS_AVX2
+                __m256 vd = _mm256_set1_ps(decay);
+                for (int i = 0; i < 128; i++) {
+                    float *row = buf + i * 128;
+                    __m256 vki = _mm256_set1_ps(kv[i]);
+                    for (int j = 0; j < 128; j += 8) {
+                        __m256 s = _mm256_mul_ps(_mm256_load_ps(row + j), vd);
+                        _mm256_store_ps(row + j, s);
+                        _mm256_store_ps(pred + j, _mm256_fmadd_ps(s, vki, _mm256_load_ps(pred + j)));
+                    }
+                }
+                for (int j = 0; j < 128; j++) delta[j] = beta * (vv[j] - pred[j]);
+                for (int i = 0; i < 128; i++) {
+                    float *row = buf + i * 128;
+                    __m256 vki = _mm256_set1_ps(kv[i]);
+                    __m256 vqi = _mm256_set1_ps(qv[i]);
+                    for (int j = 0; j < 128; j += 8) {
+                        __m256 s = _mm256_fmadd_ps(vki, _mm256_load_ps(delta + j), _mm256_load_ps(row + j));
+                        _mm256_store_ps(row + j, s);
+                        _mm256_store_ps(vo + j, _mm256_fmadd_ps(s, vqi, _mm256_load_ps(vo + j)));
+                    }
+                }
+#else
+                for (int i = 0; i < 128; i++) {
+                    float *row = buf + i * 128, ki = kv[i];
+                    for (int j = 0; j < 128; j++) { float s = row[j] * decay; row[j] = s; pred[j] += s * ki; }
+                }
+                for (int j = 0; j < 128; j++) delta[j] = beta * (vv[j] - pred[j]);
+                for (int i = 0; i < 128; i++) {
+                    float *row = buf + i * 128, ki = kv[i], qi = qv[i];
+                    for (int j = 0; j < 128; j++) { float s = row[j] + ki * delta[j]; row[j] = s; vo[j] += s * qi; }
+                }
+#endif
+                if (t + 1 == c->rel_sys && c->sys_data && c->sys_sc) {
+                    dn_pack_i16_buf(buf, c->sys_data + (size_t)vh * 16384, &c->sys_sc[vh]);
+                }
+                if (t + 1 == c->rel_hist && c->hist_data && c->hist_sc) {
+                    dn_pack_i16_buf(buf, c->hist_data + (size_t)vh * 16384, &c->hist_sc[vh]);
+                }
+            }
+            qmxy_rmsnorm_gated(vo, c->z_all + (size_t)t * 4096 + vh * 128, c->nw128,
+                               c->out_all + (size_t)t * 4096 + vh * 128, 128, Q4_RMS_EPS, 1);
+        }
+        if (!c->exact_i16_step) {
+            dn_pack_i16_buf(buf, sd, &sc);
+        }
+        c->st_i16->head_sc[vh] = sc;
+    }
+}
+
+void qmxy_deltanet_seq_mt(qmxy_ssm_i16_t *st_i16, int T,
+                          const float *q_all, const float *k_all, const float *v_all,
+                          const float *a_all, const float *b_all,
+                          const float *A_log32, const float *dt_bias32,
+                          const float *z_all, const float *nw128, float *out_all,
+                          int rel_sys, int16_t *sys_data, float *sys_sc,
+                          int rel_hist, int16_t *hist_data, float *hist_sc,
+                          int exact_i16_step, int num_threads) {
+    if (T < 1) return;
+    dn_seq_ctx_t ctx = { st_i16, T, q_all, k_all, v_all, a_all, b_all, A_log32, dt_bias32, z_all, nw128, out_all,
+                         rel_sys, sys_data, sys_sc, rel_hist, hist_data, hist_sc, exact_i16_step };
+    qmxy_parallel_run(num_threads, dn_seq_slice_fn, &ctx);
+}

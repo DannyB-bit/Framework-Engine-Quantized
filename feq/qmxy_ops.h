@@ -83,6 +83,15 @@ void qmxy_deltanet_layer_mt(qmxy_ssm_i16_t *st_i16, float *st_f32, int use_i16,
                             const float *q_norm16, const float *k_norm16, const float *v32,
                             const float *a32, const float *b32, const float *A_log32, const float *dt_bias32,
                             const float *z4096, const float *nw128, float *dn_out4096, int num_threads);
+// Multi-token L2-hot DeltaNet prefill: runs ALL T tokens in ONE barrier-free parallel pass across 32 heads!
+void qmxy_deltanet_seq_mt(qmxy_ssm_i16_t *st_i16, int T,
+                          const float *q_all, const float *k_all, const float *v_all,
+                          const float *a_all, const float *b_all,
+                          const float *A_log32, const float *dt_bias32,
+                          const float *z_all, const float *nw128, float *out_all,
+                          int rel_sys, int16_t *sys_data, float *sys_sc,
+                          int rel_hist, int16_t *hist_data, float *hist_sc,
+                          int exact_i16_step, int num_threads);
 
 #ifdef __cplusplus
 }

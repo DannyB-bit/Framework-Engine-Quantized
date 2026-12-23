@@ -2744,6 +2744,966 @@ static void reset_turn_state(eng_t *e) {
     }
 }
 
+/* ============================================================================
+ * FEQ v4.2: Layer-Major Streaming Prefill (LMSP)
+ * Processes all T tokens (<= 512/segment) through each layer l=0..39 ONCE:
+ *  - Hard NVMe I/O ceiling <= 1x model (vs 2x-4x re-reads in ch=8 token-major)
+ *  - Coalesced ascending-LBA range pread() stripes (<= 4 MiB, 4 KiB-aligned)
+ *  - CSR group-by-expert MoE batching (nu<=8) + deterministic fixed-rank reduce
+ *  - Zero-extra-I/O decode-LRU warming from the reusable layer slab
+ *  - Single-pass FEQGLYP2 sys_split / hist_split checkpoint capture
+ *  - 100.000% bit-exact parity with ch=8 token-major prefill
+ * ============================================================================ */
+typedef struct {
+    int n_active;
+    int active_eids[256];
+    uint8_t exp_mode[256];
+    const uint8_t *gu[256], *dn[256];
+    const int *csr_off;
+    const int *csr_tok;
+    const uint8_t *csr_rk;
+    const float *csr_tw;
+    int8_t (*rxq)[Q4_HIDDEN];
+    float (*rxsc)[8];
+    int32_t (*rxsum)[8];
+    float (*exp_rot)[Q4_HIDDEN];
+    float (*slot_out)[8][Q4_HIDDEN];
+} lmsp_moe_ctx_t;
+
+static void lmsp_moe_worker(int tid, int nt, void *v) {
+    lmsp_moe_ctx_t *c = (lmsp_moe_ctx_t *)v;
+    QMXY_ALIGN(32) float gu_o[MAX_K][1024];
+    QMXY_ALIGN(32) float er_k[MAX_K][512];
+    QMXY_ALIGN(32) float dno[MAX_K][Q4_HIDDEN];
+    QMXY_ALIGN(32) int8_t dxq[MAX_K][512];
+    QMXY_ALIGN(32) float d_xsc_t8[2 * 8];
+    QMXY_ALIGN(32) int32_t d_xsum_t8[2 * 8];
+    QMXY_ALIGN(32) float g_xsc_t8[8 * 8];
+    QMXY_ALIGN(32) int32_t g_xsum_t8[8 * 8];
+    const int8_t *g_xqk[MAX_K], *d_xqk[MAX_K];
+    const float *g_xrk[MAX_K], *d_xrk[MAX_K];
+    float *gu_p[MAX_K], *dn_p[MAX_K];
+
+    for (int ai = tid; ai < c->n_active; ai += nt) {
+        int eid = c->active_eids[ai];
+        uint8_t em = c->exp_mode[eid];
+        int st = c->csr_off[eid], en = c->csr_off[eid + 1];
+        for (int p = st; p < en; p += MAX_K) {
+            int nu = (en - p > MAX_K) ? MAX_K : (en - p);
+            for (int m = 0; m < nu; m++) {
+                int t = c->csr_tok[p + m];
+                g_xqk[m] = c->rxq[t];
+                g_xrk[m] = c->exp_rot ? c->exp_rot[t] : NULL;
+                gu_p[m] = gu_o[m];
+                dn_p[m] = dno[m];
+                for (int b = 0; b < 8; b++) {
+                    g_xsc_t8[b * 8 + m] = c->rxsc[t][b];
+                    g_xsum_t8[b * 8 + m] = c->rxsum[t][b];
+                }
+            }
+            if (em == 3) {
+                qmxy_nvq2f68_batch_1t(c->gu[eid], 1024, Q4_HIDDEN, nu, g_xqk, g_xsc_t8, g_xsum_t8, gu_p);
+            } else if (em == 2) {
+                qmxy_rvq92_sym10_batch_1t(c->gu[eid], 1024, Q4_HIDDEN, nu, g_xrk, gu_p);
+            } else if (em == 1) {
+                qmxy_vq4_u32_batch_1t(c->gu[eid], 1024, Q4_HIDDEN, nu, g_xqk, g_xsc_t8, g_xsum_t8, gu_p);
+            } else {
+                qmxy_q4_256_matvec_batch_1t(c->gu[eid], 1024, Q4_HIDDEN, nu, g_xqk, g_xsc_t8, g_xsum_t8, gu_p);
+            }
+            for (int m = 0; m < nu; m++) {
+                qmxy_silu_mul_vec(er_k[m], gu_o[m], gu_o[m] + 512, 512);
+                qmxy_fwht_rows_inplace(er_k[m], 512);
+                d_xrk[m] = er_k[m];
+                if (em != 2) {
+                    float xs[2]; int32_t xm[2];
+                    qmxy_quantize_x_q4_256(er_k[m], 512, dxq[m], xs, xm);
+                    d_xqk[m] = dxq[m];
+                    d_xsc_t8[m] = xs[0]; d_xsc_t8[8 + m] = xs[1];
+                    d_xsum_t8[m] = xm[0]; d_xsum_t8[8 + m] = xm[1];
+                }
+            }
+            if (em == 3) {
+                qmxy_nvq2f68_batch_1t(c->dn[eid], Q4_HIDDEN, 512, nu, d_xqk, d_xsc_t8, d_xsum_t8, dn_p);
+            } else if (em == 2) {
+                qmxy_rvq92_sym10_batch_1t(c->dn[eid], Q4_HIDDEN, 512, nu, d_xrk, dn_p);
+            } else if (em == 1) {
+                qmxy_vq4_u32_batch_1t(c->dn[eid], Q4_HIDDEN, 512, nu, d_xqk, d_xsc_t8, d_xsum_t8, dn_p);
+            } else {
+                qmxy_q4_256_matvec_batch_1t(c->dn[eid], Q4_HIDDEN, 512, nu, d_xqk, d_xsc_t8, d_xsum_t8, dn_p);
+            }
+            for (int m = 0; m < nu; m++) {
+                int t = c->csr_tok[p + m];
+                int rk = (int)c->csr_rk[p + m];
+                float rw = c->csr_tw[p + m];
+                float *dst = c->slot_out[t][rk];
+                for (int i = 0; i < Q4_HIDDEN; i++) dst[i] = rw * dno[m][i];
+            }
+        }
+    }
+}
+
+static inline int lmsp_sub_chunk(int t0, int T, int pch_max, int rel_sys, int rel_hist) {
+    int ch = (T - t0 >= pch_max) ? pch_max : (T - t0);
+    if (rel_sys > t0 && t0 + ch > rel_sys) ch = rel_sys - t0;
+    if (rel_hist > t0 && t0 + ch > rel_hist) ch = rel_hist - t0;
+    return ch;
+}
+
+typedef struct {
+    int T;
+    const uint16_t *nw;
+    float (*x_hyper)[Q4_HC_DIM];
+    float (*xn_f)[Q4_HC_DIM];
+    int8_t *gq_flat;
+    float *gsc_flat;
+    int32_t *gsum_flat;
+} lmsp_hc_pre_ctx_t;
+
+static void lmsp_hc_pre_worker(int tid, int nt, void *v) {
+    lmsp_hc_pre_ctx_t *c = (lmsp_hc_pre_ctx_t *)v;
+    QMXY_ALIGN(32) float rot_tmp[Q4_HC_DIM];
+    const size_t nb_hi = Q4_HC_DIM / 256;
+    for (int t = tid; t < c->T; t += nt) {
+        qmxy_rmsnorm_gemma_grouped_f16(c->x_hyper[t], c->nw, c->xn_f[t], Q4_HC_DIM, Q4_HIDDEN, Q4_RMS_EPS);
+        memcpy(rot_tmp, c->xn_f[t], Q4_HC_DIM * sizeof(float));
+        qmxy_fwht_rows_inplace(rot_tmp, Q4_HC_DIM);
+        qmxy_quantize_x_q4_256(rot_tmp, Q4_HC_DIM, c->gq_flat + (size_t)t * Q4_HC_DIM,
+                               c->gsc_flat + (size_t)t * nb_hi, c->gsum_flat + (size_t)t * nb_hi);
+    }
+}
+
+typedef struct {
+    int T;
+    size_t cols;
+    float *src_flat;
+    size_t src_stride;
+    int8_t *gq_flat;
+    float *gsc_flat;
+    int32_t *gsum_flat;
+} lmsp_quant_ctx_t;
+
+static void lmsp_quant_worker(int tid, int nt, void *v) {
+    lmsp_quant_ctx_t *c = (lmsp_quant_ctx_t *)v;
+    QMXY_ALIGN(32) float rot_tmp[8192];
+    const size_t nb = c->cols / 256;
+    for (int t = tid; t < c->T; t += nt) {
+        memcpy(rot_tmp, c->src_flat + (size_t)t * c->src_stride, c->cols * sizeof(float));
+        qmxy_fwht_rows_inplace(rot_tmp, c->cols);
+        qmxy_quantize_x_q4_256(rot_tmp, c->cols, c->gq_flat + (size_t)t * c->cols,
+                               c->gsc_flat + (size_t)t * nb, c->gsum_flat + (size_t)t * nb);
+    }
+}
+
+typedef struct {
+    int T;
+    float (*up_f)[Q4_HC_DIM];
+    float (*xn_f)[Q4_HC_DIM];
+    float (*mx_out)[Q4_HIDDEN];
+} lmsp_hc_mix_ctx_t;
+
+static void lmsp_hc_mix_worker(int tid, int nt, void *v) {
+    lmsp_hc_mix_ctx_t *c = (lmsp_hc_mix_ctx_t *)v;
+    for (int t = tid; t < c->T; t += nt) {
+        qmxy_hc_mix_sigmoid_f32(c->up_f[t], c->xn_f[t], c->mx_out[t], Q4_HC_COUNT, Q4_HIDDEN);
+    }
+}
+
+typedef struct { uint64_t key; int idx; } lmsp_ple_ord_t;
+static int lmsp_ple_cmp(const void *a, const void *b) {
+    uint64_t ka = ((const lmsp_ple_ord_t *)a)->key;
+    uint64_t kb = ((const lmsp_ple_ord_t *)b)->key;
+    return (ka < kb) ? -1 : ((ka > kb) ? 1 : 0);
+}
+
+static void lmsp_ple_all(eng_t *e, const int *toks, int T, float x_hyper[][Q4_HC_DIM],
+                         int rel_sys, int rel_hist, prefix_ckpt_t *pfx_sys, prefix_ckpt_t *pfx_hist,
+                         float (*all_emb)[Q4_HIDDEN], float (*all_key)[Q4_HC_DIM], float (*all_val)[Q4_HIDDEN],
+                         int gemm_nt) {
+    int max_r = T * 16;
+    int *raw_sh = (int *)malloc((size_t)max_r * sizeof(int));
+    uint32_t *raw_lr = (uint32_t *)malloc((size_t)max_r * sizeof(uint32_t));
+    int *raw_slot = (int *)malloc((size_t)max_r * sizeof(int));
+    int *raw_uidx = (int *)malloc((size_t)max_r * sizeof(int));
+    lmsp_ple_ord_t *ord = (lmsp_ple_ord_t *)malloc((size_t)max_r * sizeof(lmsp_ple_ord_t));
+    int *uniq_sh = (int *)malloc((size_t)max_r * sizeof(int));
+    uint32_t *uniq_lr = (uint32_t *)malloc((size_t)max_r * sizeof(uint32_t));
+    int8_t (*uniq_q)[128] = (int8_t (*)[128])malloc((size_t)max_r * 128);
+    uint16_t *uniq_sc = (uint16_t *)malloc((size_t)max_r * sizeof(uint16_t));
+    if (!raw_sh || !raw_lr || !raw_slot || !raw_uidx || !ord || !uniq_sh || !uniq_lr || !uniq_q || !uniq_sc) {
+        free(raw_sh); free(raw_lr); free(raw_slot); free(raw_uidx); free(ord);
+        free(uniq_sh); free(uniq_lr); free(uniq_q); free(uniq_sc);
+        for (int t0 = 0; t0 < T; ) {
+            int ch = lmsp_sub_chunk(t0, T, 8, rel_sys, rel_hist);
+            ple_forward_batch(e, toks + t0, ch, x_hyper + t0, NULL);
+            if (t0 + ch == rel_sys) { pfx_sys->ple_ctx[0] = (int)e->ple_ctx[0]; pfx_sys->ple_ctx[1] = (int)e->ple_ctx[1]; memcpy(pfx_sys->ple_conv, e->ple_conv, 9 * Q4_HC_DIM * sizeof(float)); }
+            if (t0 + ch == rel_hist) { pfx_hist->ple_ctx[0] = (int)e->ple_ctx[0]; pfx_hist->ple_ctx[1] = (int)e->ple_ctx[1]; memcpy(pfx_hist->ple_conv, e->ple_conv, 9 * Q4_HC_DIM * sizeof(float)); }
+            t0 += ch;
+        }
+        return;
+    }
+
+    int64_t ctx0 = e->ple_ctx[0], ctx1 = e->ple_ctx[1];
+    int n_raw = 0;
+    for (int t = 0; t < T; t++) {
+        int token_id = toks[t];
+        uint64_t t1 = (token_id == e->eos_id) ? (uint64_t)e->eos_id : (uint64_t)ctx1;
+        uint64_t t2 = (token_id == e->eos_id) ? (uint64_t)e->eos_id : (uint64_t)ctx0;
+        uint64_t shifted[3] = { (uint64_t)token_id, t1, t2 };
+        for (int ng = 2; ng <= 3; ng++) {
+            int st = (ng - 2) * 8;
+            uint64_t mx = shifted[0] * (uint64_t)e->ple_mult[0];
+            for (int p = 1; p < ng; p++) mx ^= (shifted[p] * (uint64_t)e->ple_mult[p]);
+            int64_t ms = (int64_t)mx;
+            for (int h = 0; h < 8; h++) {
+                int gh = st + h;
+                int64_t vs = e->ple_vsizes[gh];
+                int64_t rid = ms % vs; if (rid < 0) rid += vs;
+                int64_t gid = rid + e->ple_offsets[gh];
+                int sh = (int)(gid / 1250028);
+                uint32_t lr = (uint32_t)(gid % 1250028);
+                if (ple_cache_lookup(e, sh, lr, all_emb[t] + gh * 128)) {
+                    e->eng_cache_hits++;
+                } else {
+                    raw_sh[n_raw] = sh;
+                    raw_lr[n_raw] = lr;
+                    raw_slot[n_raw] = t * 16 + gh;
+                    ord[n_raw].key = ((uint64_t)(e->eng_part[sh] ? 1u : 0u) << 56) | (e->eng_q_off[sh] + (uint64_t)lr * 128ULL);
+                    ord[n_raw].idx = n_raw;
+                    n_raw++;
+                    e->eng_cache_misses++;
+                }
+            }
+        }
+        if (token_id == e->eos_id) { ctx0 = e->eos_id; ctx1 = e->eos_id; }
+        else { ctx0 = ctx1; ctx1 = token_id; }
+    }
+
+    if (n_raw > 0) {
+        qsort(ord, (size_t)n_raw, sizeof(lmsp_ple_ord_t), lmsp_ple_cmp);
+        int nu = 0;
+        for (int k = 0; k < n_raw; k++) {
+            int i = ord[k].idx;
+            int sh = raw_sh[i];
+            uint32_t lr = raw_lr[i];
+            if (nu > 0 && sh == uniq_sh[nu - 1] && lr == uniq_lr[nu - 1]) {
+                raw_uidx[i] = nu - 1;
+            } else {
+                uniq_sh[nu] = sh;
+                uniq_lr[nu] = lr;
+                raw_uidx[i] = nu;
+                nu++;
+            }
+        }
+        e->eng_dedup_saved += (uint64_t)(n_raw - nu);
+        qmxy_q8_raw_req_t reqs[128];
+        int io_nt = (e->io_threads < 16) ? e->io_threads : 16;
+        for (int off = 0; off < nu; off += 128) {
+            int ch = (nu - off > 128) ? 128 : (nu - off);
+            for (int m = 0; m < ch; m++) {
+                int u = off + m, sh = uniq_sh[u];
+                reqs[m] = (qmxy_q8_raw_req_t){
+                    e->eng_part[sh] ? e->fd_eng_b_q : e->fd_eng_a_q,
+                    e->eng_part[sh] ? e->fd_eng_b_s : e->fd_eng_a_s,
+                    e->eng_q_off[sh], e->eng_s_off[sh], (size_t)uniq_lr[u],
+                    uniq_q[u], &uniq_sc[u]
+                };
+            }
+            if (qmxy_q8_pread_batch128_raw_begin(reqs, ch, io_nt) != 0) exit(15);
+            if (qmxy_q8_pread_batch128_raw_wait() != 0) exit(15);
+        }
+        for (int u = 0; u < nu; u++) ple_cache_insert(e, uniq_sh[u], uniq_lr[u], uniq_q[u], uniq_sc[u]);
+        for (int i = 0; i < n_raw; i++) {
+            int u = raw_uidx[i], sl = raw_slot[i];
+            ple_dequant_q8(uniq_q[u], uniq_sc[u], all_emb[sl / 16] + (sl % 16) * 128);
+        }
+    }
+
+    free(raw_sh); free(raw_lr); free(raw_slot); free(raw_uidx); free(ord);
+    free(uniq_sh); free(uniq_lr); free(uniq_q); free(uniq_sc);
+
+    qmxy_f16_gemm_mt(get_e16(e, "model.language_model.layers.1.ple.key_proj.weight"),
+                     Q4_HC_DIM, Q4_HIDDEN, T, all_emb[0], Q4_HIDDEN, all_key[0], Q4_HC_DIM, gemm_nt);
+    qmxy_f16_gemm_mt(get_e16(e, "model.language_model.layers.1.ple.value_proj.weight"),
+                     Q4_HIDDEN, Q4_HIDDEN, T, all_emb[0], Q4_HIDDEN, all_val[0], Q4_HIDDEN, gemm_nt);
+
+    const uint16_t *nk_w = get_e16(e, "model.language_model.layers.1.ple.norm_key.weight");
+    const uint16_t *nq_w = get_e16(e, "model.language_model.layers.1.ple.norm_query.weight");
+    const uint16_t *nc_w = get_e16(e, "model.language_model.layers.1.ple.norm_conv.weight");
+    const uint16_t *cv_w = get_e16(e, "model.language_model.layers.1.ple.conv1d.weight");
+    float key_n[Q4_HC_DIM], q_n[Q4_HC_DIM], gv[Q4_HC_DIM], gvn[Q4_HC_DIM], co[Q4_HC_DIM];
+    float inv_sq = 1.0f / sqrtf((float)Q4_HIDDEN);
+    for (int t = 0; t < T; t++) {
+        int token_id = toks[t];
+        if (token_id == e->eos_id) { e->ple_ctx[0] = e->eos_id; e->ple_ctx[1] = e->eos_id; }
+        else { e->ple_ctx[0] = e->ple_ctx[1]; e->ple_ctx[1] = token_id; }
+        qmxy_rmsnorm_gemma_grouped_f16(all_key[t], nk_w, key_n, Q4_HC_DIM, Q4_HIDDEN, Q4_RMS_EPS);
+        qmxy_rmsnorm_gemma_grouped_f16(x_hyper[t], nq_w, q_n, Q4_HC_DIM, Q4_HIDDEN, Q4_RMS_EPS);
+        for (int s = 0; s < Q4_HC_COUNT; s++) {
+            float g = 0.0f; for (int i = 0; i < Q4_HIDDEN; i++) g += key_n[s * Q4_HIDDEN + i] * q_n[s * Q4_HIDDEN + i];
+            g *= inv_sq; float gs = qmxy_sigmoid(((g >= 0.0f) ? 1.0f : -1.0f) * sqrtf(fmaxf(fabsf(g), 1e-6f)));
+            for (int i = 0; i < Q4_HIDDEN; i++) gv[s * Q4_HIDDEN + i] = gs * all_val[t][i];
+        }
+        qmxy_rmsnorm_gemma_grouped_f16(gv, nc_w, gvn, Q4_HC_DIM, Q4_HIDDEN, Q4_RMS_EPS);
+        qmxy_dilated_conv1d_step_f16(gvn, e->ple_conv, cv_w, co, Q4_HC_DIM, 4, 3);
+        for (int i = 0; i < Q4_HC_DIM; i++) x_hyper[t][i] += gv[i] + co[i];
+        if (t + 1 == rel_sys) {
+            pfx_sys->ple_ctx[0] = (int)e->ple_ctx[0];
+            pfx_sys->ple_ctx[1] = (int)e->ple_ctx[1];
+            memcpy(pfx_sys->ple_conv, e->ple_conv, 9 * Q4_HC_DIM * sizeof(float));
+        }
+        if (t + 1 == rel_hist) {
+            pfx_hist->ple_ctx[0] = (int)e->ple_ctx[0];
+            pfx_hist->ple_ctx[1] = (int)e->ple_ctx[1];
+            memcpy(pfx_hist->ple_conv, e->ple_conv, 9 * Q4_HC_DIM * sizeof(float));
+        }
+    }
+}
+
+static void lmsp_hc_all(const eng_t *e, const uint16_t *nw, const uint8_t *w_dn, const uint8_t *w_up,
+                        const uint8_t *w_inj, int T, float x_hyper[][Q4_HC_DIM],
+                        float mx_out[][Q4_HIDDEN], float inj_out[][Q4_HC_COUNT],
+                        float xn_f[][Q4_HC_DIM], float up_f[][Q4_HC_DIM], float low_f[][Q4_HC_LOWRANK],
+                        int8_t *gq_flat, float *gsc_flat, int32_t *gsum_flat, int gemm_nt) {
+    QMXY_ALIGN(32) float rot_tmp[Q4_HC_LOWRANK];
+    lmsp_hc_pre_ctx_t pre = { T, nw, x_hyper, xn_f, gq_flat, gsc_flat, gsum_flat };
+    qmxy_parallel_run(gemm_nt, lmsp_hc_pre_worker, &pre);
+    qmxy_q4_gemm_proj_t ps[2] = {
+        { w_dn,  Q4_HC_LOWRANK, low_f[0],   Q4_HC_LOWRANK },
+        { w_inj, Q4_HC_COUNT,   inj_out[0], Q4_HC_COUNT }
+    };
+    qmxy_q4_256_gemm_group_mt(ps, 2, Q4_HC_DIM, T, gq_flat, gsc_flat, gsum_flat, gemm_nt);
+    for (int t = 0; t < T; t++) {
+        for (int s = 0; s < Q4_HC_COUNT; s++) inj_out[t][s] = 2.0f * qmxy_sigmoid(inj_out[t][s] * 0.25f);
+        for (int i = 0; i < Q4_HC_LOWRANK; i++) rot_tmp[i] = qmxy_silu(low_f[t][i] * 0.25f);
+        qmxy_fwht_rows_inplace(rot_tmp, Q4_HC_LOWRANK);
+        qmxy_quantize_x_q4_256(rot_tmp, Q4_HC_LOWRANK, gq_flat + (size_t)t * Q4_HC_LOWRANK,
+                               gsc_flat + (size_t)t, gsum_flat + (size_t)t);
+    }
+    qmxy_q4_256_gemm_mt(w_up, Q4_HC_DIM, Q4_HC_LOWRANK, T, gq_flat, gsc_flat, gsum_flat, up_f[0], Q4_HC_DIM, gemm_nt);
+    lmsp_hc_mix_ctx_t mix = { T, up_f, xn_f, mx_out };
+    qmxy_parallel_run(gemm_nt, lmsp_hc_mix_worker, &mix);
+}
+
+static void lmsp_full_attn_all(const eng_t *e, int l, int T, size_t seq_pos0,
+                               const int *pt_base, const int *ph_base, const int *pw_base,
+                               float mx_f[][Q4_HIDDEN], float bo_out[][Q4_HIDDEN],
+                               float qg_f[][Q4_HC_DIM], float kc_f[][512], float vc_f[][512],
+                               int8_t *gq_flat, float *gsc_flat, int32_t *gsum_flat,
+                               float *scores, int gemm_nt) {
+    lmsp_quant_ctx_t qctx = { T, Q4_HIDDEN, mx_f[0], Q4_HIDDEN, gq_flat, gsc_flat, gsum_flat };
+    qmxy_parallel_run(gemm_nt, lmsp_quant_worker, &qctx);
+    const size_t nb_a = 4096 / 256;
+    QMXY_ALIGN(32) float rot_tmp[4096];
+    qmxy_q4_gemm_proj_t fp[3] = {
+        { e->p_fq[l], 8192, qg_f[0], 8192 },
+        { e->p_fk[l], 512,  kc_f[0], 512 },
+        { e->p_fv[l], 512,  vc_f[0], 512 }
+    };
+    qmxy_q4_256_gemm_group_mt(fp, 3, Q4_HIDDEN, T, gq_flat, gsc_flat, gsum_flat, gemm_nt);
+
+    kv_cache_t *kv = (kv_cache_t *)&e->kv[l];
+    const float *qn_w = e->p_fqn[l], *kn_w = e->p_fkn[l];
+    float scale = 1.0f / sqrtf(256.0f);
+    float qh[16][256], gh[16][256], kh[2][256], acat[4096];
+
+    for (int t = 0; t < T; t++) {
+        size_t pos = seq_pos0 + (size_t)t;
+        for (int h = 0; h < 16; h++) {
+            qmxy_rmsnorm_gemma_grouped(qg_f[t] + h * 512, qn_w, qh[h], 256, 256, Q4_RMS_EPS);
+            memcpy(gh[h], qg_f[t] + h * 512 + 256, 256 * sizeof(float));
+        }
+        for (int k = 0; k < 2; k++) qmxy_rmsnorm_gemma_grouped(kc_f[t] + k * 256, kn_w, kh[k], 256, 256, Q4_RMS_EPS);
+        int pt = pt_base ? pt_base[t] : (int)pos + e->rope_delta;
+        int ph = ph_base ? ph_base[t] : (int)pos + e->rope_delta;
+        int pw = pw_base ? pw_base[t] : (int)pos + e->rope_delta;
+        qmxy_mrope_partial(&qh[0][0], 16, 256, 64, pt, ph, pw, 10000000.0f);
+        qmxy_mrope_partial(&kh[0][0], 2,  256, 64, pt, ph, pw, 10000000.0f);
+        if (kv->i8 == 1) {
+            for (int kvh = 0; kvh < 2; kvh++) {
+                const float *src_k = kh[kvh], *src_v = vc_f[t] + kvh * 256;
+                float mk = 0.0f, mv = 0.0f;
+                for (int j = 0; j < 256; j++) {
+                    float ak = fabsf(src_k[j]), av = fabsf(src_v[j]);
+                    if (ak > mk) mk = ak;
+                    if (av > mv) mv = av;
+                }
+                float sk = mk > 1e-12f ? mk / 127.0f : 1.0f;
+                float sv = mv > 1e-12f ? mv / 127.0f : 1.0f;
+                float ik = 1.0f / sk, iv = 1.0f / sv;
+                kv->ks[pos * 2 + kvh] = sk; kv->vs[pos * 2 + kvh] = sv;
+                int8_t *dk = kv->k8 + pos * 512 + kvh * 256;
+                int8_t *dv = kv->v8 + pos * 512 + kvh * 256;
+                for (int j = 0; j < 256; j++) {
+                    int qk = (int)lrintf(src_k[j] * ik); if (qk < -127) qk = -127; else if (qk > 127) qk = 127;
+                    int qv = (int)lrintf(src_v[j] * iv); if (qv < -127) qv = -127; else if (qv > 127) qv = 127;
+                    dk[j] = (int8_t)qk; dv[j] = (int8_t)qv;
+                }
+            }
+        } else {
+            uint16_t *ck = kv->k16 + pos * 512, *cv = kv->v16 + pos * 512;
+            for (int i = 0; i < 512; i++) { ck[i] = qmxy_f32_to_f16(((const float *)kh)[i]); cv[i] = qmxy_f32_to_f16(vc_f[t][i]); }
+        }
+        size_t len = pos + 1, win = e->max_ctx, st = (len > win) ? (len - win) : 0, span = len - st;
+        for (int h = 0; h < 16; h++) {
+            int kvh = h / 8; const float *qvec = qh[h];
+            for (size_t si = 0; si < span; si++) {
+                size_t tp = st + si;
+                if (kv->i8 == 1) {
+                    const int8_t *kt = kv->k8 + tp * 512 + kvh * 256;
+                    float ksc = kv->ks[tp * 2 + kvh] * scale;
+#ifdef QMXY_ENG_AVX2
+                    __m256 acc = _mm256_setzero_ps();
+                    for (int j = 0; j < 256; j += 8) {
+                        __m256 kf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(kt + j))));
+                        acc = _mm256_fmadd_ps(_mm256_loadu_ps(qvec + j), kf, acc);
+                    }
+                    float o[8]; _mm256_storeu_ps(o, acc);
+                    scores[si] = (o[0]+o[1]+o[2]+o[3]+o[4]+o[5]+o[6]+o[7]) * ksc;
+#else
+                    float d = 0.0f; for (int j = 0; j < 256; j++) d += qvec[j] * (float)kt[j];
+                    scores[si] = d * ksc;
+#endif
+                } else {
+                    const uint16_t *kt = kv->k16 + tp * 512 + kvh * 256;
+#ifdef QMXY_ENG_AVX2
+                    __m256 acc = _mm256_setzero_ps();
+                    for (int j = 0; j < 256; j += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(qvec + j), _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + j))), acc);
+                    float o[8]; _mm256_storeu_ps(o, acc);
+                    scores[si] = (o[0]+o[1]+o[2]+o[3]+o[4]+o[5]+o[6]+o[7]) * scale;
+#else
+                    float d = 0.0f; for (int j = 0; j < 256; j++) d += qvec[j] * qmxy_f16_to_f32(kt[j]);
+                    scores[si] = d * scale;
+#endif
+                }
+            }
+            qmxy_softmax(scores, span);
+            float *oh = acat + h * 256; memset(oh, 0, 256 * sizeof(float));
+            for (size_t si = 0; si < span; si++) {
+                size_t tp = st + si;
+                if (kv->i8 == 1) {
+                    const int8_t *vt = kv->v8 + tp * 512 + kvh * 256;
+                    float vw_s = scores[si] * kv->vs[tp * 2 + kvh];
+#ifdef QMXY_ENG_AVX2
+                    __m256 vw = _mm256_set1_ps(vw_s);
+                    for (int j = 0; j < 256; j += 8) {
+                        __m256 vf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(vt + j))));
+                        _mm256_storeu_ps(oh + j, _mm256_fmadd_ps(vw, vf, _mm256_loadu_ps(oh + j)));
+                    }
+#else
+                    for (int j = 0; j < 256; j++) oh[j] += vw_s * (float)vt[j];
+#endif
+                } else {
+                    const uint16_t *vt = kv->v16 + tp * 512 + kvh * 256;
+#ifdef QMXY_ENG_AVX2
+                    __m256 vw = _mm256_set1_ps(scores[si]);
+                    for (int j = 0; j < 256; j += 8) _mm256_storeu_ps(oh + j, _mm256_fmadd_ps(vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + j))), _mm256_loadu_ps(oh + j)));
+#else
+                    float vw = scores[si];
+                    for (int j = 0; j < 256; j++) oh[j] += vw * qmxy_f16_to_f32(vt[j]);
+#endif
+                }
+            }
+            qmxy_sigmoid_mul_vec(oh, gh[h], 256);
+        }
+        memcpy(rot_tmp, acat, 4096 * sizeof(float));
+        qmxy_fwht_rows_inplace(rot_tmp, 4096);
+        qmxy_quantize_x_q4_256(rot_tmp, 4096, gq_flat + (size_t)t * 4096,
+                               gsc_flat + (size_t)t * nb_a, gsum_flat + (size_t)t * nb_a);
+    }
+    qmxy_q4_256_gemm_mt(e->p_fo[l], Q4_HIDDEN, 4096, T, gq_flat, gsc_flat, gsum_flat, bo_out[0], Q4_HIDDEN, gemm_nt);
+}
+
+static int lmsp_prefill_segment(eng_t *e, const int *toks, int T, size_t seq_pos0,
+                                int want_logits, int main_bhdr_k,
+                                const int *pt_base, const int *ph_base, const int *pw_base,
+                                int seg_start, int save_sys_at, int save_hist_at,
+                                prefix_ckpt_t *pfx_sys, prefix_ckpt_t *pfx_hist,
+                                int *first_tok_out, float *logit_out, float out_last_h[Q4_HC_DIM],
+                                int live_stats, int done_off, int total_prompt, double tp0,
+                                uint64_t h0, uint64_t ms0, uint64_t br0) {
+    if (T < 24 || T > 512) return -1;
+    if (e->mtp.enabled || e->cache_tail_min != 0 || e->kv_i8 > 1) return -1;
+    if (getenv("FEQ_NO_LMSP")) return -1;
+
+    qmxy_fd_t fd0_gu = 0, fd0_dn = 0;
+    size_t gu_b = 0, dn_b = 0, pair_b = 0;
+    int single_file = 0;
+    if (qmxy_lru_get_layer_io(e->lru, 0, &fd0_gu, &fd0_dn, &gu_b, &dn_b, &pair_b, &single_file) != 0) return -1;
+    if (!single_file || pair_b == 0) return -1;
+
+    size_t slab_bytes = 256ULL * pair_b;
+    double slab_mib = (double)slab_bytes / 1048576.0;
+    double avail_mib = qmxy_avail_ram_mib();
+    if (avail_mib > 0.0 && avail_mib < slab_mib + 300.0) return -1;
+
+    if (e->pref_active) {
+        if (qmxy_lru_finish_batch(e->lru) != 0) return -1;
+        e->pref_active = 0;
+    }
+
+    int gap_max = 0;
+    const char *env_gap = getenv("FEQ_LMSP_GAP");
+    if (env_gap && env_gap[0]) {
+        gap_max = atoi(env_gap);
+        if (gap_max < 0) gap_max = 0;
+        if (gap_max > 16) gap_max = 16;
+    }
+    size_t stripe_max = 4ULL * 1024ULL * 1024ULL;
+    const char *env_sm = getenv("FEQ_LMSP_STRIPE_MB");
+    if (env_sm && env_sm[0]) {
+        int smb = atoi(env_sm);
+        if (smb < 1) smb = 1;
+        if (smb > 64) smb = 64;
+        stripe_max = (size_t)smb * 1048576ULL;
+    }
+    int gemm_nt = e->num_threads;
+    if (gemm_nt < 4) gemm_nt = 4;
+    const char *env_nt = getenv("FEQ_LMSP_THREADS");
+    if (env_nt && env_nt[0]) {
+        int gt = atoi(env_nt);
+        if (gt >= 1 && gt <= 16) gemm_nt = gt;
+    }
+    int dn_exact_i16 = (getenv("FEQ_DN_F32") == NULL);
+    int diag = (getenv("FEQ_LMSP_DIAG") != NULL);
+    size_t need_scores = e->max_ctx > 2048 ? e->max_ctx : 2048;
+
+    uint8_t *slab = (uint8_t *)qmxy_aligned_alloc(4096, slab_bytes);
+    float (*xh)[Q4_HC_DIM] = (float (*)[Q4_HC_DIM])malloc((size_t)T * sizeof(*xh));
+    float (*xn_f)[Q4_HC_DIM] = (float (*)[Q4_HC_DIM])malloc((size_t)T * sizeof(*xn_f));
+    float (*up_f)[Q4_HC_DIM] = (float (*)[Q4_HC_DIM])malloc((size_t)T * sizeof(*up_f));
+    float (*low_f)[Q4_HC_LOWRANK] = (float (*)[Q4_HC_LOWRANK])malloc((size_t)T * sizeof(*low_f));
+    float (*mx_f)[Q4_HIDDEN] = (float (*)[Q4_HIDDEN])malloc((size_t)T * sizeof(*mx_f));
+    int8_t *gq_flat = (int8_t *)qmxy_aligned_alloc(32, (size_t)T * Q4_HC_DIM);
+    float *gsc_flat = (float *)malloc((size_t)T * 32 * sizeof(float));
+    int32_t *gsum_flat = (int32_t *)malloc((size_t)T * 32 * sizeof(int32_t));
+    float (*la_f)[32] = (float (*)[32])malloc((size_t)T * sizeof(*la_f));
+    float (*lb_f)[32] = (float (*)[32])malloc((size_t)T * sizeof(*lb_f));
+    float (*kc_f)[512] = (float (*)[512])malloc((size_t)T * sizeof(*kc_f));
+    float (*vc_f)[512] = (float (*)[512])malloc((size_t)T * sizeof(*vc_f));
+    float (*sg_f)[512] = (float (*)[512])malloc((size_t)T * sizeof(*sg_f));
+    float (*su_f)[512] = (float (*)[512])malloc((size_t)T * sizeof(*su_f));
+    float *shg_f = (float *)malloc((size_t)T * sizeof(float));
+    float (*rlog_f)[256] = (float (*)[256])malloc((size_t)T * sizeof(*rlog_f));
+    float (*qn_all)[2048] = (float (*)[2048])malloc((size_t)T * sizeof(*qn_all));
+    float (*kn_all)[2048] = (float (*)[2048])malloc((size_t)T * sizeof(*kn_all));
+    float (*v_all)[4096] = (float (*)[4096])malloc((size_t)T * sizeof(*v_all));
+    float *scores = (float *)malloc(need_scores * sizeof(float));
+
+    int8_t (*rxq)[Q4_HIDDEN] = (int8_t (*)[Q4_HIDDEN])qmxy_aligned_alloc(32, (size_t)T * sizeof(*rxq));
+    float (*rxsc)[8] = (float (*)[8])malloc((size_t)T * sizeof(*rxsc));
+    int32_t (*rxsum)[8] = (int32_t (*)[8])malloc((size_t)T * sizeof(*rxsum));
+    float (*exp_rot)[Q4_HIDDEN] = (e->expert_mode == 2) ? (float (*)[Q4_HIDDEN])qmxy_aligned_alloc(32, (size_t)T * sizeof(*exp_rot)) : NULL;
+    float (*inj_m)[Q4_HC_COUNT] = (float (*)[Q4_HC_COUNT])malloc((size_t)T * sizeof(*inj_m));
+    float (*bo_buf)[Q4_HIDDEN] = (float (*)[Q4_HIDDEN])malloc((size_t)T * sizeof(*bo_buf));
+    int (*top_i)[8] = (int (*)[8])malloc((size_t)T * sizeof(*top_i));
+    float (*top_w)[8] = (float (*)[8])malloc((size_t)T * sizeof(*top_w));
+    int *top_cnt = (int *)malloc((size_t)T * sizeof(int));
+    float (*slot_out)[8][Q4_HIDDEN] = (float (*)[8][Q4_HIDDEN])malloc((size_t)T * sizeof(*slot_out));
+    int *csr_tok = (int *)malloc((size_t)T * 8 * sizeof(int));
+    uint8_t *csr_rk = (uint8_t *)malloc((size_t)T * 8 * sizeof(uint8_t));
+    float *csr_tw = (float *)malloc((size_t)T * 8 * sizeof(float));
+
+    if (!slab || !xh || !xn_f || !up_f || !low_f || !mx_f || !gq_flat || !gsc_flat || !gsum_flat ||
+        !la_f || !lb_f || !kc_f || !vc_f || !sg_f || !su_f || !shg_f || !rlog_f || !qn_all || !kn_all || !v_all || !scores ||
+        !rxq || !rxsc || !rxsum || (e->expert_mode == 2 && !exp_rot) ||
+        !inj_m || !bo_buf || !top_i || !top_w || !top_cnt || !slot_out || !csr_tok || !csr_rk || !csr_tw) {
+        qmxy_aligned_free(slab); free(xh); free(xn_f); free(up_f); free(low_f); free(mx_f);
+        qmxy_aligned_free(gq_flat); free(gsc_flat); free(gsum_flat);
+        free(la_f); free(lb_f); free(kc_f); free(vc_f); free(sg_f); free(su_f); free(shg_f); free(rlog_f);
+        free(qn_all); free(kn_all); free(v_all); free(scores);
+        qmxy_aligned_free(rxq); free(rxsc); free(rxsum);
+        if (exp_rot) qmxy_aligned_free(exp_rot);
+        free(inj_m); free(bo_buf); free(top_i); free(top_w); free(top_cnt); free(slot_out);
+        free(csr_tok); free(csr_rk); free(csr_tw);
+        return -1;
+    }
+
+    int r_lim = (e->moe_top_k >= 4 && e->moe_top_k <= 8) ? e->moe_top_k : 8;
+    int rel_sys = (pfx_sys && pfx_sys->allocated && save_sys_at > seg_start && save_sys_at <= seg_start + T) ? (save_sys_at - seg_start) : -1;
+    int rel_hist = (pfx_hist && pfx_hist->allocated && save_hist_at > seg_start && save_hist_at <= seg_start + T) ? (save_hist_at - seg_start) : -1;
+
+    size_t res_bytes = 0;
+    qmxy_lru_stats(e->lru, NULL, NULL, NULL, &res_bytes);
+    int total_slots = (pair_b > 0) ? (int)(res_bytes / pair_b) : 0;
+    int warm_cap = total_slots / 40;
+    if (warm_cap < 16) warm_cap = 16;
+    if (warm_cap > total_slots / 2 && total_slots > 0) warm_cap = total_slots / 2;
+
+    double t_seg0 = now_s(), d_ple = 0.0, d_hc = 0.0, d_lin = 0.0, d_lin_gm = 0.0, d_lin_dn = 0.0, d_full = 0.0, d_rt = 0.0, d_sh = 0.0;
+    double d_io = 0.0, d_io_wait = 0.0, d_moe = 0.0, d_inj = 0.0;
+    uint64_t s_hits = 0, s_miss = 0, s_gap = 0, s_stripes = 0, s_rd_bytes = 0, s_warmed = 0;
+
+    static float emb[Q4_HIDDEN];
+    for (int t = 0; t < T; t++) {
+        if (e->img_embeds && toks[t] == 248056 && e->img_cursor < e->img_n) {
+            memcpy(emb, e->img_embeds + (size_t)e->img_cursor * Q4_HIDDEN, Q4_HIDDEN * sizeof(float));
+            e->img_cursor++;
+        } else {
+            embed_lookup(e, toks[t], emb);
+        }
+        for (int s = 0; s < Q4_HC_COUNT; s++) memcpy(xh[t] + s * Q4_HIDDEN, emb, Q4_HIDDEN * sizeof(float));
+    }
+
+    lmsp_moe_ctx_t mc_hit, mc_miss;
+    mc_hit.csr_tok = mc_miss.csr_tok = csr_tok;
+    mc_hit.csr_rk = mc_miss.csr_rk = csr_rk;
+    mc_hit.csr_tw = mc_miss.csr_tw = csr_tw;
+    mc_hit.rxq = mc_miss.rxq = rxq;
+    mc_hit.rxsc = mc_miss.rxsc = rxsc;
+    mc_hit.rxsum = mc_miss.rxsum = rxsum;
+    mc_hit.exp_rot = mc_miss.exp_rot = exp_rot;
+    mc_hit.slot_out = mc_miss.slot_out = slot_out;
+
+    QMXY_ALIGN(32) float rot_tmp[4096];
+    const float inv_sq128 = 1.0f / sqrtf(128.0f);
+
+    for (int l = 0; l < Q4_NUM_LAYERS; l++) {
+        if (l == 1) {
+            double tp_l0 = now_s();
+            lmsp_ple_all(e, toks, T, xh, rel_sys, rel_hist, pfx_sys, pfx_hist,
+                         bo_buf, xn_f, mx_f, gemm_nt);
+            double pdt = now_s() - tp_l0;
+            e->p_ple += pdt; d_ple += pdt;
+        }
+
+        // 1. Attention hyper-connection (parallel norm/fwht/quant + 2-row Q4_256 GEMM)
+        double th0 = now_s();
+        lmsp_hc_all(e, e->p_hc_norm_a[l], e->p_hc_dn_a[l], e->p_hc_up_a[l], e->p_hc_inj_a[l],
+                    T, xh, mx_f, inj_m, xn_f, up_f, low_f, gq_flat, gsc_flat, gsum_flat, gemm_nt);
+        double th1 = now_s(); e->p_hc += th1 - th0; d_hc += th1 - th0;
+
+        // 2. Full or Linear Attention across ALL T tokens (1x dense weight read per layer!)
+        if (is_full_attn(l)) {
+            lmsp_full_attn_all(e, l, T, seq_pos0, pt_base, ph_base, pw_base, mx_f, bo_buf,
+                               xn_f, kc_f, vc_f, gq_flat, gsc_flat, gsum_flat, scores, gemm_nt);
+            double tf_dt = now_s() - th1; e->p_full += tf_dt; d_full += tf_dt;
+        } else {
+            double tlg0 = now_s();
+            lmsp_quant_ctx_t qin = { T, Q4_HIDDEN, mx_f[0], Q4_HIDDEN, gq_flat, gsc_flat, gsum_flat };
+            qmxy_parallel_run(gemm_nt, lmsp_quant_worker, &qin);
+            qmxy_q4_gemm_proj_t lp[4] = {
+                { e->p_lqkv[l], Q4_LIN_QKV_DIM, (float *)xn_f, Q4_LIN_QKV_DIM },
+                { e->p_lz[l],   4096,           (float *)up_f, 4096 },
+                { e->p_la[l],   32,             la_f[0],       32 },
+                { e->p_lb[l],   32,             lb_f[0],       32 }
+            };
+            qmxy_q4_256_gemm_group_mt(lp, 4, Q4_HIDDEN, T, gq_flat, gsc_flat, gsum_flat, gemm_nt);
+            double tld0 = now_s(); d_lin_gm += tld0 - tlg0;
+
+            float qkv_c[Q4_LIN_QKV_DIM];
+            for (int t = 0; t < T; t++) {
+                const float *qkv_t = ((const float *)xn_f) + (size_t)t * Q4_LIN_QKV_DIM;
+                conv1d_ring_step_fast(qkv_t, e->lin_conv[l], &e->lconv_head[l], e->p_lconv_t[l], qkv_c, Q4_LIN_QKV_DIM);
+                for (int kh = 0; kh < 16; kh++) {
+                    memcpy(qn_all[t] + kh * 128, qkv_c + kh * 128, 128 * sizeof(float));
+                    memcpy(kn_all[t] + kh * 128, qkv_c + 2048 + kh * 128, 128 * sizeof(float));
+                    qmxy_l2_norm(qn_all[t] + kh * 128, 128, 1e-6f);
+                    qmxy_l2_norm(kn_all[t] + kh * 128, 128, 1e-6f);
+                    for (int j = 0; j < 128; j++) qn_all[t][kh * 128 + j] *= inv_sq128;
+                }
+                memcpy(v_all[t], qkv_c + 4096, 4096 * sizeof(float));
+                if (t + 1 == rel_sys) {
+                    memcpy(pfx_sys->lin_conv[l], e->lin_conv[l], 3 * Q4_LIN_QKV_DIM * sizeof(float));
+                    pfx_sys->lconv_head[l] = e->lconv_head[l];
+                }
+                if (t + 1 == rel_hist) {
+                    memcpy(pfx_hist->lin_conv[l], e->lin_conv[l], 3 * Q4_LIN_QKV_DIM * sizeof(float));
+                    pfx_hist->lconv_head[l] = e->lconv_head[l];
+                }
+            }
+            float *dn_all = (float *)xn_f;
+            qmxy_deltanet_seq_mt(&e->ssm_i16[l], T, qn_all[0], kn_all[0], v_all[0],
+                                 la_f[0], lb_f[0], e->p_lAlog[l], e->p_ldtb[l],
+                                 (const float *)up_f, e->p_lnw[l], dn_all,
+                                 rel_sys,  (rel_sys > 0)  ? pfx_sys->ssm_data[l]  : NULL, (rel_sys > 0)  ? pfx_sys->ssm_sc[l]  : NULL,
+                                 rel_hist, (rel_hist > 0) ? pfx_hist->ssm_data[l] : NULL, (rel_hist > 0) ? pfx_hist->ssm_sc[l] : NULL,
+                                 dn_exact_i16, gemm_nt);
+            lmsp_quant_ctx_t qout = { T, 4096, dn_all, 4096, gq_flat, gsc_flat, gsum_flat };
+            qmxy_parallel_run(gemm_nt, lmsp_quant_worker, &qout);
+            double tlo0 = now_s(); d_lin_dn += tlo0 - tld0;
+            qmxy_q4_256_gemm_mt(e->p_lout[l], Q4_HIDDEN, 4096, T, gq_flat, gsc_flat, gsum_flat, bo_buf[0], Q4_HIDDEN, gemm_nt);
+            double tl_end = now_s(); d_lin_gm += tl_end - tlo0;
+            double tl_dt = tl_end - th1; e->p_lin += tl_dt; d_lin += tl_dt;
+        }
+        for (int t = 0; t < T; t++)
+            for (int s = 0; s < Q4_HC_COUNT; s++)
+                for (int i = 0; i < Q4_HIDDEN; i++)
+                    xh[t][s * Q4_HIDDEN + i] += inj_m[t][s] * bo_buf[t][i];
+
+        // 3. MLP hyper-connection
+        double th2 = now_s();
+        lmsp_hc_all(e, e->p_hc_norm_m[l], e->p_hc_dn_m[l], e->p_hc_up_m[l], e->p_hc_inj_m[l],
+                    T, xh, mx_f, inj_m, xn_f, up_f, low_f, gq_flat, gsc_flat, gsum_flat, gemm_nt);
+        double th3 = now_s(); e->p_hc += th3 - th2; d_hc += th3 - th2;
+
+        // 4. Quantize MLP input once + FP32 router GEMM
+        double tr0 = now_s();
+        for (int t = 0; t < T; t++) {
+            memcpy(rot_tmp, mx_f[t], Q4_HIDDEN * sizeof(float));
+            qmxy_fwht_rows_inplace(rot_tmp, Q4_HIDDEN);
+            if (exp_rot) memcpy(exp_rot[t], rot_tmp, Q4_HIDDEN * sizeof(float));
+            qmxy_quantize_x_q4_256(rot_tmp, Q4_HIDDEN, rxq[t], rxsc[t], rxsum[t]);
+        }
+        qmxy_f16_gemm_mt(e->p_rt[l], 256, Q4_HIDDEN, T, mx_f[0], Q4_HIDDEN, rlog_f[0], 256, gemm_nt);
+        int cnt_e[256] = {0};
+        int recent_use[256] = {0};
+        for (int t = 0; t < T; t++) {
+            float *rl = rlog_f[t];
+            qmxy_softmax(rl, 256);
+            int ri[8]; float rp[8], wsum8 = 0.0f;
+            for (int k = 0; k < 8; k++) {
+                int bi = 0; float bv = -1.0f;
+                for (int i = 0; i < 256; i++) if (rl[i] > bv) { bv = rl[i]; bi = i; }
+                ri[k] = bi; rp[k] = bv; rl[bi] = -1.0f; wsum8 += bv;
+            }
+            float inv_w8 = 1.0f / (wsum8 > 1e-12f ? wsum8 : 1.0f);
+            top_cnt[t] = r_lim;
+            for (int k = 0; k < r_lim; k++) {
+                int eid = ri[k];
+                top_i[t][k] = eid;
+                top_w[t][k] = rp[k] * inv_w8;
+                cnt_e[eid]++;
+                if (t >= T - 8) recent_use[eid] = 1;
+            }
+        }
+        double tr_dt = now_s() - tr0; e->p_rt_t += tr_dt; d_rt += tr_dt;
+
+        // 5. Resolve RAM hits vs missing experts and LAUNCH async NVMe stripe DMA BEFORE shared expert!
+        int miss_eids[256], n_miss = 0;
+        mc_hit.n_active = 0;
+        mc_miss.n_active = 0;
+        for (int eid = 0; eid < 256; eid++) {
+            if (cnt_e[eid] == 0) continue;
+            if (e->cca_hot_gu[l][eid]) {
+                mc_hit.active_eids[mc_hit.n_active++] = eid;
+                mc_hit.gu[eid] = e->cca_hot_gu[l][eid];
+                mc_hit.dn[eid] = e->cca_hot_dn[l][eid];
+                mc_hit.exp_mode[eid] = 0;
+                e->cca_hot_hits++;
+            } else {
+                e->cca_cold_hits++;
+                const uint8_t *hg = NULL, *hd = NULL;
+                if (qmxy_lru_peek_hit(e->lru, l, eid, &hg, &hd)) {
+                    mc_hit.active_eids[mc_hit.n_active++] = eid;
+                    mc_hit.gu[eid] = hg;
+                    mc_hit.dn[eid] = hd;
+                    mc_hit.exp_mode[eid] = (uint8_t)e->expert_mode;
+                    s_hits++;
+                } else {
+                    miss_eids[n_miss++] = eid;
+                    mc_miss.active_eids[mc_miss.n_active++] = eid;
+                    mc_miss.gu[eid] = slab + (size_t)eid * pair_b;
+                    mc_miss.dn[eid] = mc_miss.gu[eid] + gu_b;
+                    mc_miss.exp_mode[eid] = (uint8_t)e->expert_mode;
+                    s_miss++;
+                }
+            }
+        }
+
+        uint64_t rd_bytes = 0;
+        double tio0 = 0.0;
+        int io_started = 0;
+        if (n_miss > 0) {
+            qmxy_fd_t fd_gu = 0, fd_dn = 0;
+            size_t l_gu = 0, l_dn = 0, l_pair = 0; int l_sf = 0;
+            qmxy_lru_get_layer_io(e->lru, l, &fd_gu, &fd_dn, &l_gu, &l_dn, &l_pair, &l_sf);
+            uint64_t offs[1024]; size_t lens[1024]; int n_st = 0;
+            for (int m = 0; m < n_miss; ) {
+                int e_lo = miss_eids[m], e_hi = e_lo;
+                m++;
+                while (m < n_miss && (miss_eids[m] - e_hi - 1) <= gap_max) {
+                    s_gap += (uint64_t)(miss_eids[m] - e_hi - 1);
+                    e_hi = miss_eids[m];
+                    m++;
+                }
+                uint64_t cur_off = (uint64_t)e_lo * (uint64_t)pair_b;
+                uint64_t end_off = (uint64_t)(e_hi + 1) * (uint64_t)pair_b;
+                while (cur_off < end_off) {
+                    size_t chunk = (size_t)(end_off - cur_off);
+                    if (chunk > stripe_max) {
+                        chunk = (stripe_max / pair_b) * pair_b;
+                        if (chunk < pair_b) chunk = pair_b;
+                    }
+                    offs[n_st] = cur_off;
+                    lens[n_st] = chunk;
+                    rd_bytes += (uint64_t)chunk;
+                    n_st++;
+                    cur_off += (uint64_t)chunk;
+                }
+            }
+            tio0 = now_s();
+            if (qmxy_pread_stripes_begin(fd_gu, slab, offs, lens, n_st, e->io_threads) != 0) {
+                fprintf(stderr, "LMSP I/O error on layer %d\n", l);
+                exit(19);
+            }
+            s_stripes += (uint64_t)n_st;
+            s_rd_bytes += rd_bytes;
+            io_started = 1;
+        }
+
+        // 6. OVERLAP: build CSR + run Shared Expert + compute RAM-hit MoE while NVMe DMA streams into slab!
+        int csr_off[257], csr_cur[256];
+        csr_off[0] = 0;
+        for (int eid = 0; eid < 256; eid++) {
+            csr_cur[eid] = csr_off[eid];
+            csr_off[eid + 1] = csr_off[eid] + cnt_e[eid];
+        }
+        for (int t = 0; t < T; t++) {
+            int kc = top_cnt[t];
+            for (int k = 0; k < kc; k++) {
+                int eid = top_i[t][k];
+                int p = csr_cur[eid]++;
+                csr_tok[p] = t;
+                csr_rk[p] = (uint8_t)k;
+                csr_tw[p] = top_w[t][k];
+            }
+        }
+        mc_hit.csr_off = csr_off;
+        mc_miss.csr_off = csr_off;
+
+        double ts0 = now_s();
+        qmxy_q4_gemm_proj_t sp[3] = {
+            { e->p_sg[l],    512, sg_f[0], 512 },
+            { e->p_su[l],    512, su_f[0], 512 },
+            { e->p_sgate[l], 1,   shg_f,   1 }
+        };
+        qmxy_q4_256_gemm_group_mt(sp, 3, Q4_HIDDEN, T, rxq[0], rxsc[0], rxsum[0], gemm_nt);
+        for (int t = 0; t < T; t++) {
+            qmxy_silu_mul_vec(rot_tmp, sg_f[t], su_f[t], 512);
+            qmxy_fwht_rows_inplace(rot_tmp, 512);
+            qmxy_quantize_x_q4_256(rot_tmp, 512, gq_flat + (size_t)t * 512,
+                                   gsc_flat + (size_t)t * 2, gsum_flat + (size_t)t * 2);
+        }
+        qmxy_q4_256_gemm_mt(e->p_sdn[l], Q4_HIDDEN, 512, T, gq_flat, gsc_flat, gsum_flat, bo_buf[0], Q4_HIDDEN, gemm_nt);
+        for (int t = 0; t < T; t++) {
+            float g = qmxy_sigmoid(shg_f[t]);
+            for (int i = 0; i < Q4_HIDDEN; i++) bo_buf[t][i] *= g;
+        }
+        double ts_dt = now_s() - ts0; e->p_sh += ts_dt; d_sh += ts_dt;
+
+        double tm0 = now_s();
+        if (mc_hit.n_active > 0) {
+            int wnt = (mc_hit.n_active < gemm_nt) ? mc_hit.n_active : gemm_nt;
+            qmxy_parallel_run(wnt, lmsp_moe_worker, &mc_hit);
+        }
+        double tm_hit_dt = now_s() - tm0;
+
+        if (io_started) {
+            double tw0 = now_s();
+            if (qmxy_pread_stripes_wait() != 0) {
+                fprintf(stderr, "LMSP I/O wait error on layer %d\n", l);
+                exit(19);
+            }
+            double tw_end = now_s();
+            d_io_wait += tw_end - tw0;
+            d_io += tw_end - tio0;
+            e->p_lru += tw_end - tw0;
+            qmxy_lru_record_io(e->lru, (uint64_t)n_miss, rd_bytes);
+        }
+
+        double tm1 = now_s();
+        if (mc_miss.n_active > 0) {
+            int wnt = (mc_miss.n_active < gemm_nt) ? mc_miss.n_active : gemm_nt;
+            qmxy_parallel_run(wnt, lmsp_moe_worker, &mc_miss);
+        }
+        for (int t = 0; t < T; t++) {
+            int kc = top_cnt[t];
+            for (int k = 0; k < kc; k++) {
+                const float *so = slot_out[t][k];
+                for (int i = 0; i < Q4_HIDDEN; i++) bo_buf[t][i] += so[i];
+            }
+            for (int s = 0; s < Q4_HC_COUNT; s++)
+                for (int i = 0; i < Q4_HIDDEN; i++)
+                    xh[t][s * Q4_HIDDEN + i] += inj_m[t][s] * bo_buf[t][i];
+        }
+        double tm_dt = tm_hit_dt + (now_s() - tm1);
+        d_moe += tm_dt; e->p_moe += tm_dt;
+
+        // Parallel zero-extra-I/O decode-LRU warming (prioritize last-8-token experts, then highest freq)
+        if (n_miss > 0 && warm_cap > 0) {
+            double ti0 = now_s();
+            int n_warm = (n_miss < warm_cap) ? n_miss : warm_cap;
+            uint8_t picked[256] = {0};
+            int w_eids[256];
+            const uint8_t *w_srcs[256];
+            int nw = 0;
+            for (int w = 0; w < n_warm; w++) {
+                int best_e = -1, best_sc = -1;
+                for (int m = 0; m < n_miss; m++) {
+                    int eid = miss_eids[m];
+                    if (picked[eid]) continue;
+                    int sc = (recent_use[eid] ? 100000 : 0) + cnt_e[eid];
+                    if (sc > best_sc) { best_sc = sc; best_e = eid; }
+                }
+                if (best_e < 0) break;
+                picked[best_e] = 1;
+                w_eids[nw] = best_e;
+                w_srcs[nw] = slab + (size_t)best_e * pair_b;
+                nw++;
+            }
+            if (nw > 0) s_warmed += (uint64_t)qmxy_lru_inject_batch(e->lru, l, w_eids, w_srcs, nw, gemm_nt < 4 ? 4 : gemm_nt);
+            d_inj += now_s() - ti0;
+        }
+
+        if (live_stats) {
+            int done = done_off + ((l + 1) * T) / Q4_NUM_LAYERS;
+            if (done > total_prompt) done = total_prompt;
+            emit_phase_stats("PREFILL_STATS", e, done, total_prompt, tp0, h0, ms0, br0);
+        }
+    }
+
+    e->seq_pos = seq_pos0 + (size_t)T;
+    if (out_last_h) memcpy(out_last_h, xh[T - 1], Q4_HC_DIM * sizeof(float));
+
+    if (want_logits) {
+        double tlm0 = now_s();
+        static float fh[1][Q4_HIDDEN], frot[1][8192], inj_f[1][Q4_HC_COUNT];
+        hc_batch(e, e->p_hc_norm_f, e->p_hc_dn_f, e->p_hc_up_f, NULL, 1, xh + (T - 1), fh, inj_f, 0);
+        if (main_bhdr_k > 0) {
+            memcpy(frot[0], fh[0], Q4_HIDDEN * sizeof(float));
+            qmxy_fwht_rows_inplace(frot[0], Q4_HIDDEN);
+            float lv = 0.0f, mg = 0.0f;
+            if (first_tok_out) *first_tok_out = bhdr_lm_head_q256(e, fh[0], frot[0], main_bhdr_k, 0, &lv, &mg, NULL);
+            if (logit_out) *logit_out = lv;
+        } else {
+            static QMXY_ALIGN(32) int8_t xq[1][8192];
+            static QMXY_ALIGN(32) float xsc_t8[8 * 8], logits[1][Q4_VOCAB];
+            static QMXY_ALIGN(32) int32_t xsum_t8[8 * 8];
+            const int8_t *xqk[1]; float *lp[1] = { logits[0] };
+            memcpy(frot[0], fh[0], Q4_HIDDEN * sizeof(float));
+            quant_k_q4_256(1, Q4_HIDDEN, frot, xq, xsc_t8, xsum_t8, xqk);
+            q4_256_batch_dispatch(e->p_lm_head, Q4_VOCAB, Q4_HIDDEN, 1, xqk, xsc_t8, xsum_t8, lp, e->num_threads);
+            int bi = 0; float bv = logits[0][0];
+            for (int i = 1; i < Q4_VOCAB; i++) if (logits[0][i] > bv) { bv = logits[0][i]; bi = i; }
+            if (first_tok_out) *first_tok_out = bi;
+            if (logit_out) *logit_out = bv;
+        }
+        e->p_lm += now_s() - tlm0;
+    }
+
+    if (diag) {
+        double dt = now_s() - t_seg0;
+        double gib = (double)s_rd_bytes / 1073741824.0;
+        double gbs = (d_io > 1e-6) ? ((double)s_rd_bytes / 1e9) / d_io : 0.0;
+        fprintf(stderr, "LMSP_DIAG T=%d nt=%d dn_i16=%d gap=%d stripe=%luMiB hits=%llu miss=%llu gap_exps=%llu stripes=%llu read=%.2fGiB io=%.2fs(wait=%.2f, %.2fGB/s) ple=%.2fs hc=%.2fs lin=%.2fs(gm=%.2f,dn=%.2f) full=%.2fs rt=%.2fs sh=%.2fs moe=%.2fs inj=%.2fs warmed=%llu total=%.2fs\n",
+                T, gemm_nt, dn_exact_i16, gap_max, (unsigned long)(stripe_max / 1048576ULL),
+                (unsigned long long)s_hits, (unsigned long long)s_miss,
+                (unsigned long long)s_gap, (unsigned long long)s_stripes,
+                gib, d_io, d_io_wait, gbs, d_ple, d_hc, d_lin, d_lin_gm, d_lin_dn, d_full, d_rt, d_sh, d_moe, d_inj, (unsigned long long)s_warmed, dt);
+        fflush(stderr);
+    }
+
+    qmxy_aligned_free(slab); free(xh); free(xn_f); free(up_f); free(low_f); free(mx_f);
+    qmxy_aligned_free(gq_flat); free(gsc_flat); free(gsum_flat);
+    free(la_f); free(lb_f); free(kc_f); free(vc_f); free(sg_f); free(su_f); free(shg_f); free(rlog_f);
+    free(qn_all); free(kn_all); free(v_all); free(scores);
+    qmxy_aligned_free(rxq); free(rxsc); free(rxsum);
+    if (exp_rot) qmxy_aligned_free(exp_rot);
+    free(inj_m); free(bo_buf); free(top_i); free(top_w); free(top_cnt); free(slot_out);
+    free(csr_tok); free(csr_rk); free(csr_tw);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 5) {
         fprintf(stderr, "Usage: %s <q4_256_dir> <kernel_a_dir> <engram_a> <engram_b> [--tokens ...] [--gen 64] [--lru-mb 1200] [--lru-policy lru|slru] [--vq4-dir d] [--mtp-dir d] [--mtp-k 8] [--bhdr-k 8] [--main-bhdr-k 16] [--mtp-top-k 4] [--mtp-min-margin 0.0] [--moe-top-k 8] [--cache-tail-min 0] [--cache-tail-prob 0.0] [--cca-hot csv] [--cca-hot-k 8] [--threads 4] [--io-threads 4]\n", argv[0]);
@@ -3181,13 +4141,68 @@ int main(int argc, char **argv) {
         }
         eng.rope_delta = cur_pos - n_prompt;
 
-        // Fast K=8 batched prefill (when VQ4 or large LRU, use ch=4 for Q4_256 LRU safety)
+        // Fast batched prefill: FEQ v4.2 Layer-Major Streaming Prefill (LMSP) when eligible, else ch=8/4 token-major
         eng.n_gen_hist = 0;
         static float out_h[MAX_K][Q4_HC_DIM];
         double tp0 = now_s(); int next_tok = -1; float l1_val = 0;
         int pch_max = (eng.expert_mode > 0) ? 8 : 4;
         int mtp_img_cursor = 0;
-        for (int i = prefill_start; i < n_prompt; ) {
+        int lmsp_seg_cap = 512;
+        const char *env_lseg = getenv("FEQ_LMSP_SEG");
+        if (env_lseg && env_lseg[0]) {
+            lmsp_seg_cap = atoi(env_lseg);
+            if (lmsp_seg_cap < 24) lmsp_seg_cap = 24;
+            if (lmsp_seg_cap > 512) lmsp_seg_cap = 512;
+        }
+        int lmsp_i = prefill_start;
+        while (lmsp_i < n_prompt && (n_prompt - lmsp_i) >= 24 && !eng.mtp.enabled && eng.cache_tail_min == 0 && eng.kv_i8 <= 1 && !getenv("FEQ_NO_LMSP")) {
+            int seg_t = n_prompt - lmsp_i;
+            if (seg_t > lmsp_seg_cap) seg_t = lmsp_seg_cap;
+            int wl = (lmsp_i + seg_t == n_prompt);
+            int sv_sys = (pfx_enabled && eng.img_n == 0 && sys_split > lmsp_i && sys_split <= lmsp_i + seg_t) ? sys_split : -1;
+            int sv_hist = (pfx_enabled && eng.img_n == 0 && hist_split > sys_split && hist_split > lmsp_i && hist_split <= lmsp_i + seg_t) ? hist_split : -1;
+            int l_tok = -1; float l_val = 0.0f;
+            float last_h[Q4_HC_DIM];
+            int rc = lmsp_prefill_segment(&eng, prompt + lmsp_i, seg_t, eng.seq_pos,
+                                          wl ? 2 : 0, main_bhdr_k,
+                                          mrope_t + lmsp_i, mrope_h + lmsp_i, mrope_w + lmsp_i,
+                                          lmsp_i, sv_sys, sv_hist,
+                                          (sv_sys > 0) ? &pfx_sys : NULL, (sv_hist > 0) ? &pfx_hist : NULL,
+                                          &l_tok, &l_val, eng.dfly2.enabled ? last_h : NULL,
+                                          live_stats, lmsp_i - prefill_start, n_prompt - prefill_start, tp0, h0, ms0, br0);
+            if (rc != 0) break;
+            if (eng.dfly2.enabled) {
+                memcpy(eng.dfly2.prev_h, last_h, Q4_HC_DIM * sizeof(float));
+                eng.dfly2.has_prev_h = 1;
+            }
+            if (sv_sys > 0 && (!pfx_sys.valid || pfx_sys.len != sys_split ||
+                pfx_sys.saved_moe_top_k != eng.moe_top_k || pfx_sys.saved_cache_tail_min != eng.cache_tail_min ||
+                memcmp(pfx_sys.tok_ids, prompt, (size_t)sys_split * sizeof(int)) != 0)) {
+                pfx_sys.len = sys_split;
+                pfx_sys.saved_moe_top_k = eng.moe_top_k;
+                pfx_sys.saved_cache_tail_min = eng.cache_tail_min;
+                pfx_sys.saved_kv_mode = eng.kv_i8;
+                memcpy(pfx_sys.tok_ids, prompt, (size_t)sys_split * sizeof(int));
+                pfx_sys.mtp_has_prev_h = 0;
+                pfx_sys.valid = 1;
+                if (pfx_cache_dir) pfx_disk_save(pfx_cache_dir, &eng, &pfx_sys, pfx_max_bytes, NULL, NULL);
+            }
+            if (sv_hist > 0) {
+                pfx_hist.len = hist_split;
+                pfx_hist.saved_moe_top_k = eng.moe_top_k;
+                pfx_hist.saved_cache_tail_min = eng.cache_tail_min;
+                pfx_hist.saved_kv_mode = eng.kv_i8;
+                memcpy(pfx_hist.tok_ids, prompt, (size_t)hist_split * sizeof(int));
+                pfx_hist.mtp_has_prev_h = 0;
+                pfx_hist.valid = 1;
+                if (pfx_cache_dir && hist_split - ((sys_split > 0) ? sys_split : 0) >= 64) {
+                    pfx_disk_save(pfx_cache_dir, &eng, &pfx_hist, pfx_max_bytes, pfx_last_tail_path, pfx_last_tail_path);
+                }
+            }
+            if (wl) { next_tok = l_tok; l1_val = l_val; }
+            lmsp_i += seg_t;
+        }
+        for (int i = lmsp_i; i < n_prompt; ) {
             int rem = n_prompt - i, ch = rem >= pch_max ? pch_max : rem;
             if (pfx_enabled && eng.img_n == 0) {
                 if (sys_split > i && i + ch > sys_split) ch = sys_split - i;

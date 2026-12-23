@@ -88,10 +88,24 @@ void  qmxy_q4_256_matvec_batch_mt(const uint8_t *W, size_t out_rows, size_t cols
 void  qmxy_q4_256_matvec_group_batch_mt(const qmxy_q4_proj_t *projs, int n_projs, size_t cols, int K,
                                         const int8_t *const *xq_k, const float *xsc_t8, const int32_t *xsum_t8,
                                         float *const *y_all_k, int num_threads);
+typedef struct {
+    const uint8_t *W;
+    size_t out_rows;
+    float *y_flat;
+    size_t y_stride;
+} qmxy_q4_gemm_proj_t;
+void  qmxy_q4_256_gemm_mt(const uint8_t *W, size_t out_rows, size_t cols, int T,
+                          const int8_t *xq_flat, const float *xsc_flat, const int32_t *xsum_flat,
+                          float *y_flat, size_t y_stride, int num_threads);
+void  qmxy_q4_256_gemm_group_mt(const qmxy_q4_gemm_proj_t *projs, int n_projs, size_t cols, int T,
+                                const int8_t *xq_flat, const float *xsc_flat, const int32_t *xsum_flat,
+                                int num_threads);
 void  qmxy_f16_matvec_mt(const uint16_t *W, size_t out_rows, size_t cols,
                          const float *x, float *y_out, int num_threads);
 void  qmxy_f16_matvec_batch_mt(const uint16_t *W, size_t out_rows, size_t cols, int K,
                                const float *const *x_k, float *const *y_k, int num_threads);
+void  qmxy_f16_gemm_mt(const uint16_t *W, size_t out_rows, size_t cols, int T,
+                       const float *x_flat, size_t x_stride, float *y_flat, size_t y_stride, int num_threads);
 
 // Generic persistent thread pool runner (lazy spawn up to 32 threads!)
 typedef void (*qmxy_range_fn)(int tid, int nt, void *ctx);
@@ -141,6 +155,19 @@ int qmxy_lru_wait_item(qmxy_expert_lru_t *lru, int i);
 int qmxy_lru_finish_batch(qmxy_expert_lru_t *lru);
 void qmxy_lru_stats(const qmxy_expert_lru_t *lru, uint64_t *hits, uint64_t *misses,
                     uint64_t *bytes_read, size_t *resident_bytes);
+// Layer-Major Streaming Prefill (LMSP) helpers (100% honest I/O byte accounting!)
+int  qmxy_lru_get_layer_io(const qmxy_expert_lru_t *lru, int layer,
+                           qmxy_fd_t *fd_gu, qmxy_fd_t *fd_dn,
+                           size_t *gu_b, size_t *dn_b, size_t *pair_b, int *single_file);
+int  qmxy_lru_peek_hit(qmxy_expert_lru_t *lru, int layer, int expert_id,
+                       const uint8_t **gu_out, const uint8_t **dn_out);
+int  qmxy_lru_inject(qmxy_expert_lru_t *lru, int layer, int expert_id, const uint8_t *src_pair);
+int  qmxy_lru_inject_batch(qmxy_expert_lru_t *lru, int layer, const int *expert_ids,
+                           const uint8_t *const *src_pairs, int n, int num_threads);
+void qmxy_lru_record_io(qmxy_expert_lru_t *lru, uint64_t n_misses, uint64_t n_bytes);
+int  qmxy_pread_stripes(qmxy_fd_t fd, uint8_t *dst_base, const uint64_t *offs, const size_t *lens, int n, int io_threads);
+int  qmxy_pread_stripes_begin(qmxy_fd_t fd, uint8_t *dst_base, const uint64_t *offs, const size_t *lens, int n, int io_threads);
+int  qmxy_pread_stripes_wait(void);
 
 // Real Q8_0 split-scale row reader for SSD-mmap'd Engram (128 B/row) & embed_tokens (2048 B/row)
 int qmxy_q8_pread_row(qmxy_fd_t fd_rows, qmxy_fd_t fd_scales, uint64_t row_off_bytes, uint64_t scale_off_bytes,

@@ -367,6 +367,35 @@ void qmxy_q4_256_matvec_batch_mt(const uint8_t *W, size_t out_rows, size_t cols,
     qmxy_parallel_run((out_rows < 64) ? 1 : num_threads, p_q4_256_b_slice, &c);
 }
 
+void qmxy_q4_256_gemm_group_mt(const qmxy_q4_gemm_proj_t *projs, int n_projs, size_t cols, int T,
+                               const int8_t *xq_flat, const float *xsc_flat, const int32_t *xsum_flat,
+                               int num_threads) {
+    size_t n_blk = cols / 256;
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        int tk = (T - t0 >= 8) ? 8 : (T - t0);
+        const int8_t *xqk[8]; float xsc_t8[32 * 8]; int32_t xsum_t8[32 * 8];
+        for (int m = 0; m < tk; m++) {
+            xqk[m] = xq_flat + (size_t)(t0 + m) * cols;
+            for (size_t b = 0; b < n_blk; b++) {
+                xsc_t8[b * 8 + m] = xsc_flat[(size_t)(t0 + m) * n_blk + b];
+                xsum_t8[b * 8 + m] = xsum_flat[(size_t)(t0 + m) * n_blk + b];
+            }
+        }
+        for (int p = 0; p < n_projs; p++) {
+            float *yk[8];
+            for (int m = 0; m < tk; m++) yk[m] = projs[p].y_flat + (size_t)(t0 + m) * projs[p].y_stride;
+            qmxy_q4_256_matvec_batch_mt(projs[p].W, projs[p].out_rows, cols, tk, xqk, xsc_t8, xsum_t8, yk, num_threads);
+        }
+    }
+}
+
+void qmxy_q4_256_gemm_mt(const uint8_t *W, size_t out_rows, size_t cols, int T,
+                         const int8_t *xq_flat, const float *xsc_flat, const int32_t *xsum_flat,
+                         float *y_flat, size_t y_stride, int num_threads) {
+    qmxy_q4_gemm_proj_t p = { W, out_rows, y_flat, y_stride };
+    qmxy_q4_256_gemm_group_mt(&p, 1, cols, T, xq_flat, xsc_flat, xsum_flat, num_threads);
+}
+
 static void p_q4_256_grp_slice(int tid, int nt, void *v) {
     const p_grp_t *g = (const p_grp_t *)v;
     size_t ch = (g->tot + (size_t)nt - 1) / (size_t)nt;
@@ -658,6 +687,19 @@ void qmxy_f16_matvec_batch_mt(const uint16_t *W, size_t out_rows, size_t cols, i
 #endif
     p_f16_t c = { W, out_rows, cols, K, x_k, y_k };
     qmxy_parallel_run((out_rows < 32) ? 1 : num_threads, p_f16_slice, &c);
+}
+
+void qmxy_f16_gemm_mt(const uint16_t *W, size_t out_rows, size_t cols, int T,
+                      const float *x_flat, size_t x_stride, float *y_flat, size_t y_stride, int num_threads) {
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        int tk = (T - t0 >= 8) ? 8 : (T - t0);
+        const float *xk[8]; float *yk[8];
+        for (int m = 0; m < tk; m++) {
+            xk[m] = x_flat + (size_t)(t0 + m) * x_stride;
+            yk[m] = y_flat + (size_t)(t0 + m) * y_stride;
+        }
+        qmxy_f16_matvec_batch_mt(W, out_rows, cols, tk, xk, yk, num_threads);
+    }
 }
 
 static inline uint32_t p_rvq_unpack11(const uint8_t *p, int idx) {
