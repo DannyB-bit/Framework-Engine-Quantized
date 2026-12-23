@@ -726,6 +726,18 @@ class Model:
                 if stats_out is not None:
                     stats_out.clear()
                     stats_out.update(parsed_stats)
+                if use_daemon and turn_completed and gen_ids and os.environ.get("FEQ_NO_BG_WARM", "") != "1":
+                    raw_out = self.tok.decode([x for x in gen_ids if x not in (IM_END, EOS_ID)])
+                    content_out, _ = _split_think(raw_out)
+                    if content_out:
+                        warm_ids: list[int] = []
+                        if system:
+                            warm_ids += self.tok.encode(f"<|im_start|>system\n{system}<|im_end|>\n")
+                        for r_h, c_h in history:
+                            warm_ids += self.tok.encode(f"<|im_start|>{r_h}\n{c_h}<|im_end|>\n")
+                        warm_ids += self.tok.encode(f"<|im_start|>assistant\n{content_out}<|im_end|>")
+                        if 16 <= len(warm_ids) <= 2048:
+                            self._schedule_bg_warm(warm_ids, top_k_moe, tail_min)
             finally:
                 if proc is not None and proc is self._daemon_proc:
                     if not locals().get("turn_completed", False):
@@ -749,6 +761,31 @@ class Model:
                                 pass
                 if tf_ctx is not None:
                     tf_ctx.close()
+
+    def _schedule_bg_warm(self, warm_ids: list[int], top_k_moe: int, tail_min: int) -> None:
+        def _worker() -> None:
+            time.sleep(0.12)
+            if not self._lock.acquire(blocking=False):
+                return
+            try:
+                proc = self._daemon_proc
+                if proc is None or proc.poll() is not None or proc.stdin is None or proc.stdout is None:
+                    return
+                csv = ",".join(str(x) for x in warm_ids)
+                proc.stdin.write(f"WARM {int(top_k_moe)} {int(tail_min)} {csv}\n".encode("ascii"))
+                proc.stdin.flush()
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    if line.decode("utf-8", errors="replace").rstrip("\r\n") == "FEQ_TURN_END":
+                        break
+            except Exception:
+                pass
+            finally:
+                self._lock.release()
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def generate(self, prompt: str | None = None, **kwargs) -> str:
         return "".join(self.stream(prompt, **kwargs)).strip()

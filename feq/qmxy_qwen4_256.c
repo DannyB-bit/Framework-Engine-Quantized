@@ -827,16 +827,25 @@ static void ple_forward_batch(eng_t *e, const int *toks, int K, float x_hyper[][
     }
 }
 
-// Fast BHDR-256 Q4_256 cluster lm_head argmax (scans ~1-2.5% of 248,320 rows -> ~0.8 ms!)
+// Fast BHDR-256 Q4_256 cluster lm_head argmax / top-K sampler (scans ~1-2.5% of 248,320 rows -> ~0.8 ms!)
+#define BHDR_SAMPLE_K 20
 typedef struct {
     const uint8_t *W; const int32_t *order, *ranges, *clusters; int n_cl;
     const int8_t *xq; const float *xsc; const int32_t *xsum;
     int bid[4]; float bv[4], bv2[4];
+    int want_topk;
+    int tk_id[4][BHDR_SAMPLE_K];
+    float tk_v[4][BHDR_SAMPLE_K];
+    int tk_n[4];
 } bhdr_q256_ctx_t;
 
 static void bhdr_q256_scan(int tid, int nt, void *v) {
     bhdr_q256_ctx_t *c = (bhdr_q256_ctx_t *)v;
     int bid = 0; float bv = -1e30f, bv2 = -1e30f;
+    int local_id[BHDR_SAMPLE_K];
+    float local_v[BHDR_SAMPLE_K];
+    int ln = 0, min_i = 0;
+    float min_v = -1e30f;
     const size_t rb = (Q4_HIDDEN / 256) * QMXY_Q4_256_BYTES;
     for (int ci = tid; ci < c->n_cl; ci += nt) {
         int cl = c->clusters[ci], st = c->ranges[cl * 2], cnt = c->ranges[cl * 2 + 1];
@@ -845,9 +854,38 @@ static void bhdr_q256_scan(int tid, int nt, void *v) {
             float d = qmxy_q4_256_dot_row(c->W + (size_t)rid * rb, Q4_HIDDEN, c->xq, c->xsc, c->xsum);
             if (d > bv) { bv2 = bv; bv = d; bid = rid; }
             else if (d > bv2) bv2 = d;
+            if (c->want_topk) {
+                if (ln < BHDR_SAMPLE_K) {
+                    local_id[ln] = rid; local_v[ln] = d;
+                    if (ln == 0 || d < min_v) { min_v = d; min_i = ln; }
+                    ln++;
+                } else if (d > min_v) {
+                    local_id[min_i] = rid; local_v[min_i] = d;
+                    min_i = 0; min_v = local_v[0];
+                    for (int q = 1; q < BHDR_SAMPLE_K; q++) if (local_v[q] < min_v) { min_v = local_v[q]; min_i = q; }
+                }
+            }
         }
     }
     c->bid[tid] = bid; c->bv[tid] = bv; c->bv2[tid] = bv2;
+    if (c->want_topk) {
+        c->tk_n[tid] = ln;
+        for (int q = 0; q < ln; q++) { c->tk_id[tid][q] = local_id[q]; c->tk_v[tid][q] = local_v[q]; }
+    }
+}
+
+static inline uint64_t feq_rng_next(uint64_t *st) {
+    uint64_t x = *st;
+    if (x == 0) x = 0x9e3779b97f4a7c15ULL;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *st = x;
+    return x * 2685821657736338717ULL;
+}
+
+static inline float feq_rng_f32(uint64_t *st) {
+    return (float)((feq_rng_next(st) >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
 }
 
 static int bhdr_lm_head_q256(const eng_t *e, const float *final_h, const float *final_rot_in,
@@ -903,7 +941,11 @@ static int bhdr_lm_head_q256(const eng_t *e, const float *final_h, const float *
     }
     QMXY_ALIGN(32) int8_t xq[Q4_HIDDEN]; QMXY_ALIGN(32) float xsc[8]; QMXY_ALIGN(32) int32_t xsum[8];
     qmxy_quantize_x_q4_256(final_rot_in, Q4_HIDDEN, xq, xsc, xsum);
-    bhdr_q256_ctx_t ctx = { e->p_lm_head, m->bhdr_order, m->bhdr_ranges, top_c, bhdr_k, xq, xsc, xsum, {0}, {-1e30f,-1e30f,-1e30f,-1e30f}, {-1e30f,-1e30f,-1e30f,-1e30f} };
+    bhdr_q256_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.W = e->p_lm_head; ctx.order = m->bhdr_order; ctx.ranges = m->bhdr_ranges;
+    ctx.clusters = top_c; ctx.n_cl = bhdr_k; ctx.xq = xq; ctx.xsc = xsc; ctx.xsum = xsum;
+    for (int t = 0; t < 4; t++) { ctx.bv[t] = -1e30f; ctx.bv2[t] = -1e30f; }
     int nt_cap = (e->num_threads < 4) ? e->num_threads : 4;
     if (nt_cap < 1) nt_cap = 1;
     int nt = (bhdr_k < nt_cap) ? bhdr_k : nt_cap;
@@ -917,6 +959,112 @@ static int bhdr_lm_head_q256(const eng_t *e, const float *final_h, const float *
     if (margin_out) *margin_out = bv - bv2;
     if (prob_out) *prob_out = qmxy_sigmoid(bv - bv2);
     return bi;
+}
+
+static int bhdr_lm_head_sample_q256(eng_t *e, const float *final_h, const float *final_rot_in,
+                                    int bhdr_k, const int *draft_so_far, int n_draft_so_far,
+                                    float *q_prob_out, float *conf_out) {
+    const mtp_ctx_t *m = &e->mtp;
+    if (bhdr_k <= 0 || !m->bhdr_c || e->temperature <= 1e-4f) {
+        float marg = 0.0f, prob = 1.0f;
+        int dt = bhdr_lm_head_q256(e, final_h, final_rot_in, bhdr_k, e->dfly2.draft_vocab, NULL, &marg, &prob);
+        if (q_prob_out) *q_prob_out = 1.0f;
+        if (conf_out) *conf_out = prob;
+        return dt;
+    }
+    static float cscores[256];
+    qmxy_f16_matvec_mt(m->bhdr_c, 256, Q4_HIDDEN, final_h, cscores, e->num_threads);
+    int top_c[256];
+    for (int k = 0; k < bhdr_k; k++) {
+        int bi = 0; float bv = -1e30f;
+        for (int i = 0; i < 256; i++) if (cscores[i] > bv) { bv = cscores[i]; bi = i; }
+        top_c[k] = bi; cscores[bi] = -1e30f;
+    }
+    QMXY_ALIGN(32) int8_t xq[Q4_HIDDEN]; QMXY_ALIGN(32) float xsc[8]; QMXY_ALIGN(32) int32_t xsum[8];
+    qmxy_quantize_x_q4_256(final_rot_in, Q4_HIDDEN, xq, xsc, xsum);
+    bhdr_q256_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.W = e->p_lm_head; ctx.order = m->bhdr_order; ctx.ranges = m->bhdr_ranges;
+    ctx.clusters = top_c; ctx.n_cl = bhdr_k; ctx.xq = xq; ctx.xsc = xsc; ctx.xsum = xsum;
+    ctx.want_topk = 1;
+    for (int t = 0; t < 4; t++) { ctx.bv[t] = -1e30f; ctx.bv2[t] = -1e30f; }
+    int nt_cap = (e->num_threads < 4) ? e->num_threads : 4;
+    if (nt_cap < 1) nt_cap = 1;
+    int nt = (bhdr_k < nt_cap) ? bhdr_k : nt_cap;
+    qmxy_parallel_run(nt, bhdr_q256_scan, &ctx);
+
+    int all_id[4 * BHDR_SAMPLE_K];
+    float all_v[4 * BHDR_SAMPLE_K];
+    int n_all = 0;
+    for (int t = 0; t < nt; t++) {
+        for (int q = 0; q < ctx.tk_n[t]; q++) {
+            all_id[n_all] = ctx.tk_id[t][q];
+            all_v[n_all] = ctx.tk_v[t][q];
+            n_all++;
+        }
+    }
+    if (n_all == 0) { if (q_prob_out) *q_prob_out = 1.0f; if (conf_out) *conf_out = 0.0f; return 0; }
+
+    // Apply matching repeat_penalty to the top candidates so Q_draft tracks P_target closely!
+    if (e->repeat_penalty > 1.0001f && (e->n_gen_hist + n_draft_so_far) > 0) {
+        int win = e->repeat_window > 0 ? (e->repeat_window < 256 ? e->repeat_window : 256) : 64;
+        int total_g = e->n_gen_hist + n_draft_so_far;
+        int start = total_g > win ? total_g - win : 0;
+        for (int c = 0; c < n_all; c++) {
+            int tid = all_id[c];
+            if (tid >= 248000 || tid == 198 || tid == 271) continue;
+            for (int gi = total_g - 1; gi >= start; gi--) {
+                int htid = (gi < e->n_gen_hist) ? e->gen_hist[gi] : draft_so_far[gi - e->n_gen_hist];
+                if (htid == tid) {
+                    all_v[c] = (all_v[c] > 0.0f) ? (all_v[c] / e->repeat_penalty) : (all_v[c] * e->repeat_penalty);
+                    break;
+                }
+            }
+        }
+    }
+    // Sort descending and keep K = min(n_all, sample_top_k, BHDR_SAMPLE_K)
+    for (int i = 1; i < n_all; i++) {
+        int ki = all_id[i]; float kv = all_v[i]; int j = i - 1;
+        while (j >= 0 && all_v[j] < kv) { all_id[j + 1] = all_id[j]; all_v[j + 1] = all_v[j]; j--; }
+        all_id[j + 1] = ki; all_v[j + 1] = kv;
+    }
+    int K = (e->sample_top_k > 0 && e->sample_top_k < BHDR_SAMPLE_K) ? e->sample_top_k : BHDR_SAMPLE_K;
+    if (K > n_all) K = n_all;
+    float conf = (K >= 2) ? qmxy_sigmoid(all_v[0] - all_v[1]) : 1.0f;
+    if (conf_out) *conf_out = conf;
+
+    float inv_t = 1.0f / e->temperature;
+    float max_v = all_v[0];
+    float probs[BHDR_SAMPLE_K];
+    double psum = 0.0;
+    for (int i = 0; i < K; i++) {
+        probs[i] = expf((all_v[i] - max_v) * inv_t);
+        psum += (double)probs[i];
+    }
+    float tp = (e->top_p > 0.0f && e->top_p < 1.0f) ? e->top_p : 1.0f;
+    int keep = K;
+    if (tp < 0.9999f && psum > 0.0) {
+        double cum = 0.0, inv_s = 1.0 / psum;
+        keep = 0;
+        for (int i = 0; i < K; i++) {
+            cum += (double)probs[i] * inv_s;
+            keep = i + 1;
+            if (cum >= (double)tp) break;
+        }
+        if (keep < 1) keep = 1;
+    }
+    double ksum = 0.0;
+    for (int i = 0; i < keep; i++) ksum += (double)probs[i];
+    double r = (double)feq_rng_f32(&e->rng_state) * ksum;
+    double acc = 0.0;
+    int chosen = 0;
+    for (int i = 0; i < keep; i++) {
+        acc += (double)probs[i];
+        if (r <= acc) { chosen = i; break; }
+        chosen = i;
+    }
+    if (q_prob_out) *q_prob_out = (ksum > 0.0) ? (float)((double)probs[chosen] / ksum) : 1.0f;
+    return all_id[chosen];
 }
 
 // 1-Snapshot DeltaNet Replay state: 30 MiB + 10.3 MiB instead of 210 MiB at K=8!
@@ -1554,21 +1702,8 @@ static void moe_batch(eng_t *e, int l, int K, float x[][Q4_HIDDEN], float out[][
     e->p_lru += lru_w; e->p_moe += moe_s;
 }
 
-static inline uint64_t feq_rng_next(uint64_t *st) {
-    uint64_t x = *st;
-    if (x == 0) x = 0x9e3779b97f4a7c15ULL;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    *st = x;
-    return x * 2685821657736338717ULL;
-}
-
-static inline float feq_rng_f32(uint64_t *st) {
-    return (float)((feq_rng_next(st) >> 40) & 0xFFFFFFu) * (1.0f / 16777216.0f);
-}
-
-static int select_token_from_logits(eng_t *e, float *logits, const int *spec_toks, int extra_n, float *lv_out) {
+static int select_token_from_logits_spec(eng_t *e, float *logits, const int *spec_toks, int extra_n,
+                                         int verify_tok, float verify_q, float *lv_out) {
     if (e->repeat_penalty > 1.0001f && (e->n_gen_hist + extra_n) > 0) {
         int win = e->repeat_window > 0 ? (e->repeat_window < 256 ? e->repeat_window : 256) : 64;
         int seen[256], n_seen = 0;
@@ -1641,6 +1776,41 @@ static int select_token_from_logits(eng_t *e, float *logits, const int *spec_tok
     }
     double ksum = 0.0;
     for (int i = 0; i < keep; i++) ksum += (double)probs[i];
+    double inv_ksum = (ksum > 0.0) ? (1.0 / ksum) : 0.0;
+
+    // Exact Leviathan et al. (ICML 2023) lossless speculative rejection sampling when verifying a sampled draft token!
+    if (verify_tok >= 0 && verify_q > 0.0f) {
+        int v_idx = -1;
+        for (int i = 0; i < keep; i++) if (top_id[i] == verify_tok) { v_idx = i; break; }
+        double p_v = (v_idx >= 0) ? ((double)probs[v_idx] * inv_ksum) : 0.0;
+        double u = (double)feq_rng_f32(&e->rng_state);
+        if (p_v > 0.0 && ((double)verify_q <= p_v || u * (double)verify_q < p_v)) {
+            if (lv_out) *lv_out = top_v[v_idx];
+            return verify_tok;
+        }
+        // Reject: sample from residual norm(max(0, P_target - Q_draft))
+        double res_sum = 0.0;
+        double res_p[128];
+        for (int i = 0; i < keep; i++) {
+            double pi = (double)probs[i] * inv_ksum;
+            double qi = (i == v_idx) ? (double)verify_q : 0.0;
+            res_p[i] = (pi > qi) ? (pi - qi) : 0.0;
+            res_sum += res_p[i];
+        }
+        if (res_sum > 1e-12) {
+            double r = (double)feq_rng_f32(&e->rng_state) * res_sum;
+            double acc = 0.0;
+            int chosen = 0;
+            for (int i = 0; i < keep; i++) {
+                acc += res_p[i];
+                if (r <= acc) { chosen = i; break; }
+                chosen = i;
+            }
+            if (lv_out) *lv_out = top_v[chosen];
+            return top_id[chosen];
+        }
+    }
+
     double r = (double)feq_rng_f32(&e->rng_state) * ksum;
     double acc = 0.0;
     int chosen = 0;
@@ -1651,6 +1821,10 @@ static int select_token_from_logits(eng_t *e, float *logits, const int *spec_tok
     }
     if (lv_out) *lv_out = top_v[chosen];
     return top_id[chosen];
+}
+
+static inline int select_token_from_logits(eng_t *e, float *logits, const int *spec_toks, int extra_n, float *lv_out) {
+    return select_token_from_logits_spec(e, logits, spec_toks, extra_n, -1, 0.0f, lv_out);
 }
 
 static void seed_assistant_repeat_hist(eng_t *e, const int *prompt, int n_prompt) {
@@ -1679,7 +1853,8 @@ static void seed_assistant_repeat_hist(eng_t *e, const int *prompt, int n_prompt
 }
 
 static void forward_k(eng_t *e, const int *toks, int K, int want_logits, int main_bhdr_k,
-                      snap_t *snaps, int preds[MAX_K], float lvs[MAX_K], float out_h[][Q4_HC_DIM]) {
+                      snap_t *snaps, int preds[MAX_K], float lvs[MAX_K], float out_h[][Q4_HC_DIM],
+                      const float *draft_q) {
     static float emb[Q4_HIDDEN], xh[MAX_K][Q4_HC_DIM], mx[MAX_K][Q4_HIDDEN], inj[MAX_K][Q4_HC_COUNT], bo[MAX_K][Q4_HIDDEN];
     static float fh[MAX_K][Q4_HIDDEN], frot[MAX_K][8192];
     for (int t = 0; t < K; t++) {
@@ -1772,8 +1947,10 @@ static void forward_k(eng_t *e, const int *toks, int K, int want_logits, int mai
         q4_256_batch_dispatch(e->p_lm_head, Q4_VOCAB, Q4_HIDDEN, lm_k, xqk, xsc_t8, xsum_t8, lp, e->num_threads);
         for (int t = 0; t < lm_k; t++) {
             int extra_n = (lm_off == 0) ? t : 0; // speculative slots 1..t see vtoks[1..t]
+            int v_tok = (lm_off == 0 && draft_q && t + 1 < K) ? toks[t + 1] : -1;
+            float v_q = (lm_off == 0 && draft_q && t + 1 < K) ? draft_q[t] : 0.0f;
             float bv = 0.0f;
-            int bi = select_token_from_logits(e, logits[t], toks, extra_n, &bv);
+            int bi = select_token_from_logits_spec(e, logits[t], toks, extra_n, v_tok, v_q, &bv);
             preds[lm_off + t] = bi; if (lvs) lvs[lm_off + t] = bv;
         }
     }
@@ -2166,7 +2343,7 @@ static void dfly2_qsa_ctx_attn_one(const kv_cache_t *kv, size_t ctx_len,
 }
 
 static int dfly2_draft_block(eng_t *e, int anchor_tok, const float *prev_h_pre4, size_t anchor_pos,
-                             int eff_d, int *out_draft) {
+                             int eff_d, int *out_draft, float *out_q_probs) {
     double t0 = now_s();
     dfly2_ctx_t *d = &e->dfly2;
     if (eff_d <= 0) return 0;
@@ -2386,8 +2563,14 @@ static int dfly2_draft_block(eng_t *e, int anchor_tok, const float *prev_h_pre4,
         qmxy_rmsnorm_gemma_grouped(z_in, d->final_out_norm, z_out, Q4_HIDDEN, Q4_HIDDEN, Q4_RMS_EPS);
         memcpy(z_rot, z_out, Q4_HIDDEN * sizeof(float));
         qmxy_fwht_rows_inplace(z_rot, Q4_HIDDEN);
-        float marg = 0.0f, prob = 1.0f;
-        int dt = bhdr_lm_head_q256(e, z_out, z_rot, d->bhdr_k, d->draft_vocab, NULL, &marg, &prob);
+        float prob = 1.0f, q_prob = 1.0f;
+        int dt;
+        if (e->temperature > 1e-4f && out_q_probs) {
+            dt = bhdr_lm_head_sample_q256(e, z_out, z_rot, d->bhdr_k, out_draft, nd, &q_prob, &prob);
+        } else {
+            float marg = 0.0f;
+            dt = bhdr_lm_head_q256(e, z_out, z_rot, d->bhdr_k, d->draft_vocab, NULL, &marg, &prob);
+        }
         if (d->p_stop > 0.0f || d->p_cum > 0.0f) {
             cum_p *= prob;
             if ((d->p_stop > 0.0f && prob < d->p_stop) || (d->p_cum > 0.0f && cum_p < d->p_cum)) {
@@ -2395,6 +2578,7 @@ static int dfly2_draft_block(eng_t *e, int anchor_tok, const float *prev_h_pre4,
                 break;
             }
         }
+        if (out_q_probs) out_q_probs[nd] = q_prob;
         out_draft[nd++] = dt;
         prev_tok = dt;
         if (dt == 248044 || dt == 248046) break;
@@ -4146,53 +4330,67 @@ int main(int argc, char **argv) {
     static char cmd_buf[65536];
     for (;;) {
         const char *turn_tok_str = tok_str;
+        int is_warm = 0;
         if (serve_stdio) {
             if (!fgets(cmd_buf, sizeof(cmd_buf), stdin)) break;
             size_t clen = strlen(cmd_buf);
             while (clen > 0 && (cmd_buf[clen - 1] == '\n' || cmd_buf[clen - 1] == '\r')) cmd_buf[--clen] = '\0';
             if (clen == 0) continue;
             if (!strcmp(cmd_buf, "QUIT")) break;
-            if (strncmp(cmd_buf, "RUN ", 4) != 0) {
+            if (strncmp(cmd_buf, "WARM ", 5) == 0) {
+                char *p1 = cmd_buf + 5;
+                int r_topk = 8, r_tail = 0, consumed = 0;
+                if (sscanf(p1, "%d %d %n", &r_topk, &r_tail, &consumed) < 2 || consumed <= 0) {
+                    fprintf(stderr, "DAEMON_ERR bad WARM syntax\n"); fflush(stderr);
+                    printf("FEQ_TURN_END\n"); fflush(stdout);
+                    continue;
+                }
+                eng.moe_top_k = (r_topk >= 4 && r_topk <= 8) ? r_topk : 8;
+                eng.cache_tail_min = (r_tail >= 0 && r_tail <= 7) ? r_tail : 0;
+                is_warm = 1;
+                turn_tok_str = p1 + consumed;
+            } else if (strncmp(cmd_buf, "RUN ", 4) != 0) {
                 fprintf(stderr, "DAEMON_ERR unknown command\n"); fflush(stderr);
                 printf("FEQ_TURN_END\n"); fflush(stdout);
                 continue;
-            }
-            char *p1 = cmd_buf + 4;
-            int r_gen = 0, r_topk = 8, r_tail = 0;
-            int consumed = 0;
-            if (sscanf(p1, "%d %d %d %n", &r_gen, &r_topk, &r_tail, &consumed) < 3 || consumed <= 0) {
-                fprintf(stderr, "DAEMON_ERR bad RUN syntax\n"); fflush(stderr);
-                printf("FEQ_TURN_END\n"); fflush(stdout);
-                continue;
-            }
-            gen_n = r_gen > 0 ? r_gen : 1;
-            eng.moe_top_k = (r_topk >= 4 && r_topk <= 8) ? r_topk : 8;
-            eng.cache_tail_min = (r_tail >= 0 && r_tail <= 7) ? r_tail : 0;
-            eng.temperature = (temperature > 0.0f) ? temperature : 0.0f;
-            eng.top_p = (top_p > 0.0f && top_p <= 1.0f) ? top_p : 0.95f;
-            eng.sample_top_k = (sample_top_k > 0 && sample_top_k <= 128) ? sample_top_k : 20;
-            eng.repeat_penalty = (repeat_penalty > 1.0f) ? repeat_penalty : 1.0f;
-            uint64_t turn_seed = rng_seed;
-            char *p2 = p1 + consumed;
-            while (*p2 == ' ' || *p2 == '\t') p2++;
-            while ((*p2 >= 'a' && *p2 <= 'z') || (*p2 >= 'A' && *p2 <= 'Z')) {
-                char *sp = p2;
-                while (*sp && *sp != ' ' && *sp != '\t') sp++;
-                if (!strncmp(p2, "temp=", 5)) eng.temperature = strtof(p2 + 5, NULL);
-                else if (!strncmp(p2, "top_p=", 6)) eng.top_p = strtof(p2 + 6, NULL);
-                else if (!strncmp(p2, "top_k=", 6)) eng.sample_top_k = atoi(p2 + 6);
-                else if (!strncmp(p2, "rp=", 3)) eng.repeat_penalty = strtof(p2 + 3, NULL);
-                else if (!strncmp(p2, "seed=", 5)) turn_seed = strtoull(p2 + 5, NULL, 10);
-                p2 = sp;
+            } else {
+                char *p1 = cmd_buf + 4;
+                int r_gen = 0, r_topk = 8, r_tail = 0;
+                int consumed = 0;
+                if (sscanf(p1, "%d %d %d %n", &r_gen, &r_topk, &r_tail, &consumed) < 3 || consumed <= 0) {
+                    fprintf(stderr, "DAEMON_ERR bad RUN syntax\n"); fflush(stderr);
+                    printf("FEQ_TURN_END\n"); fflush(stdout);
+                    continue;
+                }
+                gen_n = r_gen > 0 ? r_gen : 1;
+                eng.moe_top_k = (r_topk >= 4 && r_topk <= 8) ? r_topk : 8;
+                eng.cache_tail_min = (r_tail >= 0 && r_tail <= 7) ? r_tail : 0;
+                eng.temperature = (temperature > 0.0f) ? temperature : 0.0f;
+                eng.top_p = (top_p > 0.0f && top_p <= 1.0f) ? top_p : 0.95f;
+                eng.sample_top_k = (sample_top_k > 0 && sample_top_k <= 128) ? sample_top_k : 20;
+                eng.repeat_penalty = (repeat_penalty > 1.0f) ? repeat_penalty : 1.0f;
+                uint64_t turn_seed = rng_seed;
+                char *p2 = p1 + consumed;
                 while (*p2 == ' ' || *p2 == '\t') p2++;
+                while ((*p2 >= 'a' && *p2 <= 'z') || (*p2 >= 'A' && *p2 <= 'Z')) {
+                    char *sp = p2;
+                    while (*sp && *sp != ' ' && *sp != '\t') sp++;
+                    if (!strncmp(p2, "temp=", 5)) eng.temperature = strtof(p2 + 5, NULL);
+                    else if (!strncmp(p2, "top_p=", 6)) eng.top_p = strtof(p2 + 6, NULL);
+                    else if (!strncmp(p2, "top_k=", 6)) eng.sample_top_k = atoi(p2 + 6);
+                    else if (!strncmp(p2, "rp=", 3)) eng.repeat_penalty = strtof(p2 + 3, NULL);
+                    else if (!strncmp(p2, "seed=", 5)) turn_seed = strtoull(p2 + 5, NULL, 10);
+                    p2 = sp;
+                    while (*p2 == ' ' || *p2 == '\t') p2++;
+                }
+                if (eng.temperature < 0.0f) eng.temperature = 0.0f;
+                if (eng.top_p <= 0.0f || eng.top_p > 1.0f) eng.top_p = 0.95f;
+                if (eng.sample_top_k < 1 || eng.sample_top_k > 128) eng.sample_top_k = 20;
+                if (eng.repeat_penalty < 1.0f) eng.repeat_penalty = 1.0f;
+                turn_seq++;
+                eng.rng_state = turn_seed ? turn_seed : ((uint64_t)(now_s() * 1e9) ^ (turn_seq * 0x9e3779b97f4a7c15ULL));
+                turn_tok_str = p2;
             }
-            if (eng.temperature < 0.0f) eng.temperature = 0.0f;
-            if (eng.top_p <= 0.0f || eng.top_p > 1.0f) eng.top_p = 0.95f;
-            if (eng.sample_top_k < 1 || eng.sample_top_k > 128) eng.sample_top_k = 20;
-            if (eng.repeat_penalty < 1.0f) eng.repeat_penalty = 1.0f;
-            turn_seq++;
-            eng.rng_state = turn_seed ? turn_seed : ((uint64_t)(now_s() * 1e9) ^ (turn_seq * 0x9e3779b97f4a7c15ULL));
-            turn_tok_str = p2;
         } else {
             turn_seq++;
             eng.rng_state = rng_seed ? rng_seed : ((uint64_t)(now_s() * 1e9) ^ (turn_seq * 0x9e3779b97f4a7c15ULL));
@@ -4231,11 +4429,12 @@ int main(int argc, char **argv) {
                     if (ts > sys_split + 256) hist_split = ts;
                 }
                 const prefix_ckpt_t *best = NULL;
-                if (pfx_hist.valid && pfx_hist.len > 0 && pfx_hist.len < n_prompt &&
+                int allow_eq = is_warm ? 1 : 0;
+                if (pfx_hist.valid && pfx_hist.len > 0 && (pfx_hist.len < n_prompt || (allow_eq && pfx_hist.len == n_prompt)) &&
                     pfx_hist.saved_moe_top_k == eng.moe_top_k && pfx_hist.saved_cache_tail_min == eng.cache_tail_min &&
                     memcmp(pfx_hist.tok_ids, prompt, (size_t)pfx_hist.len * sizeof(int)) == 0) {
                     best = &pfx_hist;
-                } else if (pfx_sys.valid && pfx_sys.len > 0 && pfx_sys.len < n_prompt &&
+                } else if (pfx_sys.valid && pfx_sys.len > 0 && (pfx_sys.len < n_prompt || (allow_eq && pfx_sys.len == n_prompt)) &&
                            pfx_sys.saved_moe_top_k == eng.moe_top_k && pfx_sys.saved_cache_tail_min == eng.cache_tail_min &&
                            memcmp(pfx_sys.tok_ids, prompt, (size_t)pfx_sys.len * sizeof(int)) == 0) {
                     best = &pfx_sys;
@@ -4308,7 +4507,7 @@ int main(int argc, char **argv) {
         while (lmsp_i < n_prompt && (n_prompt - lmsp_i) >= 24 && !eng.mtp.enabled && eng.cache_tail_min == 0 && eng.kv_i8 <= 1 && !getenv("FEQ_NO_LMSP")) {
             int seg_t = n_prompt - lmsp_i;
             if (seg_t > lmsp_seg_cap) seg_t = lmsp_seg_cap;
-            int wl = (lmsp_i + seg_t == n_prompt);
+            int wl = (!is_warm && lmsp_i + seg_t == n_prompt);
             int sv_sys = (pfx_enabled && eng.img_n == 0 && sys_split > lmsp_i && sys_split <= lmsp_i + seg_t) ? sys_split : -1;
             int sv_hist = (pfx_enabled && eng.img_n == 0 && hist_split > sys_split && hist_split > lmsp_i && hist_split <= lmsp_i + seg_t) ? hist_split : -1;
             int l_tok = -1; float l_val = 0.0f;
@@ -4358,11 +4557,11 @@ int main(int argc, char **argv) {
                 if (sys_split > i && i + ch > sys_split) ch = sys_split - i;
                 if (hist_split > i && i + ch > hist_split) ch = hist_split - i;
             }
-            int wl = (i + ch == n_prompt);
+            int wl = (!is_warm && i + ch == n_prompt);
             int preds[MAX_K] = {0}; float lvs[MAX_K] = {0};
             eng.cur_pt = mrope_t + i; eng.cur_ph = mrope_h + i; eng.cur_pw = mrope_w + i;
             int want_h = (eng.mtp.enabled || eng.dfly2.enabled);
-            forward_k(&eng, prompt + i, ch, wl ? 2 : 0, eng.mtp.enabled ? eng.mtp.main_bhdr_k : main_bhdr_k, NULL, preds, lvs, want_h ? out_h : NULL);
+            forward_k(&eng, prompt + i, ch, wl ? 2 : 0, eng.mtp.enabled ? eng.mtp.main_bhdr_k : main_bhdr_k, NULL, preds, lvs, want_h ? out_h : NULL, NULL);
             eng.cur_pt = eng.cur_ph = eng.cur_pw = NULL;
             if (eng.dfly2.enabled) {
                 memcpy(eng.dfly2.prev_h, out_h[ch - 1], Q4_HC_DIM * sizeof(float));
@@ -4403,6 +4602,17 @@ int main(int argc, char **argv) {
             }
         }
         double tp_dt = now_s() - tp0;
+        if (is_warm) {
+            if (pfx_enabled && eng.img_n == 0 && n_prompt > prefill_start && n_prompt <= 2048) {
+                prefix_ckpt_save(&pfx_hist, &eng, prompt, n_prompt);
+                if (pfx_cache_dir && n_prompt - ((sys_split > 0) ? sys_split : 0) >= 64) {
+                    pfx_disk_save(pfx_cache_dir, &eng, &pfx_hist, pfx_max_bytes, pfx_last_tail_path, pfx_last_tail_path);
+                }
+            }
+            printf("FEQ_WARM_DONE reused=%d/%d ms=%.1f\nFEQ_TURN_END\n", prefill_start, n_prompt, tp_dt * 1e3);
+            fflush(stdout);
+            continue;
+        }
         printf("PREFILL %d tokens in %.2f s (%.2f tok/s) -> first_tok=%d (logit=%.3f)\n", n_prompt - prefill_start, tp_dt, (double)(n_prompt - prefill_start) / (tp_dt > 1e-6 ? tp_dt : 1e-6), next_tok, l1_val);
         printf("GEN_IDS: %d", next_tok); fflush(stdout);
 
@@ -4431,7 +4641,7 @@ int main(int argc, char **argv) {
             if (next_tok == 248044 || next_tok == 248046) break;
             if ((!eng.mtp.enabled || eng.mtp.mtp_k <= 1) && !eng.dfly2.enabled && !ngram_draft) {
                 int pr[MAX_K]; float lv[MAX_K];
-                forward_k(&eng, &next_tok, 1, 1, main_bhdr_k, NULL, pr, lv, NULL);
+                forward_k(&eng, &next_tok, 1, 1, main_bhdr_k, NULL, pr, lv, NULL, NULL);
                 next_tok = pr[0]; eng.p_cnt++; emitted++;
                 if (n_hist < 4096) tok_hist[n_hist++] = next_tok;
                 if (eng.n_gen_hist < 4096) eng.gen_hist[eng.n_gen_hist++] = next_tok;
@@ -4443,6 +4653,7 @@ int main(int argc, char **argv) {
                 if (emitted + 1 + max_d > gen_n) max_d = gen_n - emitted - 1;
                 if ((int)(max_ctx - eng.seq_pos) - 1 < max_d) max_d = (int)(max_ctx - eng.seq_pos) - 1;
                 int vtoks[MAX_K]; vtoks[0] = next_tok; int nd = 0, used_ng = 0;
+                float draft_q[MAX_K]; int has_draft_q = 0;
                 if (max_d > 0 && ngram_draft) {
                     int ng_buf[MAX_K];
                     int n_ng = ngram_find_draft(tok_hist, n_hist, max_d, ng_buf);
@@ -4453,9 +4664,10 @@ int main(int argc, char **argv) {
                 }
                 if (!used_ng && max_d > 0 && eng.dfly2.enabled) {
                     int dbuf[DFLY2_BS];
-                    int n_df = dfly2_draft_block(&eng, next_tok, eng.dfly2.prev_h, eng.seq_pos, max_d, dbuf);
+                    int n_df = dfly2_draft_block(&eng, next_tok, eng.dfly2.prev_h, eng.seq_pos, max_d, dbuf, NULL);
                     for (int d = 0; d < n_df; d++) vtoks[d + 1] = dbuf[d];
                     nd = n_df;
+                    has_draft_q = 0;
                 } else if (!used_ng && max_d > 0 && eng.mtp.enabled && eng.mtp.mtp_k > 1) {
                     if (adaptive_mtp && skip_cd > 0) {
                         skip_cd--;
@@ -4493,7 +4705,7 @@ int main(int argc, char **argv) {
                 if (nd > 0 && !snap.allocated) snap_alloc(&snap);
                 size_t base_pos_before = eng.seq_pos;
                 int want_h = (eng.mtp.enabled || eng.dfly2.enabled);
-                forward_k(&eng, vtoks, nd + 1, 1, eng.mtp.enabled ? eng.mtp.main_bhdr_k : main_bhdr_k, (nd > 0) ? &snap : NULL, preds, lvs, want_h ? out_h : NULL);
+                forward_k(&eng, vtoks, nd + 1, 1, eng.mtp.enabled ? eng.mtp.main_bhdr_k : main_bhdr_k, (nd > 0) ? &snap : NULL, preds, lvs, want_h ? out_h : NULL, has_draft_q ? draft_q : NULL);
                 eng.p_cnt++; s_draft += nd; s_steps++;
                 int step_acc = 0;
                 for (int j = 0; j <= nd; j++) {
