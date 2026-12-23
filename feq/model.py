@@ -109,7 +109,11 @@ class Model:
         mtp_top_k: int = 4,
         adaptive: bool = True,
         repeat_penalty: float = 1.0,
-        repeat_window: int = 64,
+        repeat_window: int = 96,
+        temperature: float = 0.0,
+        top_p: float = 0.95,
+        top_k: int = 20,
+        seed: int = 0,
         max_ctx: int | None = None,
         kv_i8: bool = True,
         kv_glyph: bool = False,
@@ -137,6 +141,10 @@ class Model:
         self.cache_tail_prob = float(cache_tail_prob)
         self.repeat_penalty = float(repeat_penalty)
         self.repeat_window = int(repeat_window)
+        self.temperature = float(temperature)
+        self.top_p = float(top_p)
+        self.sample_top_k = int(top_k)
+        self.seed = int(seed)
         self.kv_i8 = bool(kv_i8)
         self.kv_glyph = bool(kv_glyph)
         if pfx_cache_dir is None:
@@ -385,6 +393,11 @@ class Model:
         image_patches: str | None = None,
         mode_override: str | None = None,
         lru_mb_override: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        sample_top_k: int | None = None,
+        repeat_penalty: float | None = None,
+        seed: int | None = None,
     ) -> list[str]:
         if mode_override is not None:
             if mode_override not in MODES:
@@ -423,8 +436,17 @@ class Model:
             cmd.append("--kv-i8")
         if self.pfx_cache_dir is not None:
             cmd += ["--pfx-cache-dir", str(self.pfx_cache_dir)]
-        if self.repeat_penalty > 1.0:
-            cmd += ["--repeat-penalty", f"{self.repeat_penalty:.3f}", "--repeat-window", str(self.repeat_window)]
+        eff_rp = self.repeat_penalty if repeat_penalty is None else float(repeat_penalty)
+        eff_temp = self.temperature if temperature is None else float(temperature)
+        eff_top_p = self.top_p if top_p is None else float(top_p)
+        eff_top_k = self.sample_top_k if sample_top_k is None else int(sample_top_k)
+        eff_seed = self.seed if seed is None else int(seed)
+        if eff_rp > 1.0:
+            cmd += ["--repeat-penalty", f"{eff_rp:.3f}", "--repeat-window", str(self.repeat_window)]
+        if eff_temp > 0.0:
+            cmd += ["--temp", f"{eff_temp:.4f}", "--top-p", f"{eff_top_p:.4f}", "--top-k", str(eff_top_k)]
+            if eff_seed:
+                cmd += ["--seed", str(eff_seed)]
         if tail_min > 0:
             cmd += ["--cache-tail-min", str(tail_min)]
             if self.cache_tail_prob > 0.0:
@@ -481,6 +503,11 @@ class Model:
         think: bool = True,
         max_tokens: int = 512,
         mode: str | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        repeat_penalty: float | None = None,
+        seed: int | None = None,
         stats_out: dict | None = None,
     ) -> Iterator[str]:
         history: list[tuple[str, str]] = []
@@ -542,7 +569,7 @@ class Model:
                 else:
                     resolved_mode, auto_reason = req_mode, "manual"
                 prompt_ids = build_prompt_ids(self.tok, history, think=think, system=system)
-                top_k, tail_min = MODES[resolved_mode]
+                top_k_moe, tail_min = MODES[resolved_mode]
                 base_stats = {
                     "mode": req_mode,
                     "resolved_mode": resolved_mode,
@@ -557,6 +584,11 @@ class Model:
                 err_lines: list[str] = []
                 turn_completed = False
 
+                eff_temp = self.temperature if temperature is None else max(0.0, float(temperature))
+                eff_top_p = self.top_p if top_p is None else float(top_p)
+                eff_sample_k = self.sample_top_k if top_k is None else int(top_k)
+                eff_rp = self.repeat_penalty if repeat_penalty is None else max(1.0, float(repeat_penalty))
+                eff_seed = self.seed if seed is None else int(seed)
                 if use_daemon:
                     proc = self._ensure_daemon(live_lru_mb)
                     base_stats["lru_mb"] = self._daemon_lru_mb
@@ -564,7 +596,10 @@ class Model:
                     self.last_stats = dict(base_stats)
                     assert proc.stdin is not None and proc.stdout is not None
                     tokens_csv = ",".join(str(x) for x in prompt_ids)
-                    proc.stdin.write(f"RUN {int(max_tokens)} {int(top_k)} {int(tail_min)} {tokens_csv}\n".encode("ascii"))
+                    opts = f"temp={eff_temp:.4f} top_p={eff_top_p:.4f} top_k={eff_sample_k} rp={eff_rp:.3f}"
+                    if eff_seed:
+                        opts += f" seed={eff_seed}"
+                    proc.stdin.write(f"RUN {int(max_tokens)} {int(top_k_moe)} {int(tail_min)} {opts} {tokens_csv}\n".encode("ascii"))
                     proc.stdin.flush()
                 else:
                     total_m = float(self.hw_info.get("total_ram_mib", 0)) if isinstance(self.hw_info, dict) else 0.0
@@ -576,6 +611,11 @@ class Model:
                         image_patches=img_patches_path,
                         mode_override=resolved_mode,
                         lru_mb_override=live_lru_mb,
+                        temperature=eff_temp,
+                        top_p=eff_top_p,
+                        sample_top_k=eff_sample_k,
+                        repeat_penalty=eff_rp,
+                        seed=eff_seed,
                     )
                     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False, bufsize=0)
                     assert proc.stdout is not None
@@ -722,10 +762,19 @@ class Model:
         max_tokens: int = 512,
         image: str | Path | None = None,
         mode: str | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        repeat_penalty: float | None = None,
+        seed: int | None = None,
     ) -> dict:
         stats: dict = {}
         raw = "".join(
-            self.stream(messages=messages, system=system, think=think, max_tokens=max_tokens, image=image, mode=mode, stats_out=stats)
+            self.stream(
+                messages=messages, system=system, think=think, max_tokens=max_tokens, image=image, mode=mode,
+                temperature=temperature, top_p=top_p, top_k=top_k, repeat_penalty=repeat_penalty, seed=seed,
+                stats_out=stats,
+            )
         )
         content, reasoning = _split_think(raw)
         pt = stats.get("prompt_tokens", 0)

@@ -132,6 +132,11 @@ def _make_handler(model: "Model", model_name: str):
             elif "think" in req:
                 think = bool(req["think"])
             mode_ovr = req.get("mode") if req.get("mode") in ("auto", "exact", "turbo", "canp") else None
+            temperature = float(req["temperature"]) if req.get("temperature") is not None else 0.6
+            top_p = float(req["top_p"]) if req.get("top_p") is not None else 0.9
+            top_k = int(req["top_k"]) if req.get("top_k") is not None else 20
+            repeat_penalty = float(req["repeat_penalty"]) if req.get("repeat_penalty") is not None else (1.06 if temperature > 0.0 else 1.0)
+            seed = int(req["seed"]) if req.get("seed") is not None else 0
 
             img_payload = _extract_latest_image(messages)
             cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
@@ -147,7 +152,10 @@ def _make_handler(model: "Model", model_name: str):
                     img_path = tf_ctx.name
 
                 if not stream:
-                    res = model.chat(messages, think=think, max_tokens=max_tokens, image=img_path, mode=mode_ovr)
+                    res = model.chat(
+                        messages, think=think, max_tokens=max_tokens, image=img_path, mode=mode_ovr,
+                        temperature=temperature, top_p=top_p, top_k=top_k, repeat_penalty=repeat_penalty, seed=seed,
+                    )
                     msg: dict = {"role": "assistant", "content": res["content"]}
                     if res["reasoning"]:
                         msg["reasoning_content"] = res["reasoning"]
@@ -171,7 +179,10 @@ def _make_handler(model: "Model", model_name: str):
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                for delta in model.stream(messages=messages, think=think, max_tokens=max_tokens, image=img_path, mode=mode_ovr):
+                for delta in model.stream(
+                    messages=messages, think=think, max_tokens=max_tokens, image=img_path, mode=mode_ovr,
+                    temperature=temperature, top_p=top_p, top_k=top_k, repeat_penalty=repeat_penalty, seed=seed,
+                ):
                     evt = {
                         "id": cid,
                         "object": "chat.completion.chunk",
