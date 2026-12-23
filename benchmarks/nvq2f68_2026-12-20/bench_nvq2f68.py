@@ -1,3 +1,4 @@
+import os
 #!/usr/bin/env python3
 """Standalone interleaved A/B benchmark + accuracy check:
 VQ4_256 u5 vs FEQ-NVQ2F-68 (both MTP K=8 and nospec).
@@ -8,9 +9,9 @@ Resume-safe: skips completed (cycle, item, config) tuples.
 import json, re, statistics, subprocess, sys, time
 from pathlib import Path
 
-FEQ = Path("/Users/dannybouldiez/.gemini/antigravity/scratch/Framework-Engine-Quantized")
-EXAM = Path("/Users/dannybouldiez/.gemini/antigravity/brain/bf51ed4d-56aa-48de-86e6-cb9dbe59c299/scratch/qwen4_exam")
-M = Path("/Users/dannybouldiez/.gemini/antigravity/scratch/qwen4-model")
+FEQ = Path(__file__).resolve().parents[2]
+EXAM = Path(os.environ.get("FEQ_BENCH_PATH", "."))
+M = Path(os.environ.get("FEQ_BENCH_PATH", "."))
 BIN = FEQ / "feq" / "qmxy_qwen4_256"
 OUT_DIR = FEQ / "benchmarks" / "nvq2f68_2026-12-20"
 OUT_JSON = OUT_DIR / "feq-nvq2f68-bench.json"
