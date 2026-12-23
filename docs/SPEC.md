@@ -202,10 +202,10 @@ Designed by **TheAiCollective.art** to eliminate cold NVMe tail misses in SSD-st
    - Symmetric per-head, per-token quantization (`sc = max|v| / 127.0f`, `int8_t[512]` + `float[2]` scales for K and V).
    - **`1.97×` smaller** than `FP16` (`88.0 → 44.7 MiB` @ `max_ctx=4096`, `10L+MTP`), AVX2 `_mm256_cvtepi8_epi32` + `_mm256_fmadd_ps` read path, dynamic `scores` up to full `max_ctx`.
 
-3. **Tiered `2-bit` `vpshufb` Past `KV-Glyph` (`--kv-glyph`, opt-in):**
+3. **Tiered TurboQuant `2-bit + 1-bit QJL` Past `KV-Glyph` (`--kv-glyph`, opt-in; `--kv-i8` remains default):**
    - Keeps first `KV_SINK=4` tokens + rolling `KV_RING=256` Present tokens in exact `INT8` (rollback-safe under `MTP K=8`).
-   - Evicts older Past tokens (`pos >= 260`) into **`2-bit` symmetric Gaussian Lloyd-Max codebook glyphs** (`{-127, -38, +38, +127}` × `rms / 84.0837f`, `64 B` per 256-dim head = **`272 B/tok/layer`**).
-   - Decoded in-register via `_mm_shuffle_epi8` (`vpshufb`) with zero memory table loads: **`14.5 MiB` @ `4K` (`6.07×` vs `FP16`)**, **`96.5 MiB` @ `32K` (`7.3×` vs `FP16`)**.
+   - Evicts older Past tokens (`pos >= 260`) via per-`(layer, kv_head)` SplitMix64 Rademacher signs (`D1`/`D2`) + unitary **`FWHT-256`** + exact 4-level Gaussian Lloyd-Max centroids (`{-1.51041761, -0.45278004, +0.45278004, +1.51041761}`, `64 B/head`) plus **`1-bit` QJL residual signs** on Keys (`32 B/head`, `||r||_2 * sqrt(pi/2) / 16`), unpacked with AVX2 `_mm256_permutevar8x32_ps` (`vpermps`).
+   - Standalone synthetic unit test: outlier KV relRMSE drops **`0.8832 → 0.0309` (`28.6×` lower)** vs unrotated 2-bit LM (`0.3319 → 0.2542` Gaussian). Diverse 500-token needle recall (`240` evicted tokens) matches `--kv-i8` verbatim (`"The secret code word is FALCON-42."`); `--kv-i8` stays default for adversarial/degenerate contexts.
 
 4. **Generated-Only Repeat Penalty (`--repeat-penalty`, default `1.0`):**
    - Optional multiplicative penalty over last `--repeat-window` (default `64`) generated tokens only (skips prompt tokens, EOS `{248044, 248046}`, and `</think>` `248069`). Default stays **`1.0`** to preserve peak `MTP K=8` speculative acceptance (`76.1%`, `avg_toks/step=3.80`).
@@ -213,3 +213,7 @@ Designed by **TheAiCollective.art** to eliminate cold NVMe tail misses in SSD-st
 5. **Separated Prefill vs Decode Telemetry (`PREFILL_STATS` / `LIVE_STATS`):**
    - `PREFILL_STATS <tps> <hit_pct> <nvme_gib> <done> <total>` emitted during prefill chunks only.
    - `LIVE_STATS <tps> <hit_pct> <nvme_gib> <gen_tokens>` emitted strictly during output decoding.
+
+6. **FEQ v3.1 Runtime Upgrade (Zero Weight Changes, 100% Bit-Exact Default Parity):**
+   - **Persistent Condvar-Sleeping PLE Pool + 2-Way `Q8` Dynamic Cache + Layer-0 Async Prefetch:** Replaces per-token `pthread_create`/`join`×16 in `qmxy_q8_pread_batch128` with persistent epoch/atomic-work-stealing worker pool (`g_q8p`, up to 16 workers, 0% idle CPU), upgrades the dynamic PLE cache to **`65,536` `Q8` rows** (`32,768 × 2`, `~8.91 MiB`, 4× old `16,384` FP32 rows), deduplicates & ascending-LBA-sorts cold PLE reads, and overlaps Layer-0 PLE I/O before Layer 0 starts. Measured on `MacBookPro14,2` (`i5-7267U`, 8 GiB): **`PLE` `18.7 → 5.5 ms/batch` (`3.4×` faster)**, warm prefill `7.63s → 6.80s` (`-10.9%`), interleaved `--kv-i8` parity **bit-exact** (`logit 17.646 == 17.646`).
+   - **Loom `FEQGLYP2` Persistent Prefix Cache (`--pfx-cache-dir`, `--pfx-cache-max-mb 512`):** Adds payload FNV-1a integrity checksum (`payload_bytes` + `payload_hash`), TurboQuant `gqjl`/`gqjl_sc` save/load, prompt-end prefix frontier fallback (`n_prompt - 64` for `n_prompt >= 1088`), superseded-tail cleanup, and disk LRU eviction. Verified: `35.1 MB` save `71.5 ms`, restart bit-exact hit `83.8 ms` (`PREFILL 16.92s → 2.60s`), corrupt-file rejection, and `--pfx-cache-max-mb 1` LRU eviction.

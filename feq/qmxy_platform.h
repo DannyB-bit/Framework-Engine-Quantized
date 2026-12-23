@@ -146,9 +146,11 @@
       if (t->h) { WaitForSingleObject(t->h, INFINITE); CloseHandle(t->h); t->h = NULL; }
   }
   static inline void qmxy_mutex_init_safe(qmxy_mutex_t *m) { InitializeCriticalSection(m); }
+  static inline void qmxy_mutex_destroy_safe(qmxy_mutex_t *m) { DeleteCriticalSection(m); }
   static inline void qmxy_mutex_lock(qmxy_mutex_t *m) { EnterCriticalSection(m); }
   static inline void qmxy_mutex_unlock(qmxy_mutex_t *m) { LeaveCriticalSection(m); }
   static inline void qmxy_cond_init_safe(qmxy_cond_t *c) { InitializeConditionVariable(c); }
+  static inline void qmxy_cond_destroy_safe(qmxy_cond_t *c) { (void)c; }
   static inline void qmxy_cond_wait(qmxy_cond_t *c, qmxy_mutex_t *m) { SleepConditionVariableCS(c, m, INFINITE); }
   static inline void qmxy_cond_broadcast(qmxy_cond_t *c) { WakeAllConditionVariable(c); }
   #define QMXY_ALIGN(n) __declspec(align(n))
@@ -255,9 +257,11 @@
   static inline void qmxy_thread_detach(qmxy_thread_t *t) { pthread_detach(*t); }
   static inline void qmxy_thread_join(qmxy_thread_t *t) { pthread_join(*t, NULL); }
   static inline void qmxy_mutex_init_safe(qmxy_mutex_t *m) { pthread_mutex_init(m, NULL); }
+  static inline void qmxy_mutex_destroy_safe(qmxy_mutex_t *m) { pthread_mutex_destroy(m); }
   static inline void qmxy_mutex_lock(qmxy_mutex_t *m) { pthread_mutex_lock(m); }
   static inline void qmxy_mutex_unlock(qmxy_mutex_t *m) { pthread_mutex_unlock(m); }
   static inline void qmxy_cond_init_safe(qmxy_cond_t *c) { pthread_cond_init(c, NULL); }
+  static inline void qmxy_cond_destroy_safe(qmxy_cond_t *c) { pthread_cond_destroy(c); }
   static inline void qmxy_cond_wait(qmxy_cond_t *c, qmxy_mutex_t *m) { pthread_cond_wait(c, m); }
   static inline void qmxy_cond_broadcast(qmxy_cond_t *c) { pthread_cond_broadcast(c); }
   #define QMXY_ALIGN(n) __attribute__((aligned(n)))

@@ -18,6 +18,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #define MAX_K 8
 #define Q4_256_GU_EXP (8192ULL * QMXY_Q4_256_BYTES) // 1,064,960 B = 260 x 4096 B EXACT
@@ -171,52 +176,124 @@ static void quant_k_q4_256(int K, size_t cols, float x_rot[][8192], int8_t xq[][
 #define KV_HOT  (KV_SINK + KV_RING)
 
 typedef struct {
-    int i8;             // 0=FP16, 1=INT8, 2=KV-Glyph (4 sink + 256 ring INT8 + 2-bit vpshufb past glyphs)
+    int i8;             // 0=FP16, 1=INT8, 2=TurboQuant KV-Glyph (4 sink + 256 ring INT8 + FWHT-256 2-bit LM + 1-bit QJL K)
     uint16_t *k16, *v16;
     int8_t   *k8,  *v8;
     float    *ks,  *vs;
-    uint8_t  *gk,  *gv; // [max_ctx * 128]: 4x 2-bit codes/byte -> 64 B per 256-dim KV head
-    float    *gks, *gvs;// [max_ctx * 2]: per-head RMS / 84.0837f scale
+    uint8_t  *gk,  *gv;   // [max_ctx * 128]: 4x 2-bit Lloyd-Max codes/byte -> 64 B per 256-dim KV head
+    float    *gks, *gvs;  // [max_ctx * 2]: per-head norm / 16 scale
+    uint8_t  *gqjl;       // [max_ctx * 64]: 1-bit QJL residual signs -> 32 B per 256-dim Key head
+    float    *gqjl_sc;    // [max_ctx * 2]: per-head ||r||_2 * sqrt(pi/2) / 16 scale
+    int8_t    d1[2][256]; // deterministic per-(layer, kv_head) Rademacher signs in {-1, +1}
+    int8_t    d2[2][256]; // independent QJL Rademacher signs in {-1, +1}
 } kv_cache_t;
 
-#ifndef QMXY_ENG_AVX2
-static const int8_t g_kv_lm4_i8[4] = { -127, -38, 38, 127 };
-#endif
+static const float g_kv_lm4_f32[4] = { -1.51041761f, -0.45278004f, 0.45278004f, 1.51041761f };
 
-static inline void kv_glyph_encode_256(const int8_t *src_i8, float src_sc, uint8_t *dst64, float *dst_sc) {
-    float ssq = 0.0f;
-    for (int j = 0; j < 256; j++) { float v = (float)src_i8[j]; ssq += v * v; }
-    float rms_i8 = sqrtf(ssq * (1.0f / 256.0f));
-    float rms = rms_i8 * src_sc;
-    float t_pos = 0.9816f * rms_i8;
-    float t_neg = -t_pos;
-    *dst_sc = (rms > 1e-12f) ? (rms * (1.0f / 84.0837f)) : 0.0f;
-    for (int b = 0; b < 64; b++) {
-        uint8_t pk = 0;
-        for (int k = 0; k < 4; k++) {
-            float v = (float)src_i8[b * 4 + k];
-            uint8_t q = (v < t_neg) ? 0 : ((v < 0.0f) ? 1 : ((v < t_pos) ? 2 : 3));
-            pk |= (uint8_t)(q << (k * 2));
+static inline uint64_t kv_splitmix64(uint64_t *s) {
+    uint64_t z = (*s += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+static void kv_init_rademacher(kv_cache_t *kv, uint64_t seed) {
+    uint64_t st = seed;
+    for (int kvh = 0; kvh < 2; kvh++) {
+        for (int j = 0; j < 256; j += 64) {
+            uint64_t r1 = kv_splitmix64(&st), r2 = kv_splitmix64(&st);
+            for (int b = 0; b < 64; b++) {
+                kv->d1[kvh][j + b] = ((r1 >> b) & 1ULL) ? 1 : -1;
+                kv->d2[kvh][j + b] = ((r2 >> b) & 1ULL) ? 1 : -1;
+            }
         }
-        dst64[b] = pk;
     }
 }
 
-static inline float kv_glyph_dot_256(const float *qvec, const uint8_t *g64, float gsc) {
+static inline void kv_fwht256_inplace(float x[256]) {
+    for (int step = 1; step < 256; step <<= 1) {
+        int stride = step << 1;
+        for (int i = 0; i < 256; i += stride) {
+            for (int j = 0; j < step; j++) {
+                float a = x[i + j], b = x[i + j + step];
+                x[i + j] = a + b;
+                x[i + j + step] = a - b;
+            }
+        }
+    }
+    const float inv = 1.0f / 16.0f;
+    for (int i = 0; i < 256; i++) x[i] *= inv;
+}
+
+static inline void kv_glyph_encode_256(const int8_t *src_i8, float src_sc,
+                                       const int8_t d1[256], const int8_t d2[256],
+                                       uint8_t *dst64, float *dst_sc,
+                                       uint8_t *qjl32, float *qjl_sc) {
+    float xf[256], rot[256];
+    float ssq = 0.0f;
+    for (int j = 0; j < 256; j++) {
+        float v = (float)src_i8[j] * src_sc;
+        xf[j] = v;
+        ssq += v * v;
+    }
+    float norm = sqrtf(ssq);
+    if (norm <= 1e-12f) {
+        memset(dst64, 0, 64);
+        *dst_sc = 0.0f;
+        if (qjl32) memset(qjl32, 0, 32);
+        if (qjl_sc) *qjl_sc = 0.0f;
+        return;
+    }
+    float inv_norm = 1.0f / norm;
+    for (int j = 0; j < 256; j++) rot[j] = xf[j] * inv_norm * (float)d1[j];
+    kv_fwht256_inplace(rot);
+    *dst_sc = norm * (1.0f / 16.0f);
+    float z_hat[256];
+    for (int b = 0; b < 64; b++) {
+        uint8_t pk = 0;
+        for (int k = 0; k < 4; k++) {
+            int idx = b * 4 + k;
+            float z = rot[idx] * 16.0f;
+            uint8_t q = (z < -0.9816f) ? 0 : ((z < 0.0f) ? 1 : ((z < 0.9816f) ? 2 : 3));
+            pk |= (uint8_t)(q << (k * 2));
+            z_hat[idx] = g_kv_lm4_f32[q];
+        }
+        dst64[b] = pk;
+    }
+    if (qjl32 && qjl_sc) {
+        float x_hat[256], res_rot[256];
+        for (int j = 0; j < 256; j++) x_hat[j] = z_hat[j] * (1.0f / 16.0f);
+        kv_fwht256_inplace(x_hat);
+        float rssq = 0.0f;
+        for (int j = 0; j < 256; j++) {
+            float r = xf[j] - x_hat[j] * (float)d1[j] * norm;
+            rssq += r * r;
+            res_rot[j] = r * (float)d2[j];
+        }
+        float r_norm = sqrtf(rssq);
+        kv_fwht256_inplace(res_rot);
+        *qjl_sc = r_norm * (1.25331414f / 16.0f);
+        for (int b = 0; b < 32; b++) {
+            uint8_t pk = 0;
+            for (int k = 0; k < 8; k++) {
+                if (res_rot[b * 8 + k] >= 0.0f) pk |= (uint8_t)(1u << k);
+            }
+            qjl32[b] = pk;
+        }
+    }
+}
+
+static inline float kv_glyph_dot_256(const float *q_r1, const uint8_t *g64, float gsc) {
 #ifdef QMXY_ENG_AVX2
-    const __m128i lut = _mm_setr_epi8(-127, -38, 38, 127, 0,0,0,0, 0,0,0,0, 0,0,0,0);
-    const __m128i m3  = _mm_set1_epi8(3);
+    const __m256 lut = _mm256_setr_ps(-1.51041761f, -0.45278004f, 0.45278004f, 1.51041761f, 0,0,0,0);
+    const __m256i sh = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m256i m3 = _mm256_set1_epi32(3);
     __m256 acc = _mm256_setzero_ps();
     for (int b = 0; b < 64; b += 2) {
         uint32_t w = (uint32_t)g64[b] | ((uint32_t)g64[b + 1] << 8);
-        __m128i idx = _mm_setr_epi8(
-            (char)(w & 3), (char)((w >> 2) & 3), (char)((w >> 4) & 3), (char)((w >> 6) & 3),
-            (char)((w >> 8) & 3), (char)((w >> 10) & 3), (char)((w >> 12) & 3), (char)((w >> 14) & 3),
-            0,0,0,0, 0,0,0,0
-        );
-        __m128i q8 = _mm_shuffle_epi8(lut, _mm_and_si128(idx, m3));
-        __m256 qf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8));
-        acc = _mm256_fmadd_ps(_mm256_loadu_ps(qvec + b * 4), qf, acc);
+        __m256i idx = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w), sh), m3);
+        __m256 qf = _mm256_permutevar8x32_ps(lut, idx);
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(q_r1 + b * 4), qf, acc);
     }
     float o[8]; _mm256_storeu_ps(o, acc);
     return (o[0]+o[1]+o[2]+o[3]+o[4]+o[5]+o[6]+o[7]) * gsc;
@@ -224,56 +301,79 @@ static inline float kv_glyph_dot_256(const float *qvec, const uint8_t *g64, floa
     float d = 0.0f;
     for (int b = 0; b < 64; b++) {
         uint8_t pk = g64[b];
-        d += qvec[b * 4 + 0] * (float)g_kv_lm4_i8[pk & 3];
-        d += qvec[b * 4 + 1] * (float)g_kv_lm4_i8[(pk >> 2) & 3];
-        d += qvec[b * 4 + 2] * (float)g_kv_lm4_i8[(pk >> 4) & 3];
-        d += qvec[b * 4 + 3] * (float)g_kv_lm4_i8[(pk >> 6) & 3];
+        d += q_r1[b * 4 + 0] * g_kv_lm4_f32[pk & 3];
+        d += q_r1[b * 4 + 1] * g_kv_lm4_f32[(pk >> 2) & 3];
+        d += q_r1[b * 4 + 2] * g_kv_lm4_f32[(pk >> 4) & 3];
+        d += q_r1[b * 4 + 3] * g_kv_lm4_f32[(pk >> 6) & 3];
     }
     return d * gsc;
 #endif
 }
 
-static inline void kv_glyph_axpy_256(float *oh, float vw_s, const uint8_t *g64) {
+static inline float kv_glyph_qjl_dot_256(const float *q_r2, const uint8_t *qjl32, float qjl_sc) {
+    if (qjl_sc <= 0.0f) return 0.0f;
 #ifdef QMXY_ENG_AVX2
-    const __m128i lut = _mm_setr_epi8(-127, -38, 38, 127, 0,0,0,0, 0,0,0,0, 0,0,0,0);
-    const __m128i m3  = _mm_set1_epi8(3);
+    const __m256i bits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i z0 = _mm256_setzero_si256();
+    const __m256 pos1 = _mm256_set1_ps(1.0f), neg1 = _mm256_set1_ps(-1.0f);
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < 32; b++) {
+        __m256i m = _mm256_cmpgt_epi32(_mm256_and_si256(_mm256_set1_epi32((int)qjl32[b]), bits), z0);
+        __m256 sgn = _mm256_blendv_ps(neg1, pos1, _mm256_castsi256_ps(m));
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(q_r2 + b * 8), sgn, acc);
+    }
+    float o[8]; _mm256_storeu_ps(o, acc);
+    return (o[0]+o[1]+o[2]+o[3]+o[4]+o[5]+o[6]+o[7]) * qjl_sc;
+#else
+    float d = 0.0f;
+    for (int b = 0; b < 32; b++) {
+        uint8_t pk = qjl32[b];
+        for (int k = 0; k < 8; k++) d += ((pk >> k) & 1u) ? q_r2[b * 8 + k] : -q_r2[b * 8 + k];
+    }
+    return d * qjl_sc;
+#endif
+}
+
+static inline void kv_glyph_axpy_256(float *oh_rot, float vw_s, const uint8_t *g64) {
+#ifdef QMXY_ENG_AVX2
+    const __m256 lut = _mm256_setr_ps(-1.51041761f, -0.45278004f, 0.45278004f, 1.51041761f, 0,0,0,0);
+    const __m256i sh = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m256i m3 = _mm256_set1_epi32(3);
     __m256 vw = _mm256_set1_ps(vw_s);
     for (int b = 0; b < 64; b += 2) {
         uint32_t w = (uint32_t)g64[b] | ((uint32_t)g64[b + 1] << 8);
-        __m128i idx = _mm_setr_epi8(
-            (char)(w & 3), (char)((w >> 2) & 3), (char)((w >> 4) & 3), (char)((w >> 6) & 3),
-            (char)((w >> 8) & 3), (char)((w >> 10) & 3), (char)((w >> 12) & 3), (char)((w >> 14) & 3),
-            0,0,0,0, 0,0,0,0
-        );
-        __m128i q8 = _mm_shuffle_epi8(lut, _mm_and_si128(idx, m3));
-        __m256 qf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q8));
-        _mm256_storeu_ps(oh + b * 4, _mm256_fmadd_ps(vw, qf, _mm256_loadu_ps(oh + b * 4)));
+        __m256i idx = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w), sh), m3);
+        __m256 qf = _mm256_permutevar8x32_ps(lut, idx);
+        _mm256_storeu_ps(oh_rot + b * 4, _mm256_fmadd_ps(vw, qf, _mm256_loadu_ps(oh_rot + b * 4)));
     }
 #else
     for (int b = 0; b < 64; b++) {
         uint8_t pk = g64[b];
-        oh[b * 4 + 0] += vw_s * (float)g_kv_lm4_i8[pk & 3];
-        oh[b * 4 + 1] += vw_s * (float)g_kv_lm4_i8[(pk >> 2) & 3];
-        oh[b * 4 + 2] += vw_s * (float)g_kv_lm4_i8[(pk >> 4) & 3];
-        oh[b * 4 + 3] += vw_s * (float)g_kv_lm4_i8[(pk >> 6) & 3];
+        oh_rot[b * 4 + 0] += vw_s * g_kv_lm4_f32[pk & 3];
+        oh_rot[b * 4 + 1] += vw_s * g_kv_lm4_f32[(pk >> 2) & 3];
+        oh_rot[b * 4 + 2] += vw_s * g_kv_lm4_f32[(pk >> 4) & 3];
+        oh_rot[b * 4 + 3] += vw_s * g_kv_lm4_f32[(pk >> 6) & 3];
     }
 #endif
 }
 
-static int kv_cache_alloc(kv_cache_t *kv, size_t max_ctx, int i8) {
+static int kv_cache_alloc(kv_cache_t *kv, size_t max_ctx, int i8, uint64_t seed) {
     memset(kv, 0, sizeof(*kv));
     kv->i8 = (i8 == 2) ? 2 : (i8 ? 1 : 0);
     if (kv->i8 == 2) {
         size_t hot = (max_ctx < KV_HOT) ? max_ctx : KV_HOT;
-        kv->k8  = calloc(hot * 512, 1);
-        kv->v8  = calloc(hot * 512, 1);
-        kv->ks  = calloc(hot * 2, sizeof(float));
-        kv->vs  = calloc(hot * 2, sizeof(float));
-        kv->gk  = calloc(max_ctx * 128, 1);
-        kv->gv  = calloc(max_ctx * 128, 1);
-        kv->gks = calloc(max_ctx * 2, sizeof(float));
-        kv->gvs = calloc(max_ctx * 2, sizeof(float));
-        return (kv->k8 && kv->v8 && kv->ks && kv->vs && kv->gk && kv->gv && kv->gks && kv->gvs) ? 0 : -1;
+        kv_init_rademacher(kv, seed);
+        kv->k8      = calloc(hot * 512, 1);
+        kv->v8      = calloc(hot * 512, 1);
+        kv->ks      = calloc(hot * 2, sizeof(float));
+        kv->vs      = calloc(hot * 2, sizeof(float));
+        kv->gk      = calloc(max_ctx * 128, 1);
+        kv->gv      = calloc(max_ctx * 128, 1);
+        kv->gks     = calloc(max_ctx * 2, sizeof(float));
+        kv->gvs     = calloc(max_ctx * 2, sizeof(float));
+        kv->gqjl    = calloc(max_ctx * 64, 1);
+        kv->gqjl_sc = calloc(max_ctx * 2, sizeof(float));
+        return (kv->k8 && kv->v8 && kv->ks && kv->vs && kv->gk && kv->gv && kv->gks && kv->gvs && kv->gqjl && kv->gqjl_sc) ? 0 : -1;
     }
     if (kv->i8 == 1) {
         kv->k8 = calloc(max_ctx * 512, 1);
@@ -298,6 +398,8 @@ static void kv_cache_zero(kv_cache_t *kv, size_t max_ctx) {
         memset(kv->gv, 0, max_ctx * 128);
         memset(kv->gks, 0, max_ctx * 2 * sizeof(float));
         memset(kv->gvs, 0, max_ctx * 2 * sizeof(float));
+        memset(kv->gqjl, 0, max_ctx * 64);
+        memset(kv->gqjl_sc, 0, max_ctx * 2 * sizeof(float));
     } else if (kv->i8 == 1) {
         memset(kv->k8, 0, max_ctx * 512);
         memset(kv->v8, 0, max_ctx * 512);
@@ -365,10 +467,26 @@ typedef struct {
 
     int      emb_cache_tok[64];
     float    emb_cache_val[64][Q4_HIDDEN];
-    int      eng_cache_sh[16384];
-    uint32_t eng_cache_row[16384];
-    float    eng_cache_val[16384][128];
-    uint64_t eng_cache_hits, eng_cache_misses;
+    // Compressed 2-way associative PLE cache (32,768 sets x 2 ways = 65,536 Q8 rows ~ 8.91 MiB; 4x old capacity!)
+    int32_t  ple_sh[65536];
+    uint32_t ple_row[65536];
+    uint16_t ple_sc[65536];
+    int8_t   ple_q[65536][128];
+    uint8_t  ple_victim[32768];
+    uint64_t eng_cache_hits, eng_cache_misses, eng_dedup_saved;
+    // Pending Layer-0 async PLE prefetch state
+    int      ple_pf_active;
+    int      ple_pf_K;
+    int      ple_pf_n_raw, ple_pf_n_uniq;
+    int      ple_pf_sh[MAX_K * 16];
+    uint32_t ple_pf_lr[MAX_K * 16];
+    int      ple_pf_slot[MAX_K * 16];
+    int      ple_pf_uniq_idx[MAX_K * 16];
+    int      ple_pf_uniq_sh[MAX_K * 16];
+    uint32_t ple_pf_uniq_lr[MAX_K * 16];
+    int8_t   ple_pf_uniq_q[MAX_K * 16][128];
+    uint16_t ple_pf_uniq_sc[MAX_K * 16];
+    float    ple_pf_emb[MAX_K][Q4_HIDDEN];
 
     const uint16_t *p_hc_norm_a[Q4_NUM_LAYERS], *p_hc_norm_m[Q4_NUM_LAYERS], *p_hc_norm_f;
     const uint8_t  *p_hc_dn_a[Q4_NUM_LAYERS], *p_hc_up_a[Q4_NUM_LAYERS], *p_hc_inj_a[Q4_NUM_LAYERS];
@@ -479,17 +597,56 @@ typedef struct {
     int      allocated;
 } snap_t;
 
-static void ple_forward_batch(eng_t *e, const int *toks, int K, float x_hyper[][Q4_HC_DIM], snap_t *snaps) {
-    static float emb[MAX_K][Q4_HIDDEN];
-    qmxy_q8_req_t reqs[MAX_K * 16];
-    uint32_t req_sl[MAX_K * 16];
-    int req_sh[MAX_K * 16];
-    size_t req_lr[MAX_K * 16];
-    int n_req = 0;
+static inline uint32_t ple_hash_set(int sh, uint32_t lr) {
+    uint32_t x = ((uint32_t)sh * 2654435761u) ^ (lr * 2246822519u);
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15;
+    return x & 32767u;
+}
+
+static inline void ple_dequant_q8(const int8_t q[128], uint16_t sc_u16, float dst[128]) {
+    float sc = qmxy_f16_to_f32(sc_u16);
+    for (int j = 0; j < 128; j++) dst[j] = (float)q[j] * sc;
+}
+
+static inline int ple_cache_lookup(eng_t *e, int sh, uint32_t lr, float dst[128]) {
+    uint32_t s = ple_hash_set(sh, lr) << 1;
+    if (e->ple_sh[s] == sh && e->ple_row[s] == lr) {
+        ple_dequant_q8(e->ple_q[s], e->ple_sc[s], dst);
+        e->ple_victim[s >> 1] = 1;
+        return 1;
+    }
+    if (e->ple_sh[s + 1] == sh && e->ple_row[s + 1] == lr) {
+        ple_dequant_q8(e->ple_q[s + 1], e->ple_sc[s + 1], dst);
+        e->ple_victim[s >> 1] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+static inline void ple_cache_insert(eng_t *e, int sh, uint32_t lr, const int8_t q[128], uint16_t sc_u16) {
+    uint32_t set = ple_hash_set(sh, lr);
+    uint32_t s = set << 1;
+    if (e->ple_sh[s] == sh && e->ple_row[s] == lr) { e->ple_victim[set] = 1; return; }
+    if (e->ple_sh[s + 1] == sh && e->ple_row[s + 1] == lr) { e->ple_victim[set] = 0; return; }
+    uint32_t w = (e->ple_sh[s] < 0) ? 0 : ((e->ple_sh[s + 1] < 0) ? 1 : (e->ple_victim[set] & 1u));
+    e->ple_sh[s + w] = sh;
+    e->ple_row[s + w] = lr;
+    e->ple_sc[s + w] = sc_u16;
+    memcpy(e->ple_q[s + w], q, 128);
+    e->ple_victim[set] = (uint8_t)(w ^ 1u);
+}
+
+static void ple_prefetch_begin(eng_t *e, const int *toks, int K) {
+    e->ple_pf_active = 0;
+    e->ple_pf_K = K;
+    e->ple_pf_n_raw = 0;
+    e->ple_pf_n_uniq = 0;
+    int64_t ctx0 = e->ple_ctx[0], ctx1 = e->ple_ctx[1];
+    int n_raw = 0;
     for (int t = 0; t < K; t++) {
         int token_id = toks[t];
-        uint64_t t1 = (token_id == e->eos_id) ? (uint64_t)e->eos_id : (uint64_t)e->ple_ctx[1];
-        uint64_t t2 = (token_id == e->eos_id) ? (uint64_t)e->eos_id : (uint64_t)e->ple_ctx[0];
+        uint64_t t1 = (token_id == e->eos_id) ? (uint64_t)e->eos_id : (uint64_t)ctx1;
+        uint64_t t2 = (token_id == e->eos_id) ? (uint64_t)e->eos_id : (uint64_t)ctx0;
         uint64_t shifted[3] = { (uint64_t)token_id, t1, t2 };
         for (int ng = 2; ng <= 3; ng++) {
             int st = (ng - 2) * 8;
@@ -500,35 +657,87 @@ static void ple_forward_batch(eng_t *e, const int *toks, int K, float x_hyper[][
                 int gh = st + h; int64_t vs = e->ple_vsizes[gh];
                 int64_t rid = ms % vs; if (rid < 0) rid += vs;
                 int64_t gid = rid + e->ple_offsets[gh];
-                int sh = (int)(gid / 1250028); size_t lr = (size_t)(gid % 1250028);
-                uint32_t sl = (((uint32_t)sh * 2654435761u) ^ ((uint32_t)lr * 2246822519u)) & 16383u;
-                if (e->eng_cache_sh[sl] == sh && e->eng_cache_row[sl] == (uint32_t)lr) {
-                    memcpy(emb[t] + gh * 128, e->eng_cache_val[sl], 128 * sizeof(float)); e->eng_cache_hits++;
+                int sh = (int)(gid / 1250028); uint32_t lr = (uint32_t)(gid % 1250028);
+                int slot = t * 16 + gh;
+                if (ple_cache_lookup(e, sh, lr, e->ple_pf_emb[t] + gh * 128)) {
+                    e->eng_cache_hits++;
                 } else {
-                    reqs[n_req] = (qmxy_q8_req_t){
-                        e->eng_part[sh] ? e->fd_eng_b_q : e->fd_eng_a_q,
-                        e->eng_part[sh] ? e->fd_eng_b_s : e->fd_eng_a_s,
-                        e->eng_q_off[sh], e->eng_s_off[sh], lr, emb[t] + gh * 128
-                    };
-                    req_sl[n_req] = sl; req_sh[n_req] = sh; req_lr[n_req] = lr; n_req++; e->eng_cache_misses++;
+                    e->ple_pf_sh[n_raw] = sh;
+                    e->ple_pf_lr[n_raw] = lr;
+                    e->ple_pf_slot[n_raw] = slot;
+                    n_raw++;
+                    e->eng_cache_misses++;
                 }
             }
         }
+        if (token_id == e->eos_id) { ctx0 = e->eos_id; ctx1 = e->eos_id; }
+        else { ctx0 = ctx1; ctx1 = token_id; }
+    }
+    e->ple_pf_n_raw = n_raw;
+    if (n_raw == 0) { e->ple_pf_active = 1; return; }
+    int ord[MAX_K * 16];
+    uint64_t key_hi[MAX_K * 16];
+    for (int i = 0; i < n_raw; i++) {
+        ord[i] = i;
+        int sh = e->ple_pf_sh[i];
+        key_hi[i] = ((uint64_t)(e->eng_part[sh] ? 1u : 0u) << 56) | (e->eng_q_off[sh] + (uint64_t)e->ple_pf_lr[i] * 128ULL);
+    }
+    for (int a = 1; a < n_raw; a++) {
+        int oi = ord[a], b = a - 1;
+        uint64_t kv = key_hi[oi];
+        while (b >= 0 && key_hi[ord[b]] > kv) { ord[b + 1] = ord[b]; b--; }
+        ord[b + 1] = oi;
+    }
+    qmxy_q8_raw_req_t reqs[MAX_K * 16];
+    int nu = 0;
+    for (int k = 0; k < n_raw; k++) {
+        int i = ord[k];
+        int sh = e->ple_pf_sh[i];
+        uint32_t lr = e->ple_pf_lr[i];
+        if (nu > 0 && sh == e->ple_pf_uniq_sh[nu - 1] && lr == e->ple_pf_uniq_lr[nu - 1]) {
+            e->ple_pf_uniq_idx[i] = nu - 1;
+        } else {
+            e->ple_pf_uniq_sh[nu] = sh;
+            e->ple_pf_uniq_lr[nu] = lr;
+            e->ple_pf_uniq_idx[i] = nu;
+            reqs[nu] = (qmxy_q8_raw_req_t){
+                e->eng_part[sh] ? e->fd_eng_b_q : e->fd_eng_a_q,
+                e->eng_part[sh] ? e->fd_eng_b_s : e->fd_eng_a_s,
+                e->eng_q_off[sh], e->eng_s_off[sh], (size_t)lr,
+                e->ple_pf_uniq_q[nu], &e->ple_pf_uniq_sc[nu]
+            };
+            nu++;
+        }
+    }
+    e->ple_pf_n_uniq = nu;
+    e->eng_dedup_saved += (uint64_t)(n_raw - nu);
+    if (qmxy_q8_pread_batch128_raw_begin(reqs, nu, (e->io_threads < 16 ? e->io_threads : 16)) != 0) exit(15);
+    e->ple_pf_active = 1;
+}
+
+static void ple_forward_batch(eng_t *e, const int *toks, int K, float x_hyper[][Q4_HC_DIM], snap_t *snaps) {
+    if (!e->ple_pf_active || e->ple_pf_K != K) ple_prefetch_begin(e, toks, K);
+    if (e->ple_pf_n_uniq > 0) {
+        if (qmxy_q8_pread_batch128_raw_wait() != 0) exit(15);
+        for (int u = 0; u < e->ple_pf_n_uniq; u++) {
+            ple_cache_insert(e, e->ple_pf_uniq_sh[u], e->ple_pf_uniq_lr[u], e->ple_pf_uniq_q[u], e->ple_pf_uniq_sc[u]);
+        }
+        for (int i = 0; i < e->ple_pf_n_raw; i++) {
+            int u = e->ple_pf_uniq_idx[i];
+            int sl = e->ple_pf_slot[i];
+            ple_dequant_q8(e->ple_pf_uniq_q[u], e->ple_pf_uniq_sc[u], e->ple_pf_emb[sl / 16] + (sl % 16) * 128);
+        }
+    }
+    e->ple_pf_active = 0;
+    for (int t = 0; t < K; t++) {
+        int token_id = toks[t];
         if (token_id == e->eos_id) { e->ple_ctx[0] = e->eos_id; e->ple_ctx[1] = e->eos_id; }
         else { e->ple_ctx[0] = e->ple_ctx[1]; e->ple_ctx[1] = token_id; }
         if (snaps && t < K - 1) { snaps->ple_ctx[t][0] = e->ple_ctx[0]; snaps->ple_ctx[t][1] = e->ple_ctx[1]; }
     }
-    if (n_req > 0) {
-        if (qmxy_q8_pread_batch128(reqs, n_req, (e->io_threads < 16 ? e->io_threads : 16)) != 0) exit(15);
-        for (int i = 0; i < n_req; i++) {
-            uint32_t sl = req_sl[i];
-            e->eng_cache_sh[sl] = req_sh[i]; e->eng_cache_row[sl] = (uint32_t)req_lr[i];
-            memcpy(e->eng_cache_val[sl], reqs[i].dst, 128 * sizeof(float));
-        }
-    }
     static float key[MAX_K][Q4_HC_DIM], key_n[Q4_HC_DIM], q_n[Q4_HC_DIM], val[MAX_K][Q4_HIDDEN], gv[Q4_HC_DIM], gvn[Q4_HC_DIM], co[Q4_HC_DIM];
     const float *emb_p[MAX_K]; float *key_p[MAX_K], *val_p[MAX_K];
-    for (int t = 0; t < K; t++) { emb_p[t] = emb[t]; key_p[t] = key[t]; val_p[t] = val[t]; }
+    for (int t = 0; t < K; t++) { emb_p[t] = e->ple_pf_emb[t]; key_p[t] = key[t]; val_p[t] = val[t]; }
     qmxy_f16_matvec_batch_mt(get_e16(e, "model.language_model.layers.1.ple.key_proj.weight"), Q4_HC_DIM, Q4_HIDDEN, K, emb_p, key_p, e->num_threads);
     qmxy_f16_matvec_batch_mt(get_e16(e, "model.language_model.layers.1.ple.value_proj.weight"), Q4_HIDDEN, Q4_HIDDEN, K, emb_p, val_p, e->num_threads);
     float inv_sq = 1.0f / sqrtf((float)Q4_HIDDEN);
@@ -809,9 +1018,13 @@ static void full_attn_batch_impl(const eng_t *e, const uint8_t *wq, const uint8_
                 size_t old = pos - KV_RING;
                 for (int kvh = 0; kvh < 2; kvh++) {
                     kv_glyph_encode_256(kv->k8 + slot * 512 + kvh * 256, kv->ks[slot * 2 + kvh],
-                                        kv->gk + old * 128 + kvh * 64, &kv->gks[old * 2 + kvh]);
+                                        kv->d1[kvh], kv->d2[kvh],
+                                        kv->gk + old * 128 + kvh * 64, &kv->gks[old * 2 + kvh],
+                                        kv->gqjl + old * 64 + kvh * 32, &kv->gqjl_sc[old * 2 + kvh]);
                     kv_glyph_encode_256(kv->v8 + slot * 512 + kvh * 256, kv->vs[slot * 2 + kvh],
-                                        kv->gv + old * 128 + kvh * 64, &kv->gvs[old * 2 + kvh]);
+                                        kv->d1[kvh], kv->d2[kvh],
+                                        kv->gv + old * 128 + kvh * 64, &kv->gvs[old * 2 + kvh],
+                                        NULL, NULL);
                 }
             }
             for (int kvh = 0; kvh < 2; kvh++) {
@@ -864,12 +1077,23 @@ static void full_attn_batch_impl(const eng_t *e, const uint8_t *wq, const uint8_
             for (int i = 0; i < 512; i++) { ck[i] = qmxy_f32_to_f16(((const float *)kh)[i]); cv[i] = qmxy_f32_to_f16(vc[t][i]); }
         }
         size_t len = pos + 1, win = e->max_ctx, st = (len > win) ? (len - win) : 0, span = len - st;
+        int has_glyph = (kv->i8 == 2 && pos >= KV_SINK + KV_RING && st < pos + 1 - KV_RING);
         for (int h = 0; h < 16; h++) {
             int kvh = h / 8; const float *qvec = qh[h];
+            float q_r1[256], q_r2[256];
+            if (has_glyph) {
+                for (int j = 0; j < 256; j++) {
+                    q_r1[j] = qvec[j] * (float)kv->d1[kvh][j];
+                    q_r2[j] = qvec[j] * (float)kv->d2[kvh][j];
+                }
+                kv_fwht256_inplace(q_r1);
+                kv_fwht256_inplace(q_r2);
+            }
             for (size_t si = 0; si < span; si++) {
                 size_t tp = st + si;
                 if (kv->i8 == 2 && tp >= KV_SINK && tp + KV_RING <= pos) {
-                    scores[si] = kv_glyph_dot_256(qvec, kv->gk + tp * 128 + kvh * 64, kv->gks[tp * 2 + kvh] * scale);
+                    scores[si] = kv_glyph_dot_256(q_r1, kv->gk + tp * 128 + kvh * 64, kv->gks[tp * 2 + kvh] * scale)
+                               + kv_glyph_qjl_dot_256(q_r2, kv->gqjl + tp * 64 + kvh * 32, kv->gqjl_sc[tp * 2 + kvh] * scale);
                 } else if (kv->i8 >= 1) {
                     size_t sl = (kv->i8 == 2) ? ((tp < KV_SINK) ? tp : (KV_SINK + ((tp - KV_SINK) & (KV_RING - 1)))) : tp;
                     const int8_t *kt = kv->k8 + sl * 512 + kvh * 256;
@@ -901,10 +1125,12 @@ static void full_attn_batch_impl(const eng_t *e, const uint8_t *wq, const uint8_
             }
             qmxy_softmax(scores, span);
             float *oh = acat + h * 256; memset(oh, 0, 256 * sizeof(float));
+            float oh_rot[256];
+            if (has_glyph) memset(oh_rot, 0, sizeof(oh_rot));
             for (size_t si = 0; si < span; si++) {
                 size_t tp = st + si;
                 if (kv->i8 == 2 && tp >= KV_SINK && tp + KV_RING <= pos) {
-                    kv_glyph_axpy_256(oh, scores[si] * kv->gvs[tp * 2 + kvh], kv->gv + tp * 128 + kvh * 64);
+                    kv_glyph_axpy_256(oh_rot, scores[si] * kv->gvs[tp * 2 + kvh], kv->gv + tp * 128 + kvh * 64);
                 } else if (kv->i8 >= 1) {
                     size_t sl = (kv->i8 == 2) ? ((tp < KV_SINK) ? tp : (KV_SINK + ((tp - KV_SINK) & (KV_RING - 1)))) : tp;
                     const int8_t *vt = kv->v8 + sl * 512 + kvh * 256;
@@ -928,6 +1154,10 @@ static void full_attn_batch_impl(const eng_t *e, const uint8_t *wq, const uint8_
                     for (int j = 0; j < 256; j++) oh[j] += vw * qmxy_f16_to_f32(vt[j]);
 #endif
                 }
+            }
+            if (has_glyph) {
+                kv_fwht256_inplace(oh_rot);
+                for (int j = 0; j < 256; j++) oh[j] += oh_rot[j] * (float)kv->d1[kvh][j];
             }
             qmxy_sigmoid_mul_vec(oh, gh[h], 256);
         }
@@ -1266,6 +1496,9 @@ static void forward_k(eng_t *e, const int *toks, int K, int want_logits, int mai
         if (snaps && t < K - 1) snaps->seq_pos[t] = e->seq_pos + (size_t)t + 1;
     }
     int has_spec = (snaps != NULL && K > 1);
+    double tple_pf = now_s();
+    ple_prefetch_begin(e, toks, K);
+    e->p_ple += now_s() - tple_pf;
     for (int l = 0; l < Q4_NUM_LAYERS; l++) {
         if (l == 1) {
             double t0 = now_s();
@@ -1406,7 +1639,7 @@ static int mtp_load(eng_t *e, const char *q256_dir, const char *mtp_dir, int mtp
     m->su = md(m, "mtp.layers.0.mlp.shared_expert.up_proj.weight");
     m->sgate = md(m, "mtp.layers.0.mlp.shared_expert_gate.weight");
     m->sdn = md(m, "mtp.layers.0.mlp.shared_expert.down_proj.weight");
-    if (kv_cache_alloc(&m->kv, e->max_ctx, e->kv_i8) != 0) { fprintf(stderr, "OOM allocating MTP KV cache\n"); return -3; }
+    if (kv_cache_alloc(&m->kv, e->max_ctx, e->kv_i8, 20261223ULL + 40ULL * 9973ULL) != 0) { fprintf(stderr, "OOM allocating MTP KV cache\n"); return -3; }
     m->mtp_k = mtp_k < 1 ? 1 : (mtp_k > MAX_K ? MAX_K : mtp_k);
     m->bhdr_k = bhdr_k; m->main_bhdr_k = main_bhdr_k; m->mtp_top_k = mtp_top_k < 1 ? 1 : (mtp_top_k > 8 ? 8 : mtp_top_k);
     m->mtp_min_prob = min_prob; m->enabled = 1;
@@ -1540,7 +1773,76 @@ typedef struct {
     char magic[8];
     uint32_t version, len, moe_top_k, cache_tail_min, kv_mode, expert_mode;
     uint64_t hash64;
+    uint64_t payload_bytes;
+    uint64_t payload_hash;
 } feq_glyph_hdr_t;
+
+static inline uint64_t fnv1a_update(uint64_t h, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) { h ^= (uint64_t)p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+static inline int fwrite_h(const void *p, size_t sz, size_t cnt, FILE *f, uint64_t *ph, uint64_t *pb) {
+    if (fwrite(p, sz, cnt, f) != cnt) return 0;
+    size_t nb = sz * cnt;
+    *ph = fnv1a_update(*ph, p, nb);
+    *pb += (uint64_t)nb;
+    return 1;
+}
+
+static inline int fread_h(void *p, size_t sz, size_t cnt, FILE *f, uint64_t *ph, uint64_t *pb) {
+    if (fread(p, sz, cnt, f) != cnt) return 0;
+    size_t nb = sz * cnt;
+    *ph = fnv1a_update(*ph, p, nb);
+    *pb += (uint64_t)nb;
+    return 1;
+}
+
+static void pfx_disk_evict_lru(const char *dir, size_t max_bytes, const char *keep_path) {
+#ifndef _WIN32
+    if (!dir || !dir[0] || max_bytes == 0) return;
+    typedef struct { char path[1024]; time_t mt; size_t sz; } df_t;
+    df_t items[256];
+    int n = 0;
+    size_t total = 0;
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        size_t nl = strlen(de->d_name);
+        if (nl < 10 || strcmp(de->d_name + nl - 9, ".feqglyph") != 0) continue;
+        char full[1024];
+        snprintf(full, sizeof(full), "%s/%s", dir, de->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        total += (size_t)st.st_size;
+        if (n < 256) {
+            snprintf(items[n].path, sizeof(items[n].path), "%s", full);
+            items[n].mt = st.st_mtime;
+            items[n].sz = (size_t)st.st_size;
+            n++;
+        }
+    }
+    closedir(dp);
+    while (total > max_bytes && n > 1) {
+        int oldest = -1;
+        for (int i = 0; i < n; i++) {
+            if (keep_path && strcmp(items[i].path, keep_path) == 0) continue;
+            if (oldest < 0 || items[i].mt < items[oldest].mt) oldest = i;
+        }
+        if (oldest < 0) break;
+        if (unlink(items[oldest].path) == 0) {
+            total = (total > items[oldest].sz) ? (total - items[oldest].sz) : 0;
+            printf("PREFIX_CACHE_DISK_EVICT file=%s freed=%zu\n", items[oldest].path, items[oldest].sz);
+            fflush(stdout);
+        }
+        items[oldest] = items[--n];
+    }
+#else
+    (void)dir; (void)max_bytes; (void)keep_path;
+#endif
+}
 
 static uint64_t pfx_hash64(const eng_t *e, const int *toks, int n) {
     uint64_t h = 1469598103934665603ULL;
@@ -1554,7 +1856,7 @@ static void pfx_disk_path(const char *dir, uint64_t h, char *out, size_t out_sz)
     snprintf(out, out_sz, "%s/feq_%016llx.feqglyph", dir, (unsigned long long)h);
 }
 
-static int pfx_disk_save(const char *dir, const eng_t *e, const prefix_ckpt_t *c) {
+static int pfx_disk_save(const char *dir, const eng_t *e, const prefix_ckpt_t *c, size_t max_bytes, const char *replace_path, char out_path[1024]) {
     if (!dir || !dir[0] || !c->valid || c->len <= 0 || c->len > 2048) return -1;
     double t0 = now_s();
     uint64_t h = pfx_hash64(e, c->tok_ids, c->len);
@@ -1565,25 +1867,26 @@ static int pfx_disk_save(const char *dir, const eng_t *e, const prefix_ckpt_t *c
     if (!f) return -1;
     feq_glyph_hdr_t hdr;
     memset(&hdr, 0, sizeof(hdr));
-    memcpy(hdr.magic, "FEQGLYP1", 8);
-    hdr.version = 1; hdr.len = (uint32_t)c->len;
+    memcpy(hdr.magic, "FEQGLYP2", 8);
+    hdr.version = 2; hdr.len = (uint32_t)c->len;
     hdr.moe_top_k = (uint32_t)e->moe_top_k; hdr.cache_tail_min = (uint32_t)e->cache_tail_min;
     hdr.kv_mode = (uint32_t)e->kv_i8; hdr.expert_mode = (uint32_t)e->expert_mode;
     hdr.hash64 = h;
+    uint64_t ph = 1469598103934665603ULL, pb = 0;
     int ok = (fwrite(&hdr, sizeof(hdr), 1, f) == 1)
-          && (fwrite(c->tok_ids, sizeof(int), (size_t)c->len, f) == (size_t)c->len)
-          && (fwrite(c->ple_ctx, sizeof(int), 2, f) == 2)
-          && (fwrite(c->ple_conv, sizeof(float), 9 * Q4_HC_DIM, f) == 9 * Q4_HC_DIM);
+          && fwrite_h(c->tok_ids, sizeof(int), (size_t)c->len, f, &ph, &pb)
+          && fwrite_h(c->ple_ctx, sizeof(int), 2, f, &ph, &pb)
+          && fwrite_h(c->ple_conv, sizeof(float), 9 * Q4_HC_DIM, f, &ph, &pb);
     for (int l = 0; ok && l < Q4_NUM_LAYERS; l++) {
         if (!is_full_attn(l)) {
-            ok = (fwrite(c->lin_conv[l], sizeof(float), 3 * Q4_LIN_QKV_DIM, f) == 3 * Q4_LIN_QKV_DIM)
-              && (fwrite(&c->lconv_head[l], sizeof(int), 1, f) == 1)
-              && (fwrite(c->ssm_data[l], sizeof(int16_t), 32 * 128 * 128, f) == 32 * 128 * 128)
-              && (fwrite(c->ssm_sc[l], sizeof(float), 32, f) == 32);
+            ok = fwrite_h(c->lin_conv[l], sizeof(float), 3 * Q4_LIN_QKV_DIM, f, &ph, &pb)
+              && fwrite_h(&c->lconv_head[l], sizeof(int), 1, f, &ph, &pb)
+              && fwrite_h(c->ssm_data[l], sizeof(int16_t), 32 * 128 * 128, f, &ph, &pb)
+              && fwrite_h(c->ssm_sc[l], sizeof(float), 32, f, &ph, &pb);
         }
     }
-    ok = ok && (fwrite(&c->mtp_has_prev_h, sizeof(int), 1, f) == 1)
-            && (fwrite(c->mtp_prev_h, sizeof(float), Q4_HC_DIM, f) == Q4_HC_DIM);
+    ok = ok && fwrite_h(&c->mtp_has_prev_h, sizeof(int), 1, f, &ph, &pb)
+            && fwrite_h(c->mtp_prev_h, sizeof(float), Q4_HC_DIM, f, &ph, &pb);
     size_t n_tok = (size_t)c->len;
     for (int idx = 0; ok && idx <= Q4_NUM_LAYERS; idx++) {
         if (idx < Q4_NUM_LAYERS && !is_full_attn(idx)) continue;
@@ -1591,28 +1894,40 @@ static int pfx_disk_save(const char *dir, const eng_t *e, const prefix_ckpt_t *c
         const kv_cache_t *kv = (idx < Q4_NUM_LAYERS) ? &e->kv[idx] : &e->mtp.kv;
         if (e->kv_i8 == 2) {
             size_t hot = (e->max_ctx < KV_HOT) ? e->max_ctx : KV_HOT;
-            ok = (fwrite(kv->k8, 1, hot * 512, f) == hot * 512)
-              && (fwrite(kv->v8, 1, hot * 512, f) == hot * 512)
-              && (fwrite(kv->ks, sizeof(float), hot * 2, f) == hot * 2)
-              && (fwrite(kv->vs, sizeof(float), hot * 2, f) == hot * 2)
-              && (fwrite(kv->gk, 1, n_tok * 128, f) == n_tok * 128)
-              && (fwrite(kv->gv, 1, n_tok * 128, f) == n_tok * 128)
-              && (fwrite(kv->gks, sizeof(float), n_tok * 2, f) == n_tok * 2)
-              && (fwrite(kv->gvs, sizeof(float), n_tok * 2, f) == n_tok * 2);
+            ok = fwrite_h(kv->k8, 1, hot * 512, f, &ph, &pb)
+              && fwrite_h(kv->v8, 1, hot * 512, f, &ph, &pb)
+              && fwrite_h(kv->ks, sizeof(float), hot * 2, f, &ph, &pb)
+              && fwrite_h(kv->vs, sizeof(float), hot * 2, f, &ph, &pb)
+              && fwrite_h(kv->gk, 1, n_tok * 128, f, &ph, &pb)
+              && fwrite_h(kv->gv, 1, n_tok * 128, f, &ph, &pb)
+              && fwrite_h(kv->gks, sizeof(float), n_tok * 2, f, &ph, &pb)
+              && fwrite_h(kv->gvs, sizeof(float), n_tok * 2, f, &ph, &pb)
+              && fwrite_h(kv->gqjl, 1, n_tok * 64, f, &ph, &pb)
+              && fwrite_h(kv->gqjl_sc, sizeof(float), n_tok * 2, f, &ph, &pb);
         } else if (e->kv_i8 == 1) {
-            ok = (fwrite(kv->k8, 1, n_tok * 512, f) == n_tok * 512)
-              && (fwrite(kv->v8, 1, n_tok * 512, f) == n_tok * 512)
-              && (fwrite(kv->ks, sizeof(float), n_tok * 2, f) == n_tok * 2)
-              && (fwrite(kv->vs, sizeof(float), n_tok * 2, f) == n_tok * 2);
+            ok = fwrite_h(kv->k8, 1, n_tok * 512, f, &ph, &pb)
+              && fwrite_h(kv->v8, 1, n_tok * 512, f, &ph, &pb)
+              && fwrite_h(kv->ks, sizeof(float), n_tok * 2, f, &ph, &pb)
+              && fwrite_h(kv->vs, sizeof(float), n_tok * 2, f, &ph, &pb);
         } else {
-            ok = (fwrite(kv->k16, sizeof(uint16_t), n_tok * 512, f) == n_tok * 512)
-              && (fwrite(kv->v16, sizeof(uint16_t), n_tok * 512, f) == n_tok * 512);
+            ok = fwrite_h(kv->k16, sizeof(uint16_t), n_tok * 512, f, &ph, &pb)
+              && fwrite_h(kv->v16, sizeof(uint16_t), n_tok * 512, f, &ph, &pb);
         }
     }
-    long fsz = ftell(f);
+    if (ok) {
+        hdr.payload_bytes = pb;
+        hdr.payload_hash = ph;
+        ok = (fseek(f, 0, SEEK_SET) == 0) && (fwrite(&hdr, sizeof(hdr), 1, f) == 1);
+    }
+    long fsz = (long)(sizeof(hdr) + pb);
     fclose(f);
     if (!ok) { remove(tmp_p); return -1; }
     if (rename(tmp_p, final_p) != 0) { remove(tmp_p); return -1; }
+    if (replace_path && replace_path[0] && strcmp(replace_path, final_p) != 0) {
+        remove(replace_path);
+    }
+    if (out_path) snprintf(out_path, 1024, "%s", final_p);
+    pfx_disk_evict_lru(dir, max_bytes, final_p);
     printf("PREFIX_CACHE_DISK_SAVED len=%d bytes=%ld ms=%.1f file=%016llx.feqglyph\n",
            c->len, fsz, (now_s() - t0) * 1e3, (unsigned long long)h);
     fflush(stdout);
@@ -1629,26 +1944,27 @@ static int pfx_disk_load(const char *dir, eng_t *e, prefix_ckpt_t *c, const int 
     if (!f) return 0;
     feq_glyph_hdr_t hdr;
     int ok = (fread(&hdr, sizeof(hdr), 1, f) == 1)
-          && (memcmp(hdr.magic, "FEQGLYP1", 8) == 0)
-          && hdr.version == 1 && (int)hdr.len == n
+          && (memcmp(hdr.magic, "FEQGLYP2", 8) == 0)
+          && hdr.version == 2 && (int)hdr.len == n
           && (int)hdr.moe_top_k == e->moe_top_k && (int)hdr.cache_tail_min == e->cache_tail_min
           && (int)hdr.kv_mode == e->kv_i8 && (int)hdr.expert_mode == e->expert_mode
           && hdr.hash64 == h;
     if (!ok) { fclose(f); return 0; }
-    ok = (fread(c->tok_ids, sizeof(int), (size_t)n, f) == (size_t)n)
+    uint64_t ph = 1469598103934665603ULL, pb = 0;
+    ok = fread_h(c->tok_ids, sizeof(int), (size_t)n, f, &ph, &pb)
       && (memcmp(c->tok_ids, toks, (size_t)n * sizeof(int)) == 0)
-      && (fread(c->ple_ctx, sizeof(int), 2, f) == 2)
-      && (fread(c->ple_conv, sizeof(float), 9 * Q4_HC_DIM, f) == 9 * Q4_HC_DIM);
+      && fread_h(c->ple_ctx, sizeof(int), 2, f, &ph, &pb)
+      && fread_h(c->ple_conv, sizeof(float), 9 * Q4_HC_DIM, f, &ph, &pb);
     for (int l = 0; ok && l < Q4_NUM_LAYERS; l++) {
         if (!is_full_attn(l)) {
-            ok = (fread(c->lin_conv[l], sizeof(float), 3 * Q4_LIN_QKV_DIM, f) == 3 * Q4_LIN_QKV_DIM)
-              && (fread(&c->lconv_head[l], sizeof(int), 1, f) == 1)
-              && (fread(c->ssm_data[l], sizeof(int16_t), 32 * 128 * 128, f) == 32 * 128 * 128)
-              && (fread(c->ssm_sc[l], sizeof(float), 32, f) == 32);
+            ok = fread_h(c->lin_conv[l], sizeof(float), 3 * Q4_LIN_QKV_DIM, f, &ph, &pb)
+              && fread_h(&c->lconv_head[l], sizeof(int), 1, f, &ph, &pb)
+              && fread_h(c->ssm_data[l], sizeof(int16_t), 32 * 128 * 128, f, &ph, &pb)
+              && fread_h(c->ssm_sc[l], sizeof(float), 32, f, &ph, &pb);
         }
     }
-    ok = ok && (fread(&c->mtp_has_prev_h, sizeof(int), 1, f) == 1)
-            && (fread(c->mtp_prev_h, sizeof(float), Q4_HC_DIM, f) == Q4_HC_DIM);
+    ok = ok && fread_h(&c->mtp_has_prev_h, sizeof(int), 1, f, &ph, &pb)
+            && fread_h(c->mtp_prev_h, sizeof(float), Q4_HC_DIM, f, &ph, &pb);
     size_t n_tok = (size_t)n;
     for (int idx = 0; ok && idx <= Q4_NUM_LAYERS; idx++) {
         if (idx < Q4_NUM_LAYERS && !is_full_attn(idx)) continue;
@@ -1656,14 +1972,16 @@ static int pfx_disk_load(const char *dir, eng_t *e, prefix_ckpt_t *c, const int 
         kv_cache_t *kv = (idx < Q4_NUM_LAYERS) ? &e->kv[idx] : &e->mtp.kv;
         if (e->kv_i8 == 2) {
             size_t hot = (e->max_ctx < KV_HOT) ? e->max_ctx : KV_HOT;
-            ok = (fread(kv->k8, 1, hot * 512, f) == hot * 512)
-              && (fread(kv->v8, 1, hot * 512, f) == hot * 512)
-              && (fread(kv->ks, sizeof(float), hot * 2, f) == hot * 2)
-              && (fread(kv->vs, sizeof(float), hot * 2, f) == hot * 2)
-              && (fread(kv->gk, 1, n_tok * 128, f) == n_tok * 128)
-              && (fread(kv->gv, 1, n_tok * 128, f) == n_tok * 128)
-              && (fread(kv->gks, sizeof(float), n_tok * 2, f) == n_tok * 2)
-              && (fread(kv->gvs, sizeof(float), n_tok * 2, f) == n_tok * 2);
+            ok = fread_h(kv->k8, 1, hot * 512, f, &ph, &pb)
+              && fread_h(kv->v8, 1, hot * 512, f, &ph, &pb)
+              && fread_h(kv->ks, sizeof(float), hot * 2, f, &ph, &pb)
+              && fread_h(kv->vs, sizeof(float), hot * 2, f, &ph, &pb)
+              && fread_h(kv->gk, 1, n_tok * 128, f, &ph, &pb)
+              && fread_h(kv->gv, 1, n_tok * 128, f, &ph, &pb)
+              && fread_h(kv->gks, sizeof(float), n_tok * 2, f, &ph, &pb)
+              && fread_h(kv->gvs, sizeof(float), n_tok * 2, f, &ph, &pb)
+              && fread_h(kv->gqjl, 1, n_tok * 64, f, &ph, &pb)
+              && fread_h(kv->gqjl_sc, sizeof(float), n_tok * 2, f, &ph, &pb);
             if (ok && c->kv_k8[idx]) {
                 memcpy(c->kv_k8[idx], kv->k8, hot * 512);
                 memcpy(c->kv_v8[idx], kv->v8, hot * 512);
@@ -1671,17 +1989,20 @@ static int pfx_disk_load(const char *dir, eng_t *e, prefix_ckpt_t *c, const int 
                 memcpy(c->kv_vs[idx], kv->vs, hot * 2 * sizeof(float));
             }
         } else if (e->kv_i8 == 1) {
-            ok = (fread(kv->k8, 1, n_tok * 512, f) == n_tok * 512)
-              && (fread(kv->v8, 1, n_tok * 512, f) == n_tok * 512)
-              && (fread(kv->ks, sizeof(float), n_tok * 2, f) == n_tok * 2)
-              && (fread(kv->vs, sizeof(float), n_tok * 2, f) == n_tok * 2);
+            ok = fread_h(kv->k8, 1, n_tok * 512, f, &ph, &pb)
+              && fread_h(kv->v8, 1, n_tok * 512, f, &ph, &pb)
+              && fread_h(kv->ks, sizeof(float), n_tok * 2, f, &ph, &pb)
+              && fread_h(kv->vs, sizeof(float), n_tok * 2, f, &ph, &pb);
         } else {
-            ok = (fread(kv->k16, sizeof(uint16_t), n_tok * 512, f) == n_tok * 512)
-              && (fread(kv->v16, sizeof(uint16_t), n_tok * 512, f) == n_tok * 512);
+            ok = fread_h(kv->k16, sizeof(uint16_t), n_tok * 512, f, &ph, &pb)
+              && fread_h(kv->v16, sizeof(uint16_t), n_tok * 512, f, &ph, &pb);
         }
     }
     fclose(f);
-    if (!ok) return 0;
+    if (!ok || pb != hdr.payload_bytes || ph != hdr.payload_hash) {
+        fprintf(stderr, "PREFIX_CACHE_DISK_CORRUPT file=%016llx.feqglyph (skipping)\n", (unsigned long long)h);
+        return 0;
+    }
     c->len = n; c->saved_moe_top_k = e->moe_top_k; c->saved_cache_tail_min = e->cache_tail_min; c->saved_kv_mode = e->kv_i8;
     c->valid = 1;
     printf("PREFIX_CACHE_DISK_HIT reused=%d ms=%.1f file=%016llx.feqglyph\n",
@@ -1846,6 +2167,7 @@ int main(int argc, char **argv) {
     int adaptive_mtp = 0, ngram_draft = 0, draft_vocab = 0, live_stats = 0, serve_stdio = 0;
     int moe_top_k = 8, cache_tail_min = 0, repeat_window = 64, kv_i8 = 0, kv_glyph = 0;
     const char *pfx_cache_dir = NULL;
+    size_t pfx_cache_max_mb = 512;
     float min_margin = 0.0f, mtp_p_stop = 0.0f, mtp_p_cum = 0.0f, cache_tail_prob = 0.0f, repeat_penalty = 1.0f;
     for (int i = 5; i < argc; i++) {
         if (!strcmp(argv[i], "--tokens") && i+1<argc) tok_str = argv[++i];
@@ -1885,12 +2207,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--kv-i8")) kv_i8 = 1;
         else if (!strcmp(argv[i], "--kv-glyph")) kv_glyph = 1;
         else if (!strcmp(argv[i], "--pfx-cache-dir") && i+1<argc) pfx_cache_dir = argv[++i];
+        else if (!strcmp(argv[i], "--pfx-cache-max-mb") && i+1<argc) pfx_cache_max_mb = strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--cca-hot") && i+1<argc) cca_hot = argv[++i];
         else if (!strcmp(argv[i], "--cca-hot-k") && i+1<argc) cca_hot_k = atoi(argv[++i]);
     }
     static eng_t eng; memset(&eng, 0, sizeof(eng));
     for (int i = 0; i < 64; i++) eng.emb_cache_tok[i] = -1;
-    for (int i = 0; i < 16384; i++) eng.eng_cache_sh[i] = -1;
+    for (int i = 0; i < 65536; i++) eng.ple_sh[i] = -1;
     if (threads < 1) threads = 1;
     if (threads > 32) threads = 32;
     if (io_threads < 1) io_threads = 1;
@@ -2088,7 +2411,7 @@ int main(int argc, char **argv) {
 
     for (int l = 0; l < Q4_NUM_LAYERS; l++) {
         if (is_full_attn(l)) {
-            if (kv_cache_alloc(&eng.kv[l], max_ctx, eng.kv_i8) != 0) { fprintf(stderr, "OOM allocating KV cache L%d (max_ctx=%zu)\n", l, max_ctx); return 18; }
+            if (kv_cache_alloc(&eng.kv[l], max_ctx, eng.kv_i8, 20261223ULL + (uint64_t)l * 9973ULL) != 0) { fprintf(stderr, "OOM allocating KV cache L%d (max_ctx=%zu)\n", l, max_ctx); return 18; }
         } else {
             eng.lin_conv[l] = calloc(3 * Q4_LIN_QKV_DIM, 4);
             eng.ssm_i16[l].data = calloc(32 * 128 * 128, 2);
@@ -2102,16 +2425,17 @@ int main(int argc, char **argv) {
     if (mtp_dir && mtp_load(&eng, dir_256, mtp_dir, mtp_k, bhdr_k, main_bhdr_k, mtp_top_k, min_margin) != 0) return 19;
     {
         double kv_mib = (eng.kv_i8 == 2)
-            ? 11.0 * ((double)((max_ctx < KV_HOT) ? max_ctx : KV_HOT) * 1040.0 + (double)max_ctx * 272.0) / 1048576.0
+            ? 11.0 * ((double)((max_ctx < KV_HOT) ? max_ctx : KV_HOT) * 1040.0 + (double)max_ctx * 344.0) / 1048576.0
             : (double)max_ctx * 11.0 * (eng.kv_i8 ? 1040.0 : 2048.0) / 1048576.0;
         printf("KV CACHE: %s (max_ctx=%zu, %.1f MiB total across 10L+MTP)\n",
-               eng.kv_i8 == 2 ? "2-bit KV-Glyph Past + INT8 Present/Sink (vpshufb)" : (eng.kv_i8 == 1 ? "INT8 real-time per-head (1.97x smaller)" : "FP16"), max_ctx, kv_mib);
+               eng.kv_i8 == 2 ? "TurboQuant 2-bit KV-Glyph+QJL1 Past + INT8 Present/Sink (FWHT-256 + vpermps)" : (eng.kv_i8 == 1 ? "INT8 real-time per-head (1.97x smaller)" : "FP16"), max_ctx, kv_mib);
     }
 
     static snap_t snap;
     if (eng.mtp.enabled && eng.mtp.mtp_k > 1) snap_alloc(&snap);
 
     static prefix_ckpt_t pfx_sys, pfx_hist;
+    static char pfx_last_tail_path[1024];
     int pfx_enabled = 0;
     if (serve_stdio) {
         if (prefix_ckpt_alloc(&pfx_sys, eng.kv_i8, max_ctx) == 0 && prefix_ckpt_alloc(&pfx_hist, eng.kv_i8, max_ctx) == 0) {
@@ -2164,8 +2488,9 @@ int main(int argc, char **argv) {
                 prompt[n_prompt++] = raw_prompt[i];
             }
         }
-        // Prefix cache lookup (bit-exact KV + DeltaNet state reuse across daemon turns)
+        // Prefix cache lookup (Loom prompt-end frontier + persistent FEQGLYP2 disk cache across turns & restarts)
         int prefill_start = 0, sys_split = -1, hist_split = -1;
+        size_t pfx_max_bytes = pfx_cache_max_mb * 1048576ULL;
         if (serve_stdio) {
             if (pfx_enabled && eng.img_n == 0) {
                 for (int i = 0; i < n_prompt - 1; i++) {
@@ -2174,6 +2499,10 @@ int main(int argc, char **argv) {
                         if (sys_split < 0 && sp >= 16 && sp < n_prompt) sys_split = sp;
                         else if (sys_split > 0 && sp > sys_split && sp < n_prompt - 4) hist_split = sp;
                     }
+                }
+                if (hist_split < 0 && n_prompt >= 1088) {
+                    int ts = n_prompt - 64;
+                    if (ts > sys_split + 256) hist_split = ts;
                 }
                 const prefix_ckpt_t *best = NULL;
                 if (pfx_hist.valid && pfx_hist.len > 0 && pfx_hist.len < n_prompt &&
@@ -2192,6 +2521,11 @@ int main(int argc, char **argv) {
                 if (best) {
                     reset_turn_state_keep_prefix(&eng, best);
                     prefill_start = best->len;
+                    printf("PREFIX_CACHE_HIT reused=%d/%d\n", prefill_start, n_prompt);
+                    fflush(stdout);
+                } else if (pfx_cache_dir && hist_split > sys_split && pfx_disk_load(pfx_cache_dir, &eng, &pfx_hist, prompt, hist_split)) {
+                    reset_turn_state_keep_prefix(&eng, &pfx_hist);
+                    prefill_start = hist_split;
                     printf("PREFIX_CACHE_HIT reused=%d/%d\n", prefill_start, n_prompt);
                     fflush(stdout);
                 } else if (pfx_cache_dir && sys_split > 0 && pfx_disk_load(pfx_cache_dir, &eng, &pfx_sys, prompt, sys_split)) {
@@ -2271,10 +2605,13 @@ int main(int argc, char **argv) {
                     pfx_sys.saved_moe_top_k != eng.moe_top_k || pfx_sys.saved_cache_tail_min != eng.cache_tail_min ||
                     memcmp(pfx_sys.tok_ids, prompt, (size_t)sys_split * sizeof(int)) != 0)) {
                     prefix_ckpt_save(&pfx_sys, &eng, prompt, sys_split);
-                    if (pfx_cache_dir) pfx_disk_save(pfx_cache_dir, &eng, &pfx_sys);
+                    if (pfx_cache_dir) pfx_disk_save(pfx_cache_dir, &eng, &pfx_sys, pfx_max_bytes, NULL, NULL);
                 }
                 if (hist_split > sys_split && i == hist_split) {
                     prefix_ckpt_save(&pfx_hist, &eng, prompt, hist_split);
+                    if (pfx_cache_dir && hist_split - ((sys_split > 0) ? sys_split : 0) >= 64) {
+                        pfx_disk_save(pfx_cache_dir, &eng, &pfx_hist, pfx_max_bytes, pfx_last_tail_path, pfx_last_tail_path);
+                    }
                 }
             }
         }

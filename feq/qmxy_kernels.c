@@ -2122,39 +2122,171 @@ int qmxy_q8_pread_row(qmxy_fd_t fd_rows, qmxy_fd_t fd_scales, uint64_t row_off_b
     return 0;
 }
 
-typedef struct {
-    const qmxy_q8_req_t *reqs;
-    int n;
-    _Atomic int idx;
-    _Atomic int err;
-} q8b_ctx_t;
+// Persistent worker pool for Q8_0 PLE row reads (zero pthread_create/join per token!)
+#define Q8P_MAX_WORKERS 16
+#define Q8P_MAX_REQS    128
 
-static void *q8b_worker(void *arg) {
-    q8b_ctx_t *c = (q8b_ctx_t *)arg;
+typedef struct {
+    qmxy_mutex_t  mu;
+    qmxy_cond_t   cv_go;
+    qmxy_cond_t   cv_done;
+    qmxy_thread_t th[Q8P_MAX_WORKERS];
+    int           inited;
+    int           shutdown;
+    int           active_nt;
+    uint64_t      gen;
+    int           raw_mode; // 0 = qmxy_q8_req_t, 1 = qmxy_q8_raw_req_t
+    qmxy_q8_req_t     f_reqs[Q8P_MAX_REQS];
+    qmxy_q8_raw_req_t r_reqs[Q8P_MAX_REQS];
+    int           n_reqs;
+    _Atomic int   next_req;
+    _Atomic int   workers_done;
+    _Atomic int   err;
+    int           in_flight;
+} q8p_pool_t;
+
+static q8p_pool_t g_q8p;
+
+static inline int q8_pread_row_raw128(const qmxy_q8_raw_req_t *r) {
+    if (pread_full(r->fd_rows, (uint8_t *)r->dst_q, 128, (qmxy_off_t)(r->row_off + r->row_idx * 128)) != 0) return -2;
+    if (pread_full(r->fd_scales, (uint8_t *)r->dst_sc, 2, (qmxy_off_t)(r->scale_off + r->row_idx * 2)) != 0) return -3;
+    return 0;
+}
+
+static void *q8p_worker(void *arg) {
+    (void)arg;
+    uint64_t my_gen = 0;
     for (;;) {
-        int i = atomic_fetch_add_explicit(&c->idx, 1, memory_order_relaxed);
-        if (i >= c->n) break;
-        const qmxy_q8_req_t *r = &c->reqs[i];
-        if (qmxy_q8_pread_row(r->fd_rows, r->fd_scales, r->row_off, r->scale_off, r->row_idx, 128, r->dst) != 0) {
-            atomic_store_explicit(&c->err, 1, memory_order_release);
+        qmxy_mutex_lock(&g_q8p.mu);
+        while (!g_q8p.shutdown && g_q8p.gen == my_gen) qmxy_cond_wait(&g_q8p.cv_go, &g_q8p.mu);
+        if (g_q8p.shutdown) { qmxy_mutex_unlock(&g_q8p.mu); break; }
+        my_gen = g_q8p.gen;
+        int n = g_q8p.n_reqs;
+        int raw = g_q8p.raw_mode;
+        qmxy_mutex_unlock(&g_q8p.mu);
+
+        for (;;) {
+            int i = atomic_fetch_add_explicit(&g_q8p.next_req, 1, memory_order_relaxed);
+            if (i >= n) break;
+            int rc = raw
+                ? q8_pread_row_raw128(&g_q8p.r_reqs[i])
+                : qmxy_q8_pread_row(g_q8p.f_reqs[i].fd_rows, g_q8p.f_reqs[i].fd_scales,
+                                    g_q8p.f_reqs[i].row_off, g_q8p.f_reqs[i].scale_off,
+                                    g_q8p.f_reqs[i].row_idx, 128, g_q8p.f_reqs[i].dst);
+            if (rc != 0) atomic_store_explicit(&g_q8p.err, 1, memory_order_release);
+        }
+        int done = atomic_fetch_add_explicit(&g_q8p.workers_done, 1, memory_order_acq_rel) + 1;
+        if (done == g_q8p.active_nt) {
+            qmxy_mutex_lock(&g_q8p.mu);
+            qmxy_cond_broadcast(&g_q8p.cv_done);
+            qmxy_mutex_unlock(&g_q8p.mu);
         }
     }
     return NULL;
 }
 
+static void q8p_ensure_init(int nt) {
+    if (!g_q8p.inited) {
+        qmxy_mutex_init_safe(&g_q8p.mu);
+        qmxy_cond_init_safe(&g_q8p.cv_go);
+        qmxy_cond_init_safe(&g_q8p.cv_done);
+        g_q8p.shutdown = 0;
+        g_q8p.active_nt = 0;
+        g_q8p.gen = 0;
+        g_q8p.in_flight = 0;
+        g_q8p.inited = 1;
+    }
+    if (nt > Q8P_MAX_WORKERS) nt = Q8P_MAX_WORKERS;
+    while (g_q8p.active_nt < nt) {
+        int tid = g_q8p.active_nt;
+        qmxy_thread_create(&g_q8p.th[tid], q8p_worker, NULL);
+        g_q8p.active_nt++;
+    }
+}
+
+void qmxy_q8_pool_shutdown(void) {
+    if (!g_q8p.inited) return;
+    if (g_q8p.in_flight) qmxy_q8_pread_batch128_raw_wait();
+    qmxy_mutex_lock(&g_q8p.mu);
+    g_q8p.shutdown = 1;
+    qmxy_cond_broadcast(&g_q8p.cv_go);
+    qmxy_mutex_unlock(&g_q8p.mu);
+    for (int t = 0; t < g_q8p.active_nt; t++) qmxy_thread_join(&g_q8p.th[t]);
+    g_q8p.active_nt = 0;
+    qmxy_cond_destroy_safe(&g_q8p.cv_go);
+    qmxy_cond_destroy_safe(&g_q8p.cv_done);
+    qmxy_mutex_destroy_safe(&g_q8p.mu);
+    g_q8p.inited = 0;
+}
+
+int qmxy_q8_pread_batch128_raw_wait(void) {
+    if (!g_q8p.in_flight) return 0;
+    qmxy_mutex_lock(&g_q8p.mu);
+    while (atomic_load_explicit(&g_q8p.workers_done, memory_order_acquire) < g_q8p.active_nt) {
+        qmxy_cond_wait(&g_q8p.cv_done, &g_q8p.mu);
+    }
+    g_q8p.in_flight = 0;
+    qmxy_mutex_unlock(&g_q8p.mu);
+    return atomic_load_explicit(&g_q8p.err, memory_order_acquire) ? -1 : 0;
+}
+
+int qmxy_q8_pread_batch128_raw_begin(const qmxy_q8_raw_req_t *reqs, int n, int io_threads) {
+    if (n <= 0) return 0;
+    if (n > Q8P_MAX_REQS) return -1;
+    if (g_q8p.in_flight) qmxy_q8_pread_batch128_raw_wait();
+    if (io_threads < 1) io_threads = 1;
+    if (io_threads > Q8P_MAX_WORKERS) io_threads = Q8P_MAX_WORKERS;
+    if (n == 1 || io_threads == 1) {
+        for (int i = 0; i < n; i++) {
+            if (q8_pread_row_raw128(&reqs[i]) != 0) return -1;
+        }
+        return 0;
+    }
+    int nt = (io_threads < n) ? io_threads : n;
+    q8p_ensure_init(nt);
+    qmxy_mutex_lock(&g_q8p.mu);
+    memcpy(g_q8p.r_reqs, reqs, (size_t)n * sizeof(qmxy_q8_raw_req_t));
+    g_q8p.n_reqs = n;
+    g_q8p.raw_mode = 1;
+    atomic_store_explicit(&g_q8p.next_req, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_q8p.workers_done, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_q8p.err, 0, memory_order_relaxed);
+    g_q8p.in_flight = 1;
+    g_q8p.gen++;
+    qmxy_cond_broadcast(&g_q8p.cv_go);
+    qmxy_mutex_unlock(&g_q8p.mu);
+    return 0;
+}
+
 int qmxy_q8_pread_batch128(const qmxy_q8_req_t *reqs, int n, int io_threads) {
     if (n <= 0) return 0;
+    if (n > Q8P_MAX_REQS) {
+        for (int off = 0; off < n; off += Q8P_MAX_REQS) {
+            int ch = (n - off > Q8P_MAX_REQS) ? Q8P_MAX_REQS : (n - off);
+            if (qmxy_q8_pread_batch128(reqs + off, ch, io_threads) != 0) return -1;
+        }
+        return 0;
+    }
+    if (g_q8p.in_flight) qmxy_q8_pread_batch128_raw_wait();
     if (n == 1 || io_threads <= 1) {
         for (int i = 0; i < n; i++) {
             if (qmxy_q8_pread_row(reqs[i].fd_rows, reqs[i].fd_scales, reqs[i].row_off, reqs[i].scale_off, reqs[i].row_idx, 128, reqs[i].dst) != 0) return -1;
         }
         return 0;
     }
-    if (io_threads > 16) io_threads = 16;
-    if (io_threads > n) io_threads = n;
-    q8b_ctx_t ctx = { reqs, n, 0, 0 };
-    qmxy_thread_t th[16];
-    for (int t = 0; t < io_threads; t++) qmxy_thread_create(&th[t], q8b_worker, &ctx);
-    for (int t = 0; t < io_threads; t++) qmxy_thread_join(&th[t]);
-    return atomic_load_explicit(&ctx.err, memory_order_acquire) ? -1 : 0;
+    int nt = (io_threads > Q8P_MAX_WORKERS) ? Q8P_MAX_WORKERS : io_threads;
+    if (nt > n) nt = n;
+    q8p_ensure_init(nt);
+    qmxy_mutex_lock(&g_q8p.mu);
+    memcpy(g_q8p.f_reqs, reqs, (size_t)n * sizeof(qmxy_q8_req_t));
+    g_q8p.n_reqs = n;
+    g_q8p.raw_mode = 0;
+    atomic_store_explicit(&g_q8p.next_req, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_q8p.workers_done, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_q8p.err, 0, memory_order_relaxed);
+    g_q8p.in_flight = 1;
+    g_q8p.gen++;
+    qmxy_cond_broadcast(&g_q8p.cv_go);
+    qmxy_mutex_unlock(&g_q8p.mu);
+    return qmxy_q8_pread_batch128_raw_wait();
 }

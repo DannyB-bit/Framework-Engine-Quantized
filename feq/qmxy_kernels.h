@@ -145,7 +145,7 @@ void qmxy_lru_stats(const qmxy_expert_lru_t *lru, uint64_t *hits, uint64_t *miss
 // Real Q8_0 split-scale row reader for SSD-mmap'd Engram (128 B/row) & embed_tokens (2048 B/row)
 int qmxy_q8_pread_row(qmxy_fd_t fd_rows, qmxy_fd_t fd_scales, uint64_t row_off_bytes, uint64_t scale_off_bytes,
                       size_t row_idx, size_t cols, float *dst);
-// Parallel Engram Q8_0 batch reader reusing g_iop (up to 128 rows in 1 QD=16 wave!)
+// Parallel Engram Q8_0 batch reader backed by a persistent pthread worker pool (zero per-token thread spawn!)
 typedef struct {
     qmxy_fd_t fd_rows, fd_scales;
     uint64_t row_off, scale_off;
@@ -153,6 +153,18 @@ typedef struct {
     float *dst;
 } qmxy_q8_req_t;
 int qmxy_q8_pread_batch128(const qmxy_q8_req_t *reqs, int n, int io_threads);
+
+// Raw compressed Q8_0 async batch reader (returns int8[128] + fp16 scale for compressed cache & Layer-0 overlap!)
+typedef struct {
+    qmxy_fd_t fd_rows, fd_scales;
+    uint64_t row_off, scale_off;
+    size_t row_idx;
+    int8_t *dst_q;
+    uint16_t *dst_sc;
+} qmxy_q8_raw_req_t;
+int qmxy_q8_pread_batch128_raw_begin(const qmxy_q8_raw_req_t *reqs, int n, int io_threads);
+int qmxy_q8_pread_batch128_raw_wait(void);
+void qmxy_q8_pool_shutdown(void);
 
 #ifdef __cplusplus
 }
