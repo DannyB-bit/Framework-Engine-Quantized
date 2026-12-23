@@ -1,5 +1,5 @@
 <div align="center" style="background:#000000; border-radius:16px; padding:38px 24px 32px 24px; border:1px solid #1f2937;">
-  <img src="assets/theaicollective_logo.jpg" alt="TheAiCollective.art" width="185" style="border-radius:16px;" />
+  <img src="assets/construct_u_logo.png" alt="TheAiCollective.art" width="185" style="border-radius:16px;" />
   <h1 style="color:#ffffff; margin:18px 0 6px 0; font-size:2.3em;">FEQ v4.5 — Framework, Engine &amp; Quantized Packaging</h1>
   <p style="color:#d1d5db; font-size:1.12em; margin:0 0 6px 0;">
     <strong>By <a href="https://TheAiCollective.art" style="color:#a78bfa;">TheAiCollective.art</a></strong> · <em>Autonomous Recycled Tech</em>
