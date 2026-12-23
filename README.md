@@ -1,6 +1,6 @@
 <div align="center" style="background:#000000; border-radius:16px; padding:38px 24px 32px 24px; border:1px solid #1f2937;">
   <img src="assets/theaicollective_logo.jpg" alt="TheAiCollective.art" width="185" style="border-radius:16px;" />
-  <h1 style="color:#ffffff; margin:18px 0 6px 0; font-size:2.3em;">FEQ v3.0 — Framework, Engine &amp; Quantized Packaging</h1>
+  <h1 style="color:#ffffff; margin:18px 0 6px 0; font-size:2.3em;">FEQ v4.5 — Framework, Engine &amp; Quantized Packaging</h1>
   <p style="color:#d1d5db; font-size:1.12em; margin:0 0 6px 0;">
     <strong>By <a href="https://TheAiCollective.art" style="color:#a78bfa;">TheAiCollective.art</a></strong> · <em>Autonomous Recycled Tech</em>
   </p>
@@ -8,7 +8,7 @@
     Run <strong>full, unmodified 35B–56B frontier MoE &amp; multimodal LLMs</strong> on ordinary &amp; recycled <strong>8 GiB</strong> laptops, phones, and CPUs — zero deleted layers, zero pruned experts, zero mocks.
   </p>
   <p>
-    <img src="https://img.shields.io/badge/Release-FEQ%20v3.0-a855f7?style=flat-square" alt="FEQ v3.0" />
+    <img src="https://img.shields.io/badge/Release-FEQ%20v4.5-a855f7?style=flat-square" alt="FEQ v4.5" />
     <img src="https://img.shields.io/badge/License-Apache--2.0-22c55e?style=flat-square" alt="Apache 2.0" />
     <img src="https://img.shields.io/badge/Engine-Pure%20C11%20%2B%20SIMD-f97316?style=flat-square" alt="Pure C11 + SIMD" />
     <img src="https://img.shields.io/badge/GPU-Metal%20%7C%20CUDA%20%7C%20ROCm-0ea5e9?style=flat-square" alt="Metal CUDA ROCm" />
@@ -33,17 +33,18 @@
 
 <a id="feq-v30-breakthrough"></a>
 
-## FEQ v3.0 — What TheAiCollective.art Lab Uncovered & Built
+## FEQ v4.5 — What TheAiCollective.art Lab Uncovered & Built
 
 After extensive independent research and profiling by **TheAiCollective.art**, we proved that **`FEQ-NVQ2F-68`** (`2.125 bpw`, `10.70 dB` OOS, `6.13 GB/s`) is already at the lossless post-training quantization floor — and that the real remaining ceiling on 8 GiB laptops was **cold NVMe SSD tail reads** (`LRU + MOE = 65–71%` of wall time).
 
-### The 4 Pillars of FEQ v3.0
+### The 6 Pillars of FEQ v4.5
 
 - **1. `FEQ-NVQ2F-68` In-Register Codec (`vpshufb` / `vtbl`):** 16 specialized `16×2D` codebooks live directly inside SIMD registers (`2.125 bpw`, `10.698 dB` OOS, **`2.86×`** kernel / **`2.0–2.1×`** end-to-end `MOE` speedup vs `VQ4_256`).
 - **2. `eDRAM 65K` Draft Head + Adaptive MTP + 8-Gram Drafter:** Scores `98.90%` vocab coverage in a tiny cache-friendly draft head, drops doomed draft tokens *before* wasting NVMe reads, matches exact `3–8`-gram suffixes, and keeps **100% exact full-vocab (`248,320`-row) verification**.
 - **3. Pure `LRU` + Ascending-LBA I/O + Last-Token Prefill (`v2.1`):** Fixed v2.0 SLRU prefill poisoning (**`+11.1pp` hit rate**, **`-34.5%` median NVMe reads**), sorted cold miss `pread()` calls in ascending LBA order, and skipped `7/8` wasted final-chunk prefill `lm_head` matvecs.
 - **4. `CANP-Route` + Norm-Preserving `Eq. 4` Routing (`v3.0`):** Combines FEQ's 1-nanosecond live LRU query (`qmxy_lru_is_cached()`), intra-batch expert sharing, and optional high-mass safety escape hatch with the EMNLP 2026 *"Watch Your Norms"* Eq. 4 `token_alpha` scaling ($w_i = p_i / W_8$; Ebing & Glavaš, arXiv:2612.13386). **Result: cuts NVMe reads another `-40–44%`, wins `8/8` paired runs, peaks at `6.40–7.04 tok/s`, and lifts exam accuracy from `6/8 → 8/8 (100%)`!**
 - **5. `LMSP` Layer-Major Streaming Prefill (`v4.2`):** Processes all prompt tokens (`<= 512`/segment) through each layer once with zero-waste (`gap=0`) async coalesced stripe `pread()` overlapped with CSR bucketing/shared expert/RAM-hit MoE, loop-flipped 2-row × 4-token `Q4_256` & `F16` GEMMs, barrier-free L2-hot DeltaNet (`qmxy_deltanet_seq_mt`), global LBA-sorted `PLE` prefetch, and parallel decode-LRU warming — **cutting 366-token prefill `43.05s → 15.76s` (`2.73×`, `23.22 tok/s`) and NVMe reads `11.58 → 4.66 GiB` (`-59.8%`) with 100.000% bit-exact parity (`docs/SPEC.md` §10.8)!**
+- **6. `3×4` Register-Blocked GEMM + Idle `WARM` Cache + Dual Drafters (`DFly2` / `DFlash2`) (`v4.4–v4.5`):** 3-row × 4-token AVX2 microkernels across prefill & decode (**`14.10s` / `25.95 tok/s`** for 366-tok prefill = **`3.05×`** vs baseline; **`+25.8%`** decode & **`-40%`** draft latency, **100.000% bit-exact**), idle background `WARM` prefix caching (**`2.0×`** faster next-turn TTFT), native `DFly2-KV v2` (default) + opt-in `DFlash2` (`FEQDFL3`) drafters, and automatic `16–64+ GiB` full-RAM pinning + `85–100%` `HOT_PREWARM` (`-65.4%` NVMe cold wait; `docs/SPEC.md` §10.9–§10.11).
 
 ### From `0.416 tok/s` to FEQ v3.0 (`MacBookPro14,2` · 2C/4T `i5-7267U` · `8 GiB` RAM)
 
