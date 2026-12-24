@@ -6,6 +6,7 @@ import sys
 
 from . import __version__
 from ._build import ensure_built
+from .download_weights import resolve_repo_for_model
 from .model import Model
 from .quantize import encode_tensor, selftest
 from .server import serve
@@ -54,9 +55,14 @@ def main(argv: list[str] | None = None) -> None:
     if cmd == "build":
         ap = argparse.ArgumentParser(prog="feq build")
         ap.add_argument("--force", action="store_true")
+        ap.add_argument("--target", choices=["all", "qwen4", "muse-glimmer"], default="all")
         args = ap.parse_args(rest)
-        p = ensure_built("qmxy_qwen4_256", force=args.force)
-        print(f"Built FEQ engine -> {p}")
+        if args.target in ("all", "qwen4"):
+            p = ensure_built("qmxy_qwen4_256", force=args.force)
+            print(f"Built FEQ Qwen4 engine -> {p}")
+        if args.target in ("all", "muse-glimmer"):
+            p2 = ensure_built("qmxy_muse_glimmer_30b", force=args.force)
+            print(f"Built FEQ Muse-Glimmer engine -> {p2}")
         return
     if cmd == "quantize":
         ap = argparse.ArgumentParser(prog="feq quantize")
@@ -72,18 +78,23 @@ def main(argv: list[str] | None = None) -> None:
     if cmd == "run":
         ap = argparse.ArgumentParser(prog="feq run")
         ap.add_argument("prompt")
-        ap.add_argument("--weights-dir", default="TheAiCollectiveART/Qwen4-35b-a3b-Anywhere")
+        ap.add_argument("--model", default=None, help="Model shortcut: qwen4-35b-a3b | muse-glimmer-1.5-30b")
+        ap.add_argument("--weights-dir", default=None)
         ap.add_argument("--mode", choices=["auto", "exact", "turbo", "canp"], default="auto")
         ap.add_argument("--gen", type=int, default=256)
         ap.add_argument("--no-think", action="store_true")
-        ap.add_argument("--nvq2f68", action="store_true", default=True)
+        ap.add_argument("--nvq2f68", action="store_true", default=False)
+        ap.add_argument("--rvq92", action="store_true", default=False)
         ap.add_argument("--image", default=None)
         ap.add_argument("--lru-mb", type=int, default=None)
         ap.add_argument("--threads", type=int, default=None)
         ap.add_argument("--io-threads", type=int, default=None)
         args = ap.parse_args(rest)
+        _, default_repo = resolve_repo_for_model(args.model)
+        wdir = args.weights_dir or default_repo
+        use_nvq = True if (not args.rvq92 and not args.nvq2f68) else args.nvq2f68
         llm = Model.from_pretrained(
-            args.weights_dir, mode=args.mode, nvq2f68=args.nvq2f68,
+            wdir, mode=args.mode, nvq2f68=use_nvq, rvq92=args.rvq92,
             lru_mb=args.lru_mb, threads=args.threads, io_threads=args.io_threads,
         )
         for delta in llm.stream(args.prompt, think=not args.no_think, max_tokens=args.gen, image=args.image):
@@ -93,20 +104,27 @@ def main(argv: list[str] | None = None) -> None:
         return
     if cmd == "serve":
         ap = argparse.ArgumentParser(prog="feq serve")
-        ap.add_argument("--weights-dir", default="TheAiCollectiveART/Qwen4-35b-a3b-Anywhere")
+        ap.add_argument("--model", default=None, help="Model shortcut: qwen4-35b-a3b | muse-glimmer-1.5-30b")
+        ap.add_argument("--weights-dir", default=None)
         ap.add_argument("--mode", choices=["auto", "exact", "turbo", "canp"], default="auto")
         ap.add_argument("--host", default="127.0.0.1")
         ap.add_argument("--port", type=int, default=8080)
-        ap.add_argument("--model-name", default="qwen4-35b-a3b")
+        ap.add_argument("--model-name", default=None)
+        ap.add_argument("--nvq2f68", action="store_true", default=False)
+        ap.add_argument("--rvq92", action="store_true", default=False)
         ap.add_argument("--lru-mb", type=int, default=None)
         ap.add_argument("--threads", type=int, default=None)
         ap.add_argument("--io-threads", type=int, default=None)
         args = ap.parse_args(rest)
+        mkey, default_repo = resolve_repo_for_model(args.model)
+        wdir = args.weights_dir or default_repo
+        use_nvq = True if (not args.rvq92 and not args.nvq2f68) else args.nvq2f68
         llm = Model.from_pretrained(
-            args.weights_dir, mode=args.mode,
+            wdir, mode=args.mode, nvq2f68=use_nvq, rvq92=args.rvq92,
             lru_mb=args.lru_mb, threads=args.threads, io_threads=args.io_threads,
         )
-        serve(llm, host=args.host, port=args.port, model_name=args.model_name)
+        default_name = "muse-glimmer-1.5-30b" if llm.is_muse else mkey
+        serve(llm, host=args.host, port=args.port, model_name=args.model_name or default_name)
         return
 
     sys.exit(f"Unknown command: {cmd!r}. Run `feq --help` for usage.")

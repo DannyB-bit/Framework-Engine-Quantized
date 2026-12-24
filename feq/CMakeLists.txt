@@ -79,11 +79,14 @@ endif()
 add_executable(qmxy_qwen4_256 qmxy_qwen4_256.c ${CORE_SRCS} ${GPU_SRCS})
 target_link_libraries(qmxy_qwen4_256 PRIVATE ${EXTRA_LIBS})
 
+add_executable(qmxy_muse_glimmer_30b qmxy_muse_glimmer_30b.c ${CORE_SRCS} ${GPU_SRCS})
+target_link_libraries(qmxy_muse_glimmer_30b PRIVATE ${EXTRA_LIBS})
+
 add_executable(qmxy_tune qmxy_tune.c ${CORE_SRCS} ${GPU_SRCS})
 target_link_libraries(qmxy_tune PRIVATE ${EXTRA_LIBS})
 
 # Place compiled binaries directly in engine/ so chat_qwen4.py and autotune.py find them immediately
-foreach(_tgt qmxy_qwen4_256 qmxy_tune)
+foreach(_tgt qmxy_qwen4_256 qmxy_muse_glimmer_30b qmxy_tune)
     set_target_properties(${_tgt} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}"

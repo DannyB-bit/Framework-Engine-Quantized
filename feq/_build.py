@@ -49,7 +49,7 @@ def ensure_built(name: str = "qmxy_qwen4_256", force: bool = False) -> Path:
             build_dir = tmp / "cmake_build"
             subprocess.check_call(["cmake", "-S", str(tmp), "-B", str(build_dir)])
             subprocess.check_call(["cmake", "--build", str(build_dir), "--config", "Release"])
-            for bname in ("qmxy_qwen4_256", "qmxy_tune"):
+            for bname in ("qmxy_qwen4_256", "qmxy_muse_glimmer_30b", "qmxy_tune"):
                 for cand in (
                     build_dir / f"{bname}{EXE_SUFFIX}",
                     build_dir / "Release" / f"{bname}{EXE_SUFFIX}",
@@ -60,7 +60,7 @@ def ensure_built(name: str = "qmxy_qwen4_256", force: bool = False) -> Path:
                         break
         else:
             subprocess.check_call(["make", "-C", str(tmp)])
-            for bname in ("qmxy_qwen4_256", "qmxy_tune"):
+            for bname in ("qmxy_qwen4_256", "qmxy_muse_glimmer_30b", "qmxy_tune"):
                 src = tmp / bname
                 if src.exists():
                     dst = out_dir / bname

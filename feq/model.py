@@ -14,7 +14,16 @@ from typing import Iterator
 from ._build import ensure_built
 from .autotune import probe_memory_only, recommend_config, validate_lru_cap
 from .chat_qwen4 import EOS_ID, IM_END, build_prompt_ids, resolve_paths
-from .download_weights import CORE_PATTERNS, DEFAULT_REPO
+from .download_weights import CORE_PATTERNS, DEFAULT_REPO, patterns_for_repo, resolve_repo_for_model
+from .muse_glimmer_chat import (
+    EOS_IDS as MG_EOS_IDS,
+    MuseGlimmerTokenizer,
+    build_muse_glimmer_prompt,
+    build_muse_glimmer_prompt_ids,
+    detect_manifest,
+    find_tokenizer_json,
+    split_muse_glimmer_output,
+)
 from .prep_image_patches import convert_image_to_patches
 from .qwen4_bpe import SimpleBPE
 
@@ -123,17 +132,30 @@ class Model:
         retune: bool = False,
     ) -> None:
         self.weights_dir = Path(weights_dir).expanduser().resolve()
-        self.paths = resolve_paths(self.weights_dir)
-        if not (self.paths["d256"] / "dense_q4_256.bin").exists():
-            raise FileNotFoundError(
-                f"FEQ weights not found under {self.weights_dir}. "
-                f"Use Model.from_pretrained('{DEFAULT_REPO}') or pass a valid local weights_dir."
-            )
+        manifest, resolved_wdir = detect_manifest(self.weights_dir)
+        self.manifest = manifest
+        self.is_muse = bool(manifest and manifest.get("arch") == "muse_glimmer_1_5_30b")
+        self.arch = "muse_glimmer_1_5_30b" if self.is_muse else "qwen4_35b_a3b"
+        if self.is_muse:
+            self.weights_dir = resolved_wdir
+            if not (self.weights_dir / "exact_norms.bin").exists():
+                raise FileNotFoundError(f"Muse-Glimmer FEQ weights incomplete under {self.weights_dir} (missing exact_norms.bin).")
+            self.paths = {"weights": self.weights_dir}
+            self.bin = ensure_built("qmxy_muse_glimmer_30b")
+            self.tok = MuseGlimmerTokenizer(find_tokenizer_json(self.weights_dir))
+            self._eos_ids = MG_EOS_IDS
+        else:
+            self.paths = resolve_paths(self.weights_dir)
+            if not (self.paths["d256"] / "dense_q4_256.bin").exists():
+                raise FileNotFoundError(
+                    f"FEQ weights not found under {self.weights_dir}. "
+                    f"Use Model.from_pretrained('{DEFAULT_REPO}') or pass a valid local weights_dir."
+                )
+            self.bin = ensure_built("qmxy_qwen4_256")
+            self.tok = SimpleBPE()
+            self._eos_ids = (IM_END, EOS_ID)
         if lru_policy not in ("lru", "slru"):
             raise ValueError(f"lru_policy must be 'lru' or 'slru', got {lru_policy!r}")
-
-        self.bin = ensure_built("qmxy_qwen4_256")
-        self.tok = SimpleBPE()
         self._lock = threading.Lock()
         self.draft_vocab = int(draft_vocab)
         self.mtp_top_k = int(mtp_top_k)
@@ -165,25 +187,42 @@ class Model:
         self.tune_info: dict | None = None
 
         if auto_tune:
-            info = recommend_config(self.weights_dir, retune=retune)
-            rec = info["recommended"]
-            self.hw_info = info["hw"]
-            self.tune_info = info
-            self.nvq2f68 = (not vq4 and not exact_q4 and not rvq92 and rec.get("expert_tier") == "nvq2f68") if nvq2f68 is None else nvq2f68
-            self.rvq92 = (not vq4 and not exact_q4 and not self.nvq2f68 and rec.get("expert_tier") == "rvq92") if rvq92 is None else rvq92
-            self.exact_q4 = (False if (vq4 or self.rvq92 or self.nvq2f68) else rec["exact_q4"]) if exact_q4 is None else exact_q4
-            self.bits = rec["bits"] if bits is None else bits
-            if lru_mb is None:
-                self.lru_mb = rec["lru_mb"]
+            if self.is_muse:
+                total_m, avail_m = probe_memory_only()
+                self.hw_info = {"total_ram_mib": total_m, "avail_ram_mib": avail_m}
+                self.tune_info = None
+                has_rvq = (self.weights_dir / "mlp_rvq92" / "layer_00.rvq92").is_file()
+                has_nvq = (self.weights_dir / "mlp_nvq2f68" / "layer_00.nvq2f68").is_file()
+                self.rvq92 = bool(rvq92) if rvq92 is not None else (has_rvq and not has_nvq)
+                self.nvq2f68 = not self.rvq92 if nvq2f68 is None else bool(nvq2f68 and not self.rvq92)
+                self.exact_q4 = False
+                self.bits = 4
+                self.lru_mb = int(lru_mb) if lru_mb is not None else max(1024, min(16384, int((avail_m or 4096) * 0.55)))
+                self.threads = int(threads) if threads is not None else max(1, os.cpu_count() or 2)
+                self.io_threads = int(io_threads) if io_threads is not None else 2
+                self.mtp_k = 0
+                self.gpu = "off"
+                self.max_ctx = 4096 if max_ctx is None else int(max_ctx)
             else:
-                self.lru_mb, _ = validate_lru_cap(
-                    lru_mb, self.hw_info["total_ram_mib"], self.hw_info["avail_ram_mib"], self.hw_info.get("is_android", False)
-                )
-            self.threads = rec["threads"] if threads is None else threads
-            self.io_threads = rec["io_threads"] if io_threads is None else io_threads
-            self.mtp_k = rec["mtp_k"] if mtp_k is None else mtp_k
-            self.gpu = rec["gpu"] if gpu is None else gpu
-            self.max_ctx = int(rec.get("max_ctx", 4096)) if max_ctx is None else int(max_ctx)
+                info = recommend_config(self.weights_dir, retune=retune)
+                rec = info["recommended"]
+                self.hw_info = info["hw"]
+                self.tune_info = info
+                self.nvq2f68 = (not vq4 and not exact_q4 and not rvq92 and rec.get("expert_tier") == "nvq2f68") if nvq2f68 is None else nvq2f68
+                self.rvq92 = (not vq4 and not exact_q4 and not self.nvq2f68 and rec.get("expert_tier") == "rvq92") if rvq92 is None else rvq92
+                self.exact_q4 = (False if (vq4 or self.rvq92 or self.nvq2f68) else rec["exact_q4"]) if exact_q4 is None else exact_q4
+                self.bits = rec["bits"] if bits is None else bits
+                if lru_mb is None:
+                    self.lru_mb = rec["lru_mb"]
+                else:
+                    self.lru_mb, _ = validate_lru_cap(
+                        lru_mb, self.hw_info["total_ram_mib"], self.hw_info["avail_ram_mib"], self.hw_info.get("is_android", False)
+                    )
+                self.threads = rec["threads"] if threads is None else threads
+                self.io_threads = rec["io_threads"] if io_threads is None else io_threads
+                self.mtp_k = rec["mtp_k"] if mtp_k is None else mtp_k
+                self.gpu = rec["gpu"] if gpu is None else gpu
+                self.max_ctx = int(rec.get("max_ctx", 4096)) if max_ctx is None else int(max_ctx)
         else:
             self.nvq2f68 = bool(nvq2f68)
             self.rvq92 = bool(rvq92)
@@ -369,12 +408,7 @@ class Model:
         target = Path(weights_dir).expanduser().resolve() if weights_dir else Path.home() / ".cache" / "feq" / "weights" / slug
         target.mkdir(parents=True, exist_ok=True)
         local_root = target.parent if target.name == "weights" else target
-        patterns = list(CORE_PATTERNS)
-        if nvq2f68:
-            patterns.append("weights/nvq2f68_experts/*")
-        if rvq92:
-            patterns.append("weights/rvq92_experts/*")
-        ignore = [] if exact_q4 else ["weights/q4_256/experts/*"]
+        patterns, ignore = patterns_for_repo(repo_id, nvq2f68=nvq2f68, rvq92=rvq92, full=exact_q4)
         snapshot_download(repo_id=repo_id, local_dir=str(local_root), allow_patterns=patterns, ignore_patterns=ignore)
         return cls(local_root / "weights", mode=mode, nvq2f68=nvq2f68, rvq92=rvq92, exact_q4=exact_q4, **kwargs)
 
@@ -408,6 +442,30 @@ class Model:
             top_k, tail_min = self.moe_top_k, self.cache_tail_min
 
         lru_mb = int(lru_mb_override) if lru_mb_override is not None else self.lru_mb
+        if self.is_muse:
+            eff_rp = self.repeat_penalty if repeat_penalty is None else float(repeat_penalty)
+            eff_temp = self.temperature if temperature is None else float(temperature)
+            eff_top_p = self.top_p if top_p is None else float(top_p)
+            eff_top_k = self.sample_top_k if sample_top_k is None else int(sample_top_k)
+            eff_seed = self.seed if seed is None else int(seed)
+            cmd = [
+                str(self.bin),
+                "--weights-dir", str(self.weights_dir),
+                "--rvq92" if self.rvq92 else "--nvq2f68",
+                "--tokens", ",".join(str(x) for x in prompt_ids),
+                "--gen", str(max_tokens),
+                "--lru-mb", str(lru_mb),
+                "--threads", str(self.threads),
+                "--max-ctx", str(self.max_ctx),
+                "--live-stats",
+            ]
+            if eff_rp > 1.0:
+                cmd += ["--repeat-penalty", f"{eff_rp:.3f}"]
+            if eff_temp > 0.0:
+                cmd += ["--temp", f"{eff_temp:.4f}", "--top-p", f"{eff_top_p:.4f}", "--top-k", str(eff_top_k)]
+                if eff_seed:
+                    cmd += ["--seed", str(eff_seed)]
+            return cmd
         if lru_mb_override is None and not self._user_locked_lru and self.hw_info is not None:
             total_m, avail_m = probe_memory_only()
             if total_m > 0:
@@ -550,7 +608,7 @@ class Model:
                     raw_avail = self.hw_info.get("avail_ram_mib")
                     if isinstance(raw_avail, (int, float)):
                         avail_mib = float(raw_avail)
-                if not self._user_locked_lru and self.hw_info is not None:
+                if not self._user_locked_lru and self.hw_info is not None and not self.is_muse:
                     total_m, avail_m = probe_memory_only()
                     if total_m > 0:
                         avail_mib = float(avail_m)
@@ -569,7 +627,10 @@ class Model:
                     )
                 else:
                     resolved_mode, auto_reason = req_mode, "manual"
-                prompt_ids = build_prompt_ids(self.tok, history, think=think, system=system)
+                if self.is_muse:
+                    prompt_ids = build_muse_glimmer_prompt_ids(self.tok, history, think=think, system=system)
+                else:
+                    prompt_ids = build_prompt_ids(self.tok, history, think=think, system=system)
                 top_k_moe, tail_min = MODES[resolved_mode]
                 base_stats = {
                     "mode": req_mode,
@@ -683,8 +744,8 @@ class Model:
                                 tid = int(num_buf)
                                 num_buf = ""
                                 gen_ids.append(tid)
-                                if tid not in (IM_END, EOS_ID):
-                                    full = self.tok.decode([x for x in gen_ids if x not in (IM_END, EOS_ID)])
+                                if tid not in self._eos_ids:
+                                    full = self.tok.decode([x for x in gen_ids if x not in self._eos_ids])
                                     if len(full) > printed_len:
                                         delta = full[printed_len:]
                                         printed_len = len(full)
@@ -727,7 +788,7 @@ class Model:
                 if stats_out is not None:
                     stats_out.clear()
                     stats_out.update(parsed_stats)
-                if use_daemon and turn_completed and gen_ids and os.environ.get("FEQ_NO_BG_WARM", "") != "1":
+                if use_daemon and turn_completed and gen_ids and os.environ.get("FEQ_NO_BG_WARM", "") != "1" and not self.is_muse:
                     raw_out = self.tok.decode([x for x in gen_ids if x not in (IM_END, EOS_ID)])
                     content_out, _ = _split_think(raw_out)
                     if content_out:
@@ -814,7 +875,7 @@ class Model:
                 stats_out=stats,
             )
         )
-        content, reasoning = _split_think(raw)
+        content, reasoning = split_muse_glimmer_output(raw) if self.is_muse else _split_think(raw)
         pt = stats.get("prompt_tokens", 0)
         ct = stats.get("gen_tokens", 0)
         return {
@@ -827,6 +888,7 @@ class Model:
     def info(self) -> dict:
         tier = "q4_256" if self.exact_q4 else ("nvq2f68" if self.nvq2f68 else ("rvq92" if self.rvq92 else f"vq4_u{self.bits}"))
         return {
+            "arch": self.arch,
             "weights_dir": str(self.weights_dir),
             "binary": str(self.bin),
             "tier": tier,

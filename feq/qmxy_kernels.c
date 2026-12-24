@@ -780,7 +780,7 @@ static void q4_256_batch_rows(const uint8_t *W, size_t r0, size_t r1, size_t col
         return;
     }
     if (K == 1) {
-        float xs[64]; int32_t xm[64];
+        float xs[128]; int32_t xm[128];
         for (size_t b = 0; b < n_blk; b++) { xs[b] = xsc_t8[b * 8]; xm[b] = xsum_t8[b * 8]; }
         q4_256_matvec_4row(W, r0, r1, cols, xq_k[0], xs, xm, y_k[0]);
         return;
@@ -915,7 +915,7 @@ static void vq4_u45_2row_batch(const uint8_t *W, size_t out_rows, size_t cols, i
     size_t r = 0;
     if (K == 1) {
         const int8_t *x0 = xq_k[0];
-        float xs[64]; int32_t xm[64];
+        float xs[128]; int32_t xm[128];
         for (size_t b = 0; b < n_blk; b++) { xs[b] = xsc_t8[b * 8]; xm[b] = xsum_t8[b * 8] << sh; }
         for (; r + 1 < out_rows; r += 2) {
             const uint8_t *r0 = W + r * rb, *r1 = r0 + rb;
@@ -1073,7 +1073,7 @@ void qmxy_vq4_u32_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K
     const float lsc = g_vq4_u32_sc;
     if (K == 1) {
         const int8_t *xq0 = xq_k[0];
-        float xs[64]; int32_t xm[64];
+        float xs[128]; int32_t xm[128];
         for (size_t b = 0; b < n_blk; b++) { xs[b] = xsc_t8[b * 8]; xm[b] = xsum_t8[b * 8] * 64; }
         for (size_t r = 0; r < out_rows; r++) {
             const uint8_t *row = W + r * rb;
@@ -1201,7 +1201,7 @@ void qmxy_nvq2f68_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K
     size_t r = 0;
     if (K == 1) {
         const int8_t *xq0 = xq_k[0];
-        float xs[64]; int32_t xm[64];
+        float xs[128]; int32_t xm[128];
         for (size_t b = 0; b < n_blk; b++) { xs[b] = xsc_t8[b * 8]; xm[b] = xsum_t8[b * 8] << 5; }
         for (; r + 1 < out_rows; r += 2) {
             const uint8_t *ra = W + r * rb, *rb_p = ra + rb;
@@ -1393,7 +1393,7 @@ void qmxy_q4_256_matvec_preq_mt(const uint8_t *W, size_t out_rows, size_t cols,
 }
 void qmxy_q4_256_matvec_mt(const uint8_t *W, size_t out_rows, size_t cols,
                            const float *x_rot, float *y_out, int num_threads) {
-    QMXY_ALIGN(32) int8_t xq[16384]; QMXY_ALIGN(32) float xsc[64]; QMXY_ALIGN(32) int32_t xsum[64];
+    QMXY_ALIGN(32) int8_t xq[32768]; QMXY_ALIGN(32) float xsc[128]; QMXY_ALIGN(32) int32_t xsum[128];
     qmxy_quantize_x_q4_256(x_rot, cols, xq, xsc, xsum);
     qmxy_q4_256_matvec_preq_mt(W, out_rows, cols, xq, xsc, xsum, y_out, num_threads);
 }
@@ -1428,7 +1428,7 @@ void qmxy_q4_256_matvec_batch_mt(const uint8_t *W, size_t out_rows, size_t cols,
                                  const int8_t *const *xq_k, const float *xsc_t8, const int32_t *xsum_t8,
                                  float *const *y_k, int num_threads) {
     if (K <= 1) {
-        float xs[64]; int32_t xm[64];
+        float xs[128]; int32_t xm[128];
         for (size_t b = 0; b < cols / 256; b++) { xs[b] = xsc_t8[b * 8]; xm[b] = xsum_t8[b * 8]; }
         qmxy_q4_256_matvec_preq_mt(W, out_rows, cols, xq_k[0], xs, xm, y_k[0], num_threads);
         return;

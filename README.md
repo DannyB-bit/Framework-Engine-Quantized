@@ -1,6 +1,6 @@
 <div align="center" style="background:#000000; border-radius:16px; padding:38px 24px 32px 24px; border:1px solid #1f2937;">
   <img src="assets/construct_u_logo.png" alt="TheAiCollective.art" width="185" style="border-radius:16px;" />
-  <h1 style="color:#ffffff; margin:18px 0 6px 0; font-size:2.3em;">FEQ v4.5 — Framework, Engine &amp; Quantized Packaging</h1>
+  <h1 style="color:#ffffff; margin:18px 0 6px 0; font-size:2.3em;">FEQ v4.6 — Framework, Engine &amp; Quantized Packaging</h1>
   <p style="color:#d1d5db; font-size:1.12em; margin:0 0 6px 0;">
     <strong>By <a href="https://TheAiCollective.art" style="color:#a78bfa;">TheAiCollective.art</a></strong> · <em>Autonomous Recycled Tech</em>
   </p>
@@ -8,7 +8,7 @@
     Run <strong>full, unmodified 35B–56B frontier MoE &amp; multimodal LLMs</strong> on ordinary &amp; recycled <strong>8 GiB</strong> laptops, phones, and CPUs — zero deleted layers, zero pruned experts, zero mocks.
   </p>
   <p>
-    <img src="https://img.shields.io/badge/Release-FEQ%20v4.5-a855f7?style=flat-square" alt="FEQ v4.5" />
+    <img src="https://img.shields.io/badge/Release-FEQ%20v4.6-a855f7?style=flat-square" alt="FEQ v4.6" />
     <img src="https://img.shields.io/badge/License-Apache--2.0-22c55e?style=flat-square" alt="Apache 2.0" />
     <img src="https://img.shields.io/badge/Engine-Pure%20C11%20%2B%20SIMD-f97316?style=flat-square" alt="Pure C11 + SIMD" />
     <img src="https://img.shields.io/badge/GPU-Metal%20%7C%20CUDA%20%7C%20ROCm-0ea5e9?style=flat-square" alt="Metal CUDA ROCm" />
@@ -25,13 +25,23 @@
     <a href="#honest-log" style="color:#60a5fa;">Honest Log</a>
   </p>
   <p style="color:#6b7280; font-size:0.86em; margin:10px 0 0 0;">
-    Reference weights: <a href="https://huggingface.co/TheAiCollectiveART/Qwen4-35b-a3b-Anywhere" style="color:#93c5fd;">TheAiCollectiveART/Qwen4-35b-a3b-Anywhere</a> · Spec: <a href="docs/SPEC.md" style="color:#93c5fd;">docs/SPEC.md</a> · Full Report: <a href="benchmarks/feq_v3_0_2026-12-21/REPORT.md" style="color:#93c5fd;">FEQ v3.0 Report</a>
+    Reference weights: <a href="https://huggingface.co/TheAiCollectiveART/Qwen4-35b-a3b-Anywhere" style="color:#93c5fd;">Qwen4-35b-a3b-Anywhere</a> · <a href="https://huggingface.co/TheAiCollectiveART/Muse-Glimmer-1.5-30B-Anywhere" style="color:#93c5fd;">Muse-Glimmer-1.5-30B-Anywhere</a> · Spec: <a href="docs/SPEC.md" style="color:#93c5fd;">docs/SPEC.md</a> · Full Report: <a href="benchmarks/feq_v3_0_2026-12-21/REPORT.md" style="color:#93c5fd;">FEQ v3.0 Report</a>
   </p>
 </div>
 
 <br/>
 
 <a id="feq-v30-breakthrough"></a>
+
+## FEQ v4.6 — Multi-Model Support: `Qwen4-35B-A3B` + `Muse-Glimmer-1.5-30B-Anywhere`
+
+FEQ v4.6 adds a dedicated pure-C11 streaming engine (`qmxy_muse_glimmer_30b.c`) for Meta Superintelligence Labs' **`meta-models/Muse-Glimmer-1.5-30B`** (Apache-2.0, 52-layer dense Transformer, 32Q/2KV GQA, 3:1 sliding+RoPE / full+NoPE hybrid attention) with **both `NVQ2F-68` (2.125 bpw, ~9.1 GiB total) and `RVQ92_sym10` (2.875 bpw, ~10.9 GiB total)** tiers:
+
+```bash
+feq download --model muse-glimmer-1.5-30b          # Fast NVQ2F-68 tier
+feq download --model muse-glimmer-1.5-30b --rvq92  # Higher-SNR RVQ92_sym10 tier
+feq serve --model muse-glimmer-1.5-30b --port 8080
+```
 
 ## FEQ v4.5 — What TheAiCollective.art Lab Uncovered & Built
 

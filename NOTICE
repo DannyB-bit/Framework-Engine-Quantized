@@ -9,6 +9,10 @@ Third-Party Model & Component Attributions:
   Copyright Alibaba Cloud / Qwen Team, licensed under the Apache License, Version 2.0.
   TheAiCollective.art is independent and is not affiliated with or endorsed by
   Alibaba Cloud or the Qwen Team.
+- meta-models/Muse-Glimmer-1.5-30B (optional locally downloaded model weights & tokenizer):
+  Copyright Meta Superintelligence Labs, licensed under the Apache License, Version 2.0.
+  TheAiCollective.art is independent and is not affiliated with or endorsed by
+  Meta Superintelligence Labs.
 - Optional speculative drafters (DFly2-KV v2, DFlash2):
   Licensed under the Apache License, Version 2.0 by their respective authors.
 - All third-party weights and external APIs are downloaded and executed locally
