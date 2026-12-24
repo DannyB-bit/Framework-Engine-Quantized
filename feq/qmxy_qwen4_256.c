@@ -4024,6 +4024,7 @@ static int lmsp_prefill_segment(eng_t *e, const int *toks, int T, size_t seq_pos
     return 0;
 }
 
+#ifndef QMXY_EMBEDDED_LIB
 int main(int argc, char **argv) {
     if (argc < 5) {
         fprintf(stderr, "Usage: %s <q4_256_dir> <kernel_a_dir> <engram_a> <engram_b> [--tokens ...] [--gen 64] [--lru-mb 1200] [--lru-policy lru|slru] [--vq4-dir d] [--mtp-dir d] [--mtp-k 8] [--bhdr-k 8] [--main-bhdr-k 16] [--mtp-top-k 4] [--mtp-min-margin 0.0] [--moe-top-k 8] [--cache-tail-min 0] [--cache-tail-prob 0.0] [--cca-hot csv] [--cca-hot-k 8] [--threads 4] [--io-threads 4]\n", argv[0]);
@@ -4871,3 +4872,467 @@ int main(int argc, char **argv) {
     qmxy_gpu_shutdown();
     return 0;
 }
+#else
+#include "feq_embedded.h"
+
+typedef struct {
+    eng_t         eng;
+    prefix_ckpt_t pfx_sys;
+    prefix_ckpt_t pfx_hist;
+    int           pfx_enabled;
+    uint64_t      turn_seq;
+} q4_embed_ctx_t;
+
+static int q4_pick_sub(const char *root, const char *sub, const char *sentinel, char out[1024]) {
+    snprintf(out, 1024, "%s/%s/%s", root, sub, sentinel);
+    if (qmxy_access_ro(out) == 0) { snprintf(out, 1024, "%s/%s", root, sub); return 0; }
+    snprintf(out, 1024, "%s/weights/%s/%s", root, sub, sentinel);
+    if (qmxy_access_ro(out) == 0) { snprintf(out, 1024, "%s/weights/%s", root, sub); return 0; }
+    out[0] = '\0';
+    return -1;
+}
+
+static void q4_kv_free(kv_cache_t *kv) {
+    free(kv->k16); free(kv->v16);
+    free(kv->k8);  free(kv->v8);
+    free(kv->ks);  free(kv->vs);
+    free(kv->gk);  free(kv->gv);
+    free(kv->gks); free(kv->gvs);
+    free(kv->gqjl); free(kv->gqjl_sc);
+    memset(kv, 0, sizeof(*kv));
+}
+
+static void q4_pfx_free(prefix_ckpt_t *c) {
+    free(c->ple_conv);
+    for (int l = 0; l < Q4_NUM_LAYERS; l++) {
+        free(c->lin_conv[l]);
+        free(c->ssm_data[l]);
+        free(c->ssm_sc[l]);
+    }
+    for (int idx = 0; idx <= Q4_NUM_LAYERS; idx++) {
+        free(c->kv_k8[idx]); free(c->kv_v8[idx]);
+        free(c->kv_ks[idx]); free(c->kv_vs[idx]);
+    }
+    memset(c, 0, sizeof(*c));
+}
+
+static void q4_free_ctx(q4_embed_ctx_t *ctx) {
+    if (!ctx) return;
+    eng_t *e = &ctx->eng;
+    if (e->lru) { qmxy_lru_destroy(e->lru); e->lru = NULL; }
+    if (e->dense_blob) { qmxy_munmap_ro(e->dense_blob, e->dense_sz); e->dense_blob = NULL; }
+    if (e->exact_blob) { qmxy_munmap_ro(e->exact_blob, e->exact_sz); e->exact_blob = NULL; }
+    qmxy_close_fd(e->fd_embed_q); qmxy_close_fd(e->fd_embed_s);
+    qmxy_close_fd(e->fd_eng_a_q); qmxy_close_fd(e->fd_eng_a_s);
+    qmxy_close_fd(e->fd_eng_b_q); qmxy_close_fd(e->fd_eng_b_s);
+    for (int l = 0; l < Q4_NUM_LAYERS; l++) {
+        q4_kv_free(&e->kv[l]);
+        free(e->lin_conv[l]);
+        free(e->ssm_i16[l].data);
+        free(e->ssm_i16[l].head_sc);
+        qmxy_aligned_free(e->p_lconv_t[l]);
+    }
+    free(e->ple_conv);
+    free(e->dense_map.items);
+    free(e->exact_map.items);
+    q4_pfx_free(&ctx->pfx_sys);
+    q4_pfx_free(&ctx->pfx_hist);
+    free(ctx);
+}
+
+static const uint8_t *q4_get_d_safe(const eng_t *e, const char *n, int *ok) {
+    const tentry_t *t = tmap_find(&e->dense_map, n);
+    if (!t) { *ok = 0; return NULL; }
+    return e->dense_blob + t->offset;
+}
+static const uint16_t *q4_get_e16_safe(const eng_t *e, const char *n, int *ok) {
+    const tentry_t *t = tmap_find(&e->exact_map, n);
+    if (!t) { *ok = 0; return NULL; }
+    return (const uint16_t *)(e->exact_blob + t->offset);
+}
+static const int64_t *q4_get_e64_safe(const eng_t *e, const char *n, int *ok) {
+    const tentry_t *t = tmap_find(&e->exact_map, n);
+    if (!t) { *ok = 0; return NULL; }
+    return (const int64_t *)(e->exact_blob + t->offset);
+}
+
+void *feq_q4_init(const char *weights_dir, int lru_mb, int threads, int io_threads,
+                  int max_ctx, int moe_top_k, int kv_i8) {
+    if (!weights_dir || !weights_dir[0]) return NULL;
+    char dir_256[1024], dir_a[1024], dir_ea[1024], dir_eb[1024];
+    char dir_nvq[1024], dir_rvq[1024], dir_vq4[1024];
+    if (q4_pick_sub(weights_dir, "q4_256", "dense_q4_256.bin", dir_256) != 0) return NULL;
+    if (q4_pick_sub(weights_dir, "kernel_a", "exact_routers_norms.bin", dir_a) != 0) return NULL;
+    if (q4_pick_sub(weights_dir, "engram_a", "rows_q8.bin", dir_ea) != 0) return NULL;
+    if (q4_pick_sub(weights_dir, "engram_b", "rows_q8.bin", dir_eb) != 0) return NULL;
+    int has_nvq = (q4_pick_sub(weights_dir, "nvq2f68_experts", "layer_00.nvq2f68", dir_nvq) == 0);
+    int has_rvq = (q4_pick_sub(weights_dir, "rvq92_experts", "layer_00.rvq92", dir_rvq) == 0);
+    int has_vq4 = (q4_pick_sub(weights_dir, "vq4_experts", "layer_00.vq4", dir_vq4) == 0);
+
+    q4_embed_ctx_t *ctx = (q4_embed_ctx_t *)calloc(1, sizeof(q4_embed_ctx_t));
+    if (!ctx) return NULL;
+    eng_t *e = &ctx->eng;
+    e->fd_embed_q = e->fd_embed_s = QMXY_INVALID_FD;
+    e->fd_eng_a_q = e->fd_eng_a_s = QMXY_INVALID_FD;
+    e->fd_eng_b_q = e->fd_eng_b_s = QMXY_INVALID_FD;
+    for (int i = 0; i < 64; i++) e->emb_cache_tok[i] = -1;
+    for (int i = 0; i < 65536; i++) e->ple_sh[i] = -1;
+
+    if (threads < 1) threads = 1;
+    if (threads > 32) threads = 32;
+    if (io_threads < 1) io_threads = 1;
+    if (io_threads > 32) io_threads = 32;
+    if (max_ctx < 256) max_ctx = 256;
+    if (lru_mb < 128) lru_mb = 128;
+    e->max_ctx = (size_t)max_ctx;
+    e->num_threads = threads;
+    e->io_threads = io_threads;
+    e->lru_slru = 0;
+    e->moe_top_k = (moe_top_k >= 4 && moe_top_k <= 8) ? moe_top_k : 6;
+    e->cache_tail_min = 0;
+    e->cache_tail_prob = 0.0f;
+    e->repeat_penalty = 1.0f;
+    e->repeat_window = 96;
+    e->temperature = 0.0f;
+    e->top_p = 0.95f;
+    e->sample_top_k = 20;
+    e->kv_i8 = kv_i8 ? 1 : 0;
+    e->eos_id = 248044;
+    e->ple_ctx[0] = e->eos_id;
+    e->ple_ctx[1] = e->eos_id;
+
+    char p[1152];
+    snprintf(p, sizeof(p), "%s/manifest_dense_q4_256.json", dir_256);
+    if (parse_manifest_simple(p, &e->dense_map, NULL) != 0) { q4_free_ctx(ctx); return NULL; }
+    snprintf(p, sizeof(p), "%s/manifest.json", dir_a);
+    if (parse_manifest_simple(p, &e->exact_map, "\"ram_exact\"") != 0) { q4_free_ctx(ctx); return NULL; }
+    snprintf(p, sizeof(p), "%s/dense_q4_256.bin", dir_256);
+    e->dense_blob = mmap_ro_file(p, &e->dense_sz);
+    snprintf(p, sizeof(p), "%s/exact_routers_norms.bin", dir_a);
+    e->exact_blob = mmap_ro_file(p, &e->exact_sz);
+    if (!e->dense_blob || !e->exact_blob) { q4_free_ctx(ctx); return NULL; }
+
+    int ok = 1;
+    char tn[220];
+    e->p_hc_norm_f = q4_get_e16_safe(e, "model.language_model.hyper_connection_mixer.hc_norm.weight", &ok);
+    e->p_hc_dn_f   = q4_get_d_safe(e, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", &ok);
+    e->p_hc_up_f   = q4_get_d_safe(e, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", &ok);
+    e->p_lm_head   = q4_get_d_safe(e, "lm_head.weight", &ok);
+    for (int l = 0; l < Q4_NUM_LAYERS && ok; l++) {
+        snprintf(tn, sizeof(tn), "model.language_model.layers.%d.attn_hyper_connection.hc_norm.weight", l); e->p_hc_norm_a[l] = q4_get_e16_safe(e, tn, &ok);
+        snprintf(tn, sizeof(tn), "model.language_model.layers.%d.attn_hyper_connection.input_mix_weight_down.weight", l); e->p_hc_dn_a[l] = q4_get_d_safe(e, tn, &ok);
+        snprintf(tn, sizeof(tn), "model.language_model.layers.%d.attn_hyper_connection.input_mix_weight_up.weight", l); e->p_hc_up_a[l] = q4_get_d_safe(e, tn, &ok);
+        snprintf(tn, sizeof(tn), "model.language_model.layers.%d.attn_hyper_connection.block_inject_weight.weight", l); e->p_hc_inj_a[l] = q4_get_d_safe(e, tn, &ok);
+        snprintf(tn, sizeof(tn), "model.language_model.layers.%d.mlp_hyper_connection.hc_norm.weight", l); e->p_hc_norm_m[l] = q4_get_e16_safe(e, tn, &ok);
+        snprintf(tn, sizeof(tn), "model.language_model.layers.%d.mlp_hyper_connection.input_mix_weight_down.weight", l); e->p_hc_dn_m[l] = q4_get_d_safe(e, tn, &ok);
+        snprintf(tn, sizeof(tn), "model.language_model.layers.%d.mlp_hyper_connection.input_mix_weight_up.weight", l); e->p_hc_up_m[l] = q4_get_d_safe(e, tn, &ok);
+        snprintf(tn, sizeof(tn), "model.language_model.layers.%d.mlp_hyper_connection.block_inject_weight.weight", l); e->p_hc_inj_m[l] = q4_get_d_safe(e, tn, &ok);
+        snprintf(tn, sizeof(tn), "model.language_model.layers.%d.mlp.gate.weight", l); e->p_rt[l] = q4_get_e16_safe(e, tn, &ok);
+        snprintf(tn, sizeof(tn), "model.language_model.layers.%d.mlp.shared_expert.gate_proj.weight", l); e->p_sg[l] = q4_get_d_safe(e, tn, &ok);
+        snprintf(tn, sizeof(tn), "model.language_model.layers.%d.mlp.shared_expert.up_proj.weight", l); e->p_su[l] = q4_get_d_safe(e, tn, &ok);
+        snprintf(tn, sizeof(tn), "model.language_model.layers.%d.mlp.shared_expert_gate.weight", l); e->p_sgate[l] = q4_get_d_safe(e, tn, &ok);
+        snprintf(tn, sizeof(tn), "model.language_model.layers.%d.mlp.shared_expert.down_proj.weight", l); e->p_sdn[l] = q4_get_d_safe(e, tn, &ok);
+        if (!ok) break;
+        if (is_full_attn(l)) {
+            snprintf(tn, sizeof(tn), "model.language_model.layers.%d.self_attn.q_proj.weight", l); e->p_fq[l] = q4_get_d_safe(e, tn, &ok);
+            snprintf(tn, sizeof(tn), "model.language_model.layers.%d.self_attn.k_proj.weight", l); e->p_fk[l] = q4_get_d_safe(e, tn, &ok);
+            snprintf(tn, sizeof(tn), "model.language_model.layers.%d.self_attn.v_proj.weight", l); e->p_fv[l] = q4_get_d_safe(e, tn, &ok);
+            snprintf(tn, sizeof(tn), "model.language_model.layers.%d.self_attn.o_proj.weight", l); e->p_fo[l] = q4_get_d_safe(e, tn, &ok);
+            snprintf(tn, sizeof(tn), "model.language_model.layers.%d.self_attn.q_norm.weight", l);
+            const uint16_t *qn = q4_get_e16_safe(e, tn, &ok);
+            snprintf(tn, sizeof(tn), "model.language_model.layers.%d.self_attn.k_norm.weight", l);
+            const uint16_t *kn = q4_get_e16_safe(e, tn, &ok);
+            if (!ok) break;
+            f16_to_f32_vec(qn, e->p_fqn[l], 256);
+            f16_to_f32_vec(kn, e->p_fkn[l], 256);
+        } else {
+            snprintf(tn, sizeof(tn), "model.language_model.layers.%d.linear_attn.in_proj_qkv.weight", l); e->p_lqkv[l] = q4_get_d_safe(e, tn, &ok);
+            snprintf(tn, sizeof(tn), "model.language_model.layers.%d.linear_attn.in_proj_z.weight", l); e->p_lz[l] = q4_get_d_safe(e, tn, &ok);
+            snprintf(tn, sizeof(tn), "model.language_model.layers.%d.linear_attn.in_proj_a.weight", l); e->p_la[l] = q4_get_d_safe(e, tn, &ok);
+            snprintf(tn, sizeof(tn), "model.language_model.layers.%d.linear_attn.in_proj_b.weight", l); e->p_lb[l] = q4_get_d_safe(e, tn, &ok);
+            snprintf(tn, sizeof(tn), "model.language_model.layers.%d.linear_attn.out_proj.weight", l); e->p_lout[l] = q4_get_d_safe(e, tn, &ok);
+            snprintf(tn, sizeof(tn), "model.language_model.layers.%d.linear_attn.A_log", l);
+            const uint16_t *al = q4_get_e16_safe(e, tn, &ok);
+            snprintf(tn, sizeof(tn), "model.language_model.layers.%d.linear_attn.dt_bias", l);
+            const uint16_t *db = q4_get_e16_safe(e, tn, &ok);
+            snprintf(tn, sizeof(tn), "model.language_model.layers.%d.linear_attn.norm.weight", l);
+            const uint16_t *nw = q4_get_e16_safe(e, tn, &ok);
+            snprintf(tn, sizeof(tn), "model.language_model.layers.%d.linear_attn.conv1d.weight", l);
+            const uint16_t *cw = q4_get_e16_safe(e, tn, &ok);
+            if (!ok) break;
+            f16_to_f32_vec(al, e->p_lAlog[l], 32);
+            f16_to_f32_vec(db, e->p_ldtb[l], 32);
+            f16_to_f32_vec(nw, e->p_lnw[l], 128);
+            e->p_lconv_t[l] = (float *)qmxy_aligned_alloc(32, 4 * Q4_LIN_QKV_DIM * sizeof(float));
+            if (!e->p_lconv_t[l]) { q4_free_ctx(ctx); return NULL; }
+            for (size_t d = 0; d < Q4_LIN_QKV_DIM; d++)
+                for (size_t k = 0; k < 4; k++)
+                    e->p_lconv_t[l][k * Q4_LIN_QKV_DIM + d] = qmxy_f16_to_f32(cw[d * 4 + k]);
+        }
+    }
+    const int64_t *pm = q4_get_e64_safe(e, "model.language_model.layers.1.ple.ple_embedding.layer_multipliers", &ok);
+    const int64_t *po = q4_get_e64_safe(e, "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets", &ok);
+    const int64_t *pv = q4_get_e64_safe(e, "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes", &ok);
+    if (!ok) { q4_free_ctx(ctx); return NULL; }
+    memcpy(e->ple_mult, pm, 24);
+    memcpy(e->ple_offsets, po, 128);
+    memcpy(e->ple_vsizes, pv, 128);
+
+    snprintf(p, sizeof(p), "%s/embed_q8_rows.bin", dir_a); e->fd_embed_q = qmxy_open_ro(p, 0);
+    snprintf(p, sizeof(p), "%s/embed_q8_scales.bin", dir_a); e->fd_embed_s = qmxy_open_ro(p, 0);
+    int el = 0;
+    snprintf(p, sizeof(p), "%s/manifest.json", dir_ea); parse_engram_manifest(p, 0, e->eng_q_off, e->eng_s_off, e->eng_part, &el);
+    snprintf(p, sizeof(p), "%s/manifest.json", dir_eb); parse_engram_manifest(p, 1, e->eng_q_off, e->eng_s_off, e->eng_part, &el);
+    snprintf(p, sizeof(p), "%s/rows_q8.bin", dir_ea); e->fd_eng_a_q = qmxy_open_ro(p, 1);
+    snprintf(p, sizeof(p), "%s/scales_f16.bin", dir_ea); e->fd_eng_a_s = qmxy_open_ro(p, 1);
+    snprintf(p, sizeof(p), "%s/rows_q8.bin", dir_eb); e->fd_eng_b_q = qmxy_open_ro(p, 1);
+    snprintf(p, sizeof(p), "%s/scales_f16.bin", dir_eb); e->fd_eng_b_s = qmxy_open_ro(p, 1);
+    if (!qmxy_fd_valid(e->fd_embed_q) || !qmxy_fd_valid(e->fd_embed_s) ||
+        !qmxy_fd_valid(e->fd_eng_a_q) || !qmxy_fd_valid(e->fd_eng_a_s) ||
+        !qmxy_fd_valid(e->fd_eng_b_q) || !qmxy_fd_valid(e->fd_eng_b_s) || el != 128) {
+        q4_free_ctx(ctx); return NULL;
+    }
+
+    size_t lru_bytes = (size_t)lru_mb * 1048576ULL;
+    if (has_nvq) {
+        e->expert_mode = 3;
+        snprintf(p, sizeof(p), "%s/nvq2f68_cb_16x16x2_f32.bin", dir_nvq);
+        FILE *cf = fopen(p, "rb");
+        if (!cf || fread(e->nvq2f68_cb, 1, sizeof(e->nvq2f68_cb), cf) != sizeof(e->nvq2f68_cb)) {
+            if (cf) fclose(cf);
+            q4_free_ctx(ctx); return NULL;
+        }
+        fclose(cf);
+        qmxy_nvq2f68_init(e->nvq2f68_cb);
+        e->lru = qmxy_lru_create_single(dir_nvq, "%s/layer_%02d.nvq2f68", 40, 256, 8192ULL * 68ULL, 4096ULL * 68ULL, lru_bytes);
+    } else if (has_rvq) {
+        e->expert_mode = 2;
+        snprintf(p, sizeof(p), "%s/rvq92_cb1_sym10_1024x8_f32.bin", dir_rvq);
+        FILE *f1 = fopen(p, "rb");
+        if (!f1 || fread(e->rvq_cb1, 1, sizeof(e->rvq_cb1), f1) != sizeof(e->rvq_cb1)) { if (f1) fclose(f1); q4_free_ctx(ctx); return NULL; }
+        fclose(f1);
+        snprintf(p, sizeof(p), "%s/rvq92_cb2_sym10_1024x8_f32.bin", dir_rvq);
+        FILE *f2 = fopen(p, "rb");
+        if (!f2 || fread(e->rvq_cb2, 1, sizeof(e->rvq_cb2), f2) != sizeof(e->rvq_cb2)) { if (f2) fclose(f2); q4_free_ctx(ctx); return NULL; }
+        fclose(f2);
+        qmxy_rvq92_init_sym10(e->rvq_cb1, e->rvq_cb2);
+        e->lru = qmxy_lru_create_single(dir_rvq, "%s/layer_%02d.rvq92", 40, 256, 8192ULL * 92ULL, 4096ULL * 92ULL, lru_bytes);
+    } else if (has_vq4) {
+        e->expert_mode = 1;
+        snprintf(p, sizeof(p), "%s/vq4_lut_128x4_f32.bin", dir_vq4);
+        FILE *lf = fopen(p, "rb");
+        if (!lf || fread(e->vq4_lut, 1, sizeof(e->vq4_lut), lf) != sizeof(e->vq4_lut)) { if (lf) fclose(lf); q4_free_ctx(ctx); return NULL; }
+        fclose(lf);
+        qmxy_vq4_init_u32_lut_bits(e->vq4_lut, 5);
+        e->lru = qmxy_lru_create_single(dir_vq4, "%s/layer_%02d.vq4", 40, 256, 8192ULL * 66ULL, 4096ULL * 66ULL, lru_bytes);
+    } else {
+        e->expert_mode = 0;
+        snprintf(p, sizeof(p), "%s/experts", dir_256);
+        e->lru = qmxy_lru_create_single(p, "%s/layer_%02d.q4_256", 40, 256, Q4_256_GU_EXP, Q4_256_DN_EXP, lru_bytes);
+    }
+    if (!e->lru) { q4_free_ctx(ctx); return NULL; }
+    qmxy_lru_set_policy(e->lru, 0);
+
+    for (int l = 0; l < Q4_NUM_LAYERS; l++) {
+        if (is_full_attn(l)) {
+            if (kv_cache_alloc(&e->kv[l], e->max_ctx, e->kv_i8, 20261223ULL + (uint64_t)l * 9973ULL) != 0) {
+                q4_free_ctx(ctx); return NULL;
+            }
+        } else {
+            e->lin_conv[l] = (float *)calloc(3 * Q4_LIN_QKV_DIM, sizeof(float));
+            e->ssm_i16[l].data = (int16_t *)calloc(32 * 128 * 128, sizeof(int16_t));
+            e->ssm_i16[l].head_sc = (float *)malloc(32 * sizeof(float));
+            if (!e->lin_conv[l] || !e->ssm_i16[l].data || !e->ssm_i16[l].head_sc) { q4_free_ctx(ctx); return NULL; }
+            for (int h = 0; h < 32; h++) e->ssm_i16[l].head_sc[h] = 1.0f;
+        }
+    }
+    e->ple_conv = (float *)calloc(9 * Q4_HC_DIM, sizeof(float));
+    if (!e->ple_conv) { q4_free_ctx(ctx); return NULL; }
+
+    if (prefix_ckpt_alloc(&ctx->pfx_sys, e->kv_i8, e->max_ctx) == 0 &&
+        prefix_ckpt_alloc(&ctx->pfx_hist, e->kv_i8, e->max_ctx) == 0) {
+        ctx->pfx_enabled = 1;
+    }
+    fprintf(stderr, "Qwen4-35B-A3B-Anywhere ready: mode=%d threads=%d lru=%dMiB max_ctx=%zu\n",
+            e->expert_mode, e->num_threads, lru_mb, e->max_ctx);
+    fflush(stderr);
+    return (void *)ctx;
+}
+
+int feq_q4_run_turn(void *handle, const int *prompt, int n_prompt, int gen_max,
+                    int moe_top_k, float temp, float top_p, int top_k, float rep_pen,
+                    uint64_t seed, feq_tok_cb tok_cb, feq_stats_cb stats_cb, void *cb_ctx) {
+    if (!handle || !prompt || n_prompt <= 0) return -1;
+    q4_embed_ctx_t *ctx = (q4_embed_ctx_t *)handle;
+    eng_t *e = &ctx->eng;
+    if (n_prompt > 2048 || (size_t)n_prompt >= e->max_ctx) return -2;
+
+    if (moe_top_k >= 4 && moe_top_k <= 8) e->moe_top_k = moe_top_k;
+    e->temperature = (temp > 0.0f) ? temp : 0.0f;
+    e->top_p = (top_p > 0.0f && top_p <= 1.0f) ? top_p : 0.95f;
+    e->sample_top_k = (top_k > 0 && top_k <= 128) ? top_k : 20;
+    e->repeat_penalty = (rep_pen > 1.0f) ? rep_pen : 1.0f;
+    ctx->turn_seq++;
+    e->rng_state = seed ? seed : ((uint64_t)(now_s() * 1e9) ^ (ctx->turn_seq * 0x9e3779b97f4a7c15ULL));
+
+    uint64_t h0 = 0, ms0 = 0, br0 = 0; size_t rb0 = 0;
+    qmxy_lru_stats(e->lru, &h0, &ms0, &br0, &rb0);
+
+    int prefill_start = 0, sys_split = -1, hist_split = -1;
+    if (ctx->pfx_enabled) {
+        for (int i = 0; i < n_prompt - 1; i++) {
+            if (prompt[i] == 248046) {
+                int sp = i + 1;
+                if (sys_split < 0 && sp >= 16 && sp < n_prompt) sys_split = sp;
+                else if (sys_split > 0 && sp > sys_split && sp < n_prompt - 4) hist_split = sp;
+            }
+        }
+        const prefix_ckpt_t *best = NULL;
+        if (ctx->pfx_hist.valid && ctx->pfx_hist.len > 0 && ctx->pfx_hist.len < n_prompt &&
+            ctx->pfx_hist.saved_moe_top_k == e->moe_top_k &&
+            memcmp(ctx->pfx_hist.tok_ids, prompt, (size_t)ctx->pfx_hist.len * sizeof(int)) == 0) {
+            best = &ctx->pfx_hist;
+        } else if (ctx->pfx_sys.valid && ctx->pfx_sys.len > 0 && ctx->pfx_sys.len < n_prompt &&
+                   ctx->pfx_sys.saved_moe_top_k == e->moe_top_k &&
+                   memcmp(ctx->pfx_sys.tok_ids, prompt, (size_t)ctx->pfx_sys.len * sizeof(int)) == 0) {
+            best = &ctx->pfx_sys;
+            ctx->pfx_hist.valid = 0;
+        } else {
+            ctx->pfx_sys.valid = 0;
+            ctx->pfx_hist.valid = 0;
+        }
+        if (best) {
+            reset_turn_state_keep_prefix(e, best);
+            prefill_start = best->len;
+        } else {
+            reset_turn_state(e);
+        }
+    } else {
+        reset_turn_state(e);
+    }
+
+    static int mrope_t[2048], mrope_h[2048], mrope_w[2048];
+    for (int i = 0; i < n_prompt; i++) mrope_t[i] = mrope_h[i] = mrope_w[i] = i;
+    e->rope_delta = 0;
+    e->n_gen_hist = 0;
+    seed_assistant_repeat_hist(e, prompt, n_prompt);
+
+    double tp0 = now_s();
+    int next_tok = -1;
+    float l1_val = 0.0f;
+    int lmsp_i = prefill_start;
+    while (lmsp_i < n_prompt && (n_prompt - lmsp_i) >= 24 && e->kv_i8 <= 1 && !getenv("FEQ_NO_LMSP")) {
+        int seg_t = n_prompt - lmsp_i;
+        if (seg_t > 512) seg_t = 512;
+        int wl = (lmsp_i + seg_t == n_prompt);
+        int sv_sys = (ctx->pfx_enabled && sys_split > lmsp_i && sys_split <= lmsp_i + seg_t) ? sys_split : -1;
+        int sv_hist = (ctx->pfx_enabled && hist_split > sys_split && hist_split > lmsp_i && hist_split <= lmsp_i + seg_t) ? hist_split : -1;
+        int l_tok = -1; float l_val = 0.0f;
+        int rc = lmsp_prefill_segment(e, prompt + lmsp_i, seg_t, e->seq_pos,
+                                      wl ? 2 : 0, 0,
+                                      mrope_t + lmsp_i, mrope_h + lmsp_i, mrope_w + lmsp_i,
+                                      lmsp_i, sv_sys, sv_hist,
+                                      (sv_sys > 0) ? &ctx->pfx_sys : NULL, (sv_hist > 0) ? &ctx->pfx_hist : NULL,
+                                      &l_tok, &l_val, NULL,
+                                      0, lmsp_i - prefill_start, n_prompt - prefill_start, tp0, h0, ms0, br0);
+        if (rc != 0) break;
+        if (sv_sys > 0 && (!ctx->pfx_sys.valid || ctx->pfx_sys.len != sys_split ||
+            ctx->pfx_sys.saved_moe_top_k != e->moe_top_k || ctx->pfx_sys.saved_cache_tail_min != e->cache_tail_min ||
+            memcmp(ctx->pfx_sys.tok_ids, prompt, (size_t)sys_split * sizeof(int)) != 0)) {
+            ctx->pfx_sys.len = sys_split;
+            ctx->pfx_sys.saved_moe_top_k = e->moe_top_k;
+            ctx->pfx_sys.saved_cache_tail_min = e->cache_tail_min;
+            ctx->pfx_sys.saved_kv_mode = e->kv_i8;
+            memcpy(ctx->pfx_sys.tok_ids, prompt, (size_t)sys_split * sizeof(int));
+            ctx->pfx_sys.mtp_has_prev_h = 0;
+            ctx->pfx_sys.valid = 1;
+        }
+        if (sv_hist > 0) {
+            ctx->pfx_hist.len = hist_split;
+            ctx->pfx_hist.saved_moe_top_k = e->moe_top_k;
+            ctx->pfx_hist.saved_cache_tail_min = e->cache_tail_min;
+            ctx->pfx_hist.saved_kv_mode = e->kv_i8;
+            memcpy(ctx->pfx_hist.tok_ids, prompt, (size_t)hist_split * sizeof(int));
+            ctx->pfx_hist.mtp_has_prev_h = 0;
+            ctx->pfx_hist.valid = 1;
+        }
+        if (wl) { next_tok = l_tok; l1_val = l_val; }
+        lmsp_i += seg_t;
+        if (stats_cb) {
+            uint64_t h=0, ms=0, br=0; size_t rb=0; qmxy_lru_stats(e->lru, &h, &ms, &br, &rb);
+            double dt = now_s() - tp0;
+            uint64_t tot = (h - h0) + (ms - ms0);
+            stats_cb("prefill", lmsp_i - prefill_start, n_prompt - prefill_start,
+                     (double)(lmsp_i - prefill_start) / (dt > 1e-6 ? dt : 1e-6),
+                     tot ? 100.0 * (double)(h - h0) / (double)tot : 0.0,
+                     (double)(br - br0) / 1073741824.0, cb_ctx);
+        }
+    }
+    int pch_max = (e->expert_mode > 0) ? 8 : 4;
+    for (int i = lmsp_i; i < n_prompt; ) {
+        int rem = n_prompt - i;
+        int ch = rem >= pch_max ? pch_max : rem;
+        if (ctx->pfx_enabled) {
+            if (sys_split > i && i + ch > sys_split) ch = sys_split - i;
+            if (hist_split > i && i + ch > hist_split) ch = hist_split - i;
+        }
+        int wl = (i + ch == n_prompt);
+        int preds[MAX_K] = {0}; float lvs[MAX_K] = {0};
+        e->cur_pt = mrope_t + i; e->cur_ph = mrope_h + i; e->cur_pw = mrope_w + i;
+        forward_k(e, prompt + i, ch, wl ? 2 : 0, 0, NULL, preds, lvs, NULL, NULL);
+        e->cur_pt = e->cur_ph = e->cur_pw = NULL;
+        if (wl) { next_tok = preds[ch - 1]; l1_val = lvs[ch - 1]; }
+        i += ch;
+        if (ctx->pfx_enabled) {
+            if (i == sys_split && (!ctx->pfx_sys.valid || ctx->pfx_sys.len != sys_split ||
+                ctx->pfx_sys.saved_moe_top_k != e->moe_top_k || ctx->pfx_sys.saved_cache_tail_min != e->cache_tail_min ||
+                memcmp(ctx->pfx_sys.tok_ids, prompt, (size_t)sys_split * sizeof(int)) != 0)) {
+                prefix_ckpt_save(&ctx->pfx_sys, e, prompt, sys_split);
+            }
+            if (hist_split > sys_split && i == hist_split) {
+                prefix_ckpt_save(&ctx->pfx_hist, e, prompt, hist_split);
+            }
+        }
+        if (stats_cb) {
+            uint64_t h=0, ms=0, br=0; size_t rb=0; qmxy_lru_stats(e->lru, &h, &ms, &br, &rb);
+            double dt = now_s() - tp0;
+            uint64_t tot = (h - h0) + (ms - ms0);
+            stats_cb("prefill", i - prefill_start, n_prompt - prefill_start,
+                     (double)(i - prefill_start) / (dt > 1e-6 ? dt : 1e-6),
+                     tot ? 100.0 * (double)(h - h0) / (double)tot : 0.0,
+                     (double)(br - br0) / 1073741824.0, cb_ctx);
+        }
+    }
+    (void)l1_val;
+
+    if (next_tok < 0 || gen_max <= 0) return 0;
+    double td0 = now_s();
+    int emitted = 1;
+    if (e->n_gen_hist < 4096) e->gen_hist[e->n_gen_hist++] = next_tok;
+    if (tok_cb && tok_cb(next_tok, cb_ctx) != 0) return emitted;
+
+    while (emitted < gen_max && e->seq_pos < e->max_ctx) {
+        if (next_tok == 248044 || next_tok == 248046) break;
+        int pr[MAX_K] = {0}; float lv[MAX_K] = {0};
+        forward_k(e, &next_tok, 1, 1, 0, NULL, pr, lv, NULL, NULL);
+        next_tok = pr[0];
+        emitted++;
+        if (e->n_gen_hist < 4096) e->gen_hist[e->n_gen_hist++] = next_tok;
+        if (tok_cb && tok_cb(next_tok, cb_ctx) != 0) break;
+        if (stats_cb) {
+            uint64_t h=0, ms=0, br=0; size_t rb=0; qmxy_lru_stats(e->lru, &h, &ms, &br, &rb);
+            double dt = now_s() - td0;
+            uint64_t tot = (h - h0) + (ms - ms0);
+            stats_cb("decode", emitted, gen_max,
+                     (double)emitted / (dt > 1e-6 ? dt : 1e-6),
+                     tot ? 100.0 * (double)(h - h0) / (double)tot : 0.0,
+                     (double)(br - br0) / 1073741824.0, cb_ctx);
+        }
+    }
+    return emitted;
+}
+
+void feq_q4_free(void *handle) {
+    q4_free_ctx((q4_embed_ctx_t *)handle);
+}
+#endif /* QMXY_EMBEDDED_LIB */

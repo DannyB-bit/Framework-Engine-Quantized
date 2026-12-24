@@ -43,6 +43,8 @@ feq download --model muse-glimmer-1.5-30b --rvq92  # Higher-SNR RVQ92_sym10 tier
 feq serve --model muse-glimmer-1.5-30b --port 8080
 ```
 
+> **FEQ v4.6.1:** Adds the unified `-DQMXY_EMBEDDED_LIB` C11 API (`feq/feq_embedded.h`) with live per-layer prefill telemetry callbacks and prefix-cache commits — compiled directly into [Construct U](https://github.com/DannyB-bit/construct-u) `v1.28.4` native Android ARM64 APK and Windows MSVC, macOS, and Linux desktop installers — along with MSVC F16C (`_cvtsh_ss`) and Android Bionic (`cpu_set_t`) portability fixes.
+
 ## FEQ v4.5 — What TheAiCollective.art Lab Uncovered & Built
 
 After extensive independent research and profiling by **TheAiCollective.art**, we proved that **`FEQ-NVQ2F-68`** (`2.125 bpw`, `10.70 dB` OOS, `6.13 GB/s`) is already at the lossless post-training quantization floor — and that the real remaining ceiling on 8 GiB laptops was **cold NVMe SSD tail reads** (`LRU + MOE = 65–71%` of wall time).

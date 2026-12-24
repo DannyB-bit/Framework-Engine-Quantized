@@ -5,6 +5,11 @@
 #if defined(__AVX2__) && !defined(QMXY_FORCE_SCALAR)
 #include <immintrin.h>
 #define QMXY_HAVE_AVX2 1
+#if defined(_MSC_VER) && !defined(__clang__)
+static inline float _cvtsh_ss(uint16_t h) {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h)));
+}
+#endif
 #endif
 #include <math.h>
 #include <stdatomic.h>

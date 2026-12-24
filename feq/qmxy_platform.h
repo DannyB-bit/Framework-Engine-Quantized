@@ -302,7 +302,7 @@
   #endif
   }
   static inline void qmxy_pin_thread_core(int logical_core) {
-  #ifdef __linux__
+  #if defined(__linux__) && !defined(__ANDROID__) && defined(CPU_SETSIZE)
       if (logical_core >= 0 && logical_core < CPU_SETSIZE) {
           cpu_set_t set;
           CPU_ZERO(&set);

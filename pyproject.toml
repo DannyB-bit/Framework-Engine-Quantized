@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "feq"
-version = "4.6.0"
+version = "4.6.1"
 description = "FEQ (Framework, Engine & Quantized Packaging) — Run full 35B-56B frontier MoE & multimodal LLMs on ordinary 8 GiB CPUs, laptops, and GPUs (by TheAiCollective.art)"
 readme = "README.md"
 license = { text = "Apache-2.0" }
