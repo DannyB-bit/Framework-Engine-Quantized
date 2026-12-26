@@ -907,20 +907,27 @@ static uint64_t rng_next(uint64_t *s) {
 }
 
 static int sample_token(const float *logits, int vocab, float temp, float top_p, int top_k,
-                        const int *hist, int hist_len, float rep_pen, uint64_t *rng) {
-    /* Optional repeat penalty */
+                        const int *gen_hist, int gen_len, float rep_pen, uint64_t *rng) {
+    /* Deduplicated repeat penalty over generated tokens only (never rep_pen^N, never special/whitespace tokens) */
     float *buf = NULL;
     const float *l = logits;
-    if (rep_pen > 1.0f && hist_len > 0) {
+    if (rep_pen > 1.0001f && gen_len > 0) {
         buf = (float *)malloc((size_t)vocab * sizeof(float));
         if (buf) {
             memcpy(buf, logits, (size_t)vocab * sizeof(float));
-            int start = hist_len > 96 ? hist_len - 96 : 0;
-            for (int i = start; i < hist_len; i++) {
-                int id = hist[i];
-                if (id >= 0 && id < vocab) {
-                    buf[id] = buf[id] > 0.0f ? buf[id] / rep_pen : buf[id] * rep_pen;
+            int start = gen_len > 96 ? gen_len - 96 : 0;
+            int seen[96];
+            int n_seen = 0;
+            for (int i = start; i < gen_len; i++) {
+                int id = gen_hist[i];
+                if (id < 0 || id >= vocab || id >= 200000 || id == 198 || id == 368 || id == 220) continue;
+                int dup = 0;
+                for (int j = 0; j < n_seen; j++) {
+                    if (seen[j] == id) { dup = 1; break; }
                 }
+                if (dup) continue;
+                if (n_seen < 96) seen[n_seen++] = id;
+                buf[id] = buf[id] > 0.0f ? buf[id] / rep_pen : buf[id] * rep_pen;
             }
             l = buf;
         }
@@ -1299,7 +1306,8 @@ static void run_turn(mg_engine_t *e, const int *prompt, int n_prompt, int gen_ma
         return;
     }
 
-    uint64_t rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
+    uint64_t rng = seed ? seed : ((uint64_t)(qmxy_now_s() * 1e9) ^ 0x9E3779B97F4A7C15ULL);
+    if (rng == 0) rng = 0x9E3779B97F4A7C15ULL;
     uint64_t bd0 = e->bytes_read, hd0 = e->layer_hits, md0 = e->layer_misses;
     double td0 = qmxy_now_s();
     int emitted = 0;
@@ -1307,7 +1315,7 @@ static void run_turn(mg_engine_t *e, const int *prompt, int n_prompt, int gen_ma
     printf("GEN_IDS: ");
     fflush(stdout);
     for (int step = 0; step < gen_max && pos < e->max_ctx; step++) {
-        int next = sample_token(e->logits, MG_VOCAB, temp, top_p, top_k, e->kv_tok_ids, e->kv_len, rep_pen, &rng);
+        int next = sample_token(e->logits, MG_VOCAB, temp, top_p, top_k, e->kv_tok_ids + n_prompt, pos - n_prompt, rep_pen, &rng);
         printf("%s%d", emitted > 0 ? "," : "", next);
         fflush(stdout);
         emitted++;
@@ -1556,13 +1564,14 @@ int feq_mg_run_turn(void *handle, const int *prompt, int n_prompt, int gen_max,
                  (double)(n_prompt - reuse) / (dt > 1e-6 ? dt : 1e-6), hit_pct, gib, cb_ctx);
     }
 
-    uint64_t rng = seed ? seed : 0x9E3779B97F4A7C15ULL;
+    uint64_t rng = seed ? seed : ((uint64_t)(qmxy_now_s() * 1e9) ^ 0x9E3779B97F4A7C15ULL);
+    if (rng == 0) rng = 0x9E3779B97F4A7C15ULL;
     uint64_t bd0 = e->bytes_read, hd0 = e->layer_hits, md0 = e->layer_misses;
     double td0 = qmxy_now_s();
     int emitted = 0;
     int pos = n_prompt;
     for (int step = 0; step < gen_max && pos < e->max_ctx; step++) {
-        int next = sample_token(e->logits, MG_VOCAB, temp, top_p, top_k, e->kv_tok_ids, e->kv_len, rep_pen, &rng);
+        int next = sample_token(e->logits, MG_VOCAB, temp, top_p, top_k, e->kv_tok_ids + n_prompt, pos - n_prompt, rep_pen, &rng);
         emitted++;
         if (tok_cb && tok_cb(next, cb_ctx) != 0) break;
         if (stats_cb) {

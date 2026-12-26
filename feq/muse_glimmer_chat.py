@@ -21,11 +21,15 @@ EOT_ID = 200008
 EOS_IDS = (EOS_ID, EOT_ID)
 
 _REASONING_RE = re.compile(
-    r"<\|start\|>assistant\s+to=self<\|message\|>(.*?)<\|eom\|>",
+    r"(?:<\|start\|>assistant\s+)?to=self<\|message\|>(.*?)<\|eom\|>",
     re.S,
 )
 _USER_MSG_RE = re.compile(
-    r"<\|start\|>assistant\s+to=user<\|message\|>(.*?)(?:<\|eot\|>|<\|end_of_text\|>|$)",
+    r"(?:<\|start\|>assistant\s+)?to=user<\|message\|>(.*?)(?:<\|eot\|>|<\|end_of_text\|>|$)",
+    re.S,
+)
+_COMM_MSG_RE = re.compile(
+    r"(?:<\|start\|>assistant\s+)?to=commentary<\|message\|>(.*?)(?:<\|eom\|>|<\|eot\|>|<\|end_of_text\|>|$)",
     re.S,
 )
 _BARE_MSG_RE = re.compile(
@@ -112,11 +116,21 @@ def build_muse_glimmer_prompt(
     parts: list[str] = ["<|begin_of_text|>"]
     sys_parts = [
         "You are an open source large language model trained by Meta Superintelligence Labs",
+        "Knowledge cutoff: 2026-02-28.",
     ]
     if system and system.strip():
         sys_parts.append(_esc(system.strip()))
-    sys_parts.append(f"Reasoning strength: {64 if think else 8}.")
-    sys_parts.append("Valid recipients: self, user.")
+    # Trained Meta reasoning_effort buckets: low=8, medium=32, high=256, xhigh=512
+    sys_parts.append(f"Reasoning strength: {256 if think else 8}.")
+    sys_parts.append(
+        "Use the appropriate recipient for each message:\n\n"
+        "- \"self\": private reasoning and tool planning.\n"
+        "- \"commentary\": user-visible intermediate updates while the assistant will continue working, "
+        "including messages sent to the user before or between tool calls.\n"
+        "- \"user\": messages that end the assistant turn, such as a completed response or clarification "
+        "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+        "# Valid recipients: \"self\", \"commentary\", \"user\"."
+    )
     parts.append("<|start|>system<|message|>" + "\n\n".join(sys_parts) + "<|eot|>")
 
     for role, content in history:
@@ -151,15 +165,16 @@ def split_muse_glimmer_output(raw: str) -> tuple[str, str]:
     if m_user:
         content = m_user.group(1).strip()
     else:
-        m_bare = _BARE_MSG_RE.search(raw)
-        if m_bare:
-            content = m_bare.group(1).strip()
+        m_comm = _COMM_MSG_RE.search(raw)
+        if m_comm:
+            content = m_comm.group(1).strip()
         else:
-            content = raw
+            m_bare = _BARE_MSG_RE.search(raw)
+            content = m_bare.group(1).strip() if m_bare else raw
     for tok_s in ("<|eot|>", "<|eom|>", "<|end_of_text|>", "<|begin_of_text|>"):
         content = content.replace(tok_s, "")
     content = content.strip()
-    # If streaming without `<|start|>assistant` prefix, strip stray leading channel header
-    if content.startswith("to=user<|message|>"):
-        content = content[len("to=user<|message|>"):].strip()
+    for pfx in ("to=user<|message|>", "to=commentary<|message|>"):
+        if content.startswith(pfx):
+            content = content[len(pfx):].strip()
     return content, "\n\n".join(reasoning_parts)
