@@ -111,6 +111,19 @@ def _make_handler(model: "Model", model_name: str):
                 self._send_json(200, {"ok": True, **model.info()})
                 return
 
+            if route == "/v1/feq/warm":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    req = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+                    messages = req.get("messages") or []
+                    think = bool(req.get("think", False))
+                    mode_ovr = req.get("mode") if req.get("mode") in ("auto", "exact", "turbo", "canp") else None
+                    res = model.warm(messages, think=think, mode=mode_ovr)
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": {"message": f"Warm failed: {exc}"}})
+                return
+
             if route != "/v1/chat/completions":
                 self._send_json(404, {"error": {"message": f"Not found: {self.path}"}})
                 return
@@ -225,7 +238,7 @@ def create_server(model: "Model", host: str = "127.0.0.1", port: int = 8080, mod
 def serve(model: "Model", host: str = "127.0.0.1", port: int = 8080, model_name: str = "qwen4-35b-a3b") -> None:
     srv = create_server(model, host=host, port=port, model_name=model_name)
     actual_host, actual_port = srv.server_address[:2]
-    print(f"FEQ v4.6 OpenAI-compatible server listening on http://{actual_host}:{actual_port}/v1 (model={model_name}, arch={model.arch}, mode={model.mode})", flush=True)
+    print(f"FEQ v4.7.0 OpenAI-compatible server listening on http://{actual_host}:{actual_port}/v1 (model={model_name}, arch={model.arch}, mode={model.mode})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

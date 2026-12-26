@@ -788,16 +788,19 @@ class Model:
                 if stats_out is not None:
                     stats_out.clear()
                     stats_out.update(parsed_stats)
-                if use_daemon and turn_completed and gen_ids and os.environ.get("FEQ_NO_BG_WARM", "") != "1" and not self.is_muse:
-                    raw_out = self.tok.decode([x for x in gen_ids if x not in (IM_END, EOS_ID)])
-                    content_out, _ = _split_think(raw_out)
+                if use_daemon and turn_completed and gen_ids and os.environ.get("FEQ_NO_BG_WARM", "") != "1":
+                    raw_out = self.tok.decode([x for x in gen_ids if x not in self._eos_ids])
+                    content_out, _ = split_muse_glimmer_output(raw_out) if self.is_muse else _split_think(raw_out)
                     if content_out:
-                        warm_ids: list[int] = []
-                        if system:
-                            warm_ids += self.tok.encode(f"<|im_start|>system\n{system}<|im_end|>\n")
-                        for r_h, c_h in history:
-                            warm_ids += self.tok.encode(f"<|im_start|>{r_h}\n{c_h}<|im_end|>\n")
-                        warm_ids += self.tok.encode(f"<|im_start|>assistant\n{content_out}<|im_end|>")
+                        if self.is_muse:
+                            warm_ids = build_muse_glimmer_prompt_ids(self.tok, history + [("assistant", content_out)], think=think, system=system)
+                        else:
+                            warm_ids = []
+                            if system:
+                                warm_ids += self.tok.encode(f"<|im_start|>system\n{system}<|im_end|>\n")
+                            for r_h, c_h in history:
+                                warm_ids += self.tok.encode(f"<|im_start|>{r_h}\n{c_h}<|im_end|>\n")
+                            warm_ids += self.tok.encode(f"<|im_start|>assistant\n{content_out}<|im_end|>")
                         if 16 <= len(warm_ids) <= 2048:
                             self._schedule_bg_warm(warm_ids, top_k_moe, tail_min)
             finally:
@@ -848,6 +851,73 @@ class Model:
                 self._lock.release()
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def warm(
+        self,
+        messages: list[dict | tuple[str, str]],
+        *,
+        system: str | None = None,
+        think: bool = False,
+        mode: str | None = None,
+    ) -> dict:
+        """Non-blocking KV-prefix warm-up (returns skipped='busy' if a turn is active)."""
+        history: list[tuple[str, str]] = []
+        for msg in messages:
+            if isinstance(msg, tuple):
+                role, content = msg
+            else:
+                role = str(msg.get("role", "user"))
+                content = msg.get("content", "")
+                if isinstance(content, list):
+                    content = "\n".join(str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text")
+            if role == "system":
+                system = str(content)
+            else:
+                history.append((role, str(content)))
+        if not history and not system:
+            return {"ok": True, "skipped": "empty"}
+        if not self._lock.acquire(blocking=False):
+            return {"ok": True, "skipped": "busy"}
+        try:
+            req_mode = mode or self.mode
+            resolved_mode = "turbo" if req_mode == "auto" else (req_mode if req_mode in MODES else "turbo")
+            top_k_moe, tail_min = MODES[resolved_mode]
+            if self.is_muse:
+                warm_ids = build_muse_glimmer_prompt_ids(self.tok, history, think=think, system=system)
+            else:
+                warm_ids: list[int] = []
+                if system:
+                    warm_ids += self.tok.encode(f"<|im_start|>system\n{system}<|im_end|>\n")
+                for r_h, c_h in history:
+                    warm_ids += self.tok.encode(f"<|im_start|>{r_h}\n{c_h}<|im_end|>\n")
+            if not warm_ids or len(warm_ids) > 2048:
+                return {"ok": True, "skipped": "length", "total": len(warm_ids)}
+            proc = self._ensure_daemon(self.lru_mb)
+            if proc.stdin is None or proc.stdout is None:
+                return {"ok": False, "error": "daemon pipe unavailable"}
+            csv = ",".join(str(x) for x in warm_ids)
+            proc.stdin.write(f"WARM {int(top_k_moe)} {int(tail_min)} {csv}\n".encode("ascii"))
+            proc.stdin.flush()
+            reused, total, ms = 0, len(warm_ids), 0.0
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                s_line = line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if s_line.startswith("FEQ_WARM_DONE "):
+                    m_r = re.search(r"reused=(\d+)/(\d+)", s_line)
+                    m_ms = re.search(r"ms=([\d.]+)", s_line)
+                    if m_r:
+                        reused, total = int(m_r.group(1)), int(m_r.group(2))
+                    if m_ms:
+                        ms = float(m_ms.group(1))
+                if s_line == "FEQ_TURN_END":
+                    break
+            return {"ok": True, "reused": reused, "total": total, "ms": ms}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            self._lock.release()
 
     def generate(self, prompt: str | None = None, **kwargs) -> str:
         return "".join(self.stream(prompt, **kwargs)).strip()

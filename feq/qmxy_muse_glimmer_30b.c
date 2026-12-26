@@ -82,6 +82,7 @@
 #define MG_EOS_0         200001
 #define MG_EOS_1         200008
 #define MG_EOM           200007
+#define MG_PLD_MAX_D     5
 
 /* =========================================================================
  * Helper I/O
@@ -172,8 +173,18 @@ typedef struct {
     /* Hybrid KV Cache (FP16) */
     int       max_ctx;
     int       kv_win;
-    uint16_t *kv_k[MG_N_LAYERS];
-    uint16_t *kv_v[MG_N_LAYERS];
+    /* Hybrid KV cache: INT8 per-head symmetric quant (39 sliding 2048, 13 full max_ctx) */
+    int8_t   *kv_k[MG_N_LAYERS];
+    int8_t   *kv_v[MG_N_LAYERS];
+    float    *kv_ks[MG_N_LAYERS];
+    float    *kv_vs[MG_N_LAYERS];
+
+    /* PLD (Prompt-Lookup Speculative Decoding) reusable buffers */
+    float    *verify_logits; /* lazy-alloc [(MG_PLD_MAX_D + 1) * MG_VOCAB] */
+    int8_t   *sw_bak_k;      /* [39 * MG_PLD_MAX_D * MG_KV_DIM] */
+    int8_t   *sw_bak_v;
+    float    *sw_bak_ks;     /* [39 * MG_PLD_MAX_D * MG_N_KV_HEADS] */
+    float    *sw_bak_vs;
 
     /* RoPE cos/sin table for half-split RoPE (theta=500000, head_dim=128) */
     float    *rope_cos;   /* [max_ctx * 64] */
@@ -378,6 +389,97 @@ static void mlp_matvec_mt(mg_engine_t *e, const uint8_t *W, size_t out_rows, siz
     mlp_batch_mt(e, W, out_rows, cols, 1, xrk, xqk, xsc8, xsum8, yk);
 }
 
+static inline void mg_kv_store_i8(mg_engine_t *e, int l, int slot, const float *kt, const float *vt) {
+    int8_t *k_dst = e->kv_k[l] + (size_t)slot * MG_KV_DIM;
+    int8_t *v_dst = e->kv_v[l] + (size_t)slot * MG_KV_DIM;
+    float *ks_dst = e->kv_ks[l] + (size_t)slot * MG_N_KV_HEADS;
+    float *vs_dst = e->kv_vs[l] + (size_t)slot * MG_N_KV_HEADS;
+    for (int h = 0; h < MG_N_KV_HEADS; h++) {
+        const float *kh = kt + h * MG_HEAD_DIM;
+        const float *vh = vt + h * MG_HEAD_DIM;
+        int8_t *kqh = k_dst + h * MG_HEAD_DIM;
+        int8_t *vqh = v_dst + h * MG_HEAD_DIM;
+        float kamax = 0.0f, vamax = 0.0f;
+        for (int d = 0; d < MG_HEAD_DIM; d++) {
+            float ak = fabsf(kh[d]); if (ak > kamax) kamax = ak;
+            float av = fabsf(vh[d]); if (av > vamax) vamax = av;
+        }
+        float ksc = (kamax > 1e-12f) ? (kamax / 127.0f) : 1e-12f;
+        float vsc = (vamax > 1e-12f) ? (vamax / 127.0f) : 1e-12f;
+        float kinv = 1.0f / ksc;
+        float vinv = 1.0f / vsc;
+        ks_dst[h] = ksc;
+        vs_dst[h] = vsc;
+        for (int d = 0; d < MG_HEAD_DIM; d++) {
+            float qk = kh[d] * kinv;
+            int ik = (int)(qk >= 0.0f ? (qk + 0.5f) : (qk - 0.5f));
+            if (ik > 127) ik = 127; else if (ik < -127) ik = -127;
+            kqh[d] = (int8_t)ik;
+
+            float qv = vh[d] * vinv;
+            int iv = (int)(qv >= 0.0f ? (qv + 0.5f) : (qv - 0.5f));
+            if (iv > 127) iv = 127; else if (iv < -127) iv = -127;
+            vqh[d] = (int8_t)iv;
+        }
+    }
+}
+
+static int mg_ngram_find_draft(const int *hist, int n_hist, int max_d, int *out_draft) {
+    if (n_hist < 4 || max_d <= 0) return 0;
+    for (int ng = 8; ng >= 3; ng--) {
+        if (n_hist <= ng) continue;
+        for (int pos = n_hist - ng - 1; pos >= 0; pos--) {
+            int ok = 1;
+            for (int k = 0; k < ng; k++) {
+                if (hist[pos + k] != hist[n_hist - ng + k]) { ok = 0; break; }
+            }
+            if (ok) {
+                int avail = n_hist - (pos + ng);
+                int nd = avail < max_d ? avail : max_d;
+                if (nd > 0) {
+                    for (int d = 0; d < nd; d++) out_draft[d] = hist[pos + ng + d];
+                    return nd;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static void mg_sw_backup(mg_engine_t *e, int base_pos, int n_slots) {
+    if (!e->sw_bak_k || !e->sw_bak_v || !e->sw_bak_ks || !e->sw_bak_vs) return;
+    int sidx = 0;
+    for (int l = 0; l < MG_N_LAYERS; l++) {
+        if ((l & 3) == 3) continue;
+        for (int j = 0; j < n_slots; j++) {
+            int slot = (base_pos + j) % e->kv_win;
+            size_t bi = (size_t)sidx * MG_PLD_MAX_D + (size_t)j;
+            memcpy(e->sw_bak_k + bi * MG_KV_DIM, e->kv_k[l] + (size_t)slot * MG_KV_DIM, MG_KV_DIM);
+            memcpy(e->sw_bak_v + bi * MG_KV_DIM, e->kv_v[l] + (size_t)slot * MG_KV_DIM, MG_KV_DIM);
+            memcpy(e->sw_bak_ks + bi * MG_N_KV_HEADS, e->kv_ks[l] + (size_t)slot * MG_N_KV_HEADS, MG_N_KV_HEADS * sizeof(float));
+            memcpy(e->sw_bak_vs + bi * MG_N_KV_HEADS, e->kv_vs[l] + (size_t)slot * MG_N_KV_HEADS, MG_N_KV_HEADS * sizeof(float));
+        }
+        sidx++;
+    }
+}
+
+static void mg_sw_restore(mg_engine_t *e, int base_pos, int from_j, int n_slots) {
+    if (!e->sw_bak_k || !e->sw_bak_v || !e->sw_bak_ks || !e->sw_bak_vs) return;
+    int sidx = 0;
+    for (int l = 0; l < MG_N_LAYERS; l++) {
+        if ((l & 3) == 3) continue;
+        for (int j = from_j; j < n_slots; j++) {
+            int slot = (base_pos + j) % e->kv_win;
+            size_t bi = (size_t)sidx * MG_PLD_MAX_D + (size_t)j;
+            memcpy(e->kv_k[l] + (size_t)slot * MG_KV_DIM, e->sw_bak_k + bi * MG_KV_DIM, MG_KV_DIM);
+            memcpy(e->kv_v[l] + (size_t)slot * MG_KV_DIM, e->sw_bak_v + bi * MG_KV_DIM, MG_KV_DIM);
+            memcpy(e->kv_ks[l] + (size_t)slot * MG_N_KV_HEADS, e->sw_bak_ks + bi * MG_N_KV_HEADS, MG_N_KV_HEADS * sizeof(float));
+            memcpy(e->kv_vs[l] + (size_t)slot * MG_N_KV_HEADS, e->sw_bak_vs + bi * MG_N_KV_HEADS, MG_N_KV_HEADS * sizeof(float));
+        }
+        sidx++;
+    }
+}
+
 /* =========================================================================
  * RoPE (half-split) + Attention + Softcap Forward Pass
  * ========================================================================= */
@@ -474,15 +576,10 @@ static int forward_token(mg_engine_t *e, int tok_id, int pos, int need_logits) {
             apply_rope_half_1t(e->k, MG_N_KV_HEADS, cp, sp);
         }
 
-        /* 5. Store K/V in FP16 hybrid cache */
+        /* 5. Store K/V in INT8 per-head hybrid cache */
         int cap = is_sliding ? e->kv_win : e->max_ctx;
         int slot = is_sliding ? (pos % cap) : pos;
-        uint16_t *k_dst = e->kv_k[l] + (size_t)slot * MG_KV_DIM;
-        uint16_t *v_dst = e->kv_v[l] + (size_t)slot * MG_KV_DIM;
-        for (int d = 0; d < MG_KV_DIM; d++) {
-            k_dst[d] = qmxy_f32_to_f16(e->k[d]);
-            v_dst[d] = qmxy_f32_to_f16(e->v[d]);
-        }
+        mg_kv_store_i8(e, l, slot, e->k, e->v);
 
         /* 6. Causal GQA 16:1 attention */
         int t_start = 0;
@@ -496,10 +593,11 @@ static int forward_token(mg_engine_t *e, int tok_id, int pos, int need_logits) {
             for (int ti = 0; ti < t_len; ti++) {
                 int t = t_start + ti;
                 int ts = is_sliding ? (t % cap) : t;
-                const uint16_t *kt = e->kv_k[l] + (size_t)ts * MG_KV_DIM + kvh * MG_HEAD_DIM;
+                const int8_t *kt = e->kv_k[l] + (size_t)ts * MG_KV_DIM + kvh * MG_HEAD_DIM;
+                float ksc = e->kv_ks[l][(size_t)ts * MG_N_KV_HEADS + kvh];
                 float dot = 0.0f;
-                for (int d = 0; d < MG_HEAD_DIM; d++) dot += qh[d] * qmxy_f16_to_f32(kt[d]);
-                float sc = dot * attn_scale;
+                for (int d = 0; d < MG_HEAD_DIM; d++) dot += qh[d] * (float)kt[d];
+                float sc = dot * ksc * attn_scale;
                 e->attn_scores[ti] = sc;
                 if (sc > max_s) max_s = sc;
             }
@@ -512,11 +610,11 @@ static int forward_token(mg_engine_t *e, int tok_id, int pos, int need_logits) {
             float inv_p = 1.0f / (sum_p + 1e-12f);
             float *oh = e->attn_out + h * MG_HEAD_DIM;
             for (int ti = 0; ti < t_len; ti++) {
-                float p = e->attn_scores[ti] * inv_p;
                 int t = t_start + ti;
                 int ts = is_sliding ? (t % cap) : t;
-                const uint16_t *vt = e->kv_v[l] + (size_t)ts * MG_KV_DIM + kvh * MG_HEAD_DIM;
-                for (int d = 0; d < MG_HEAD_DIM; d++) oh[d] += p * qmxy_f16_to_f32(vt[d]);
+                float p_sc = (e->attn_scores[ti] * inv_p) * e->kv_vs[l][(size_t)ts * MG_N_KV_HEADS + kvh];
+                const int8_t *vt = e->kv_v[l] + (size_t)ts * MG_KV_DIM + kvh * MG_HEAD_DIM;
+                for (int d = 0; d < MG_HEAD_DIM; d++) oh[d] += p_sc * (float)vt[d];
             }
         }
 
@@ -591,13 +689,21 @@ static int forward_token(mg_engine_t *e, int tok_id, int pos, int need_logits) {
 }
 
 /* =========================================================================
- * Layer-Major Batched Prefill (reads each layer ONCE per <=64-token chunk!)
+ * Layer-Major Batched Span/Prefill (reads each layer ONCE per <=64-token chunk!)
+ * When multi_logits_out != NULL and T <= 8, scores ALL T positions in one lm_head pass.
  * ========================================================================= */
-static int forward_prompt_layer_major(mg_engine_t *e, const int *prompt, int start_pos, int n_prompt, int need_logits) {
-    const int total = n_prompt - start_pos;
+static int forward_span_layer_major(mg_engine_t *e, const int *toks, int total, int start_pos,
+                                    int need_logits, float *multi_logits_out) {
     if (total <= 0) return 0;
-    if (total == 1) return forward_token(e, prompt[start_pos], start_pos, need_logits);
+    if (total == 1) {
+        int rc = forward_token(e, toks[0], start_pos, need_logits);
+        if (rc == 0 && need_logits && multi_logits_out) {
+            memcpy(multi_logits_out, e->logits, (size_t)MG_VOCAB * sizeof(float));
+        }
+        return rc;
+    }
 
+    const int n_end = start_pos + total;
     const float attn_scale = 1.0f / sqrtf((float)MG_HEAD_DIM);
     const int CHUNK = 64;
     const int cap_sz = total < CHUNK ? total : CHUNK;
@@ -626,12 +732,12 @@ static int forward_prompt_layer_major(mg_engine_t *e, const int *prompt, int sta
     }
 
     int rc = 0;
-    for (int c0 = start_pos; c0 < n_prompt && rc == 0; c0 += CHUNK) {
-        int T = n_prompt - c0;
+    for (int c0 = start_pos; c0 < n_end && rc == 0; c0 += CHUNK) {
+        int T = n_end - c0;
         if (T > CHUNK) T = CHUNK;
 
         for (int t = 0; t < T; t++) {
-            if (embed_token(e, prompt[c0 + t], X + (size_t)t * MG_HIDDEN) != 0) { rc = -1; break; }
+            if (embed_token(e, toks[(c0 - start_pos) + t], X + (size_t)t * MG_HIDDEN) != 0) { rc = -1; break; }
         }
         if (rc != 0) break;
 
@@ -715,12 +821,7 @@ static int forward_prompt_layer_major(mg_engine_t *e, const int *prompt, int sta
                     apply_rope_half_1t(kt, MG_N_KV_HEADS, cp, sp);
                 }
                 int slot = is_sliding ? (pos % cap) : pos;
-                uint16_t *k_dst = e->kv_k[l] + (size_t)slot * MG_KV_DIM;
-                uint16_t *v_dst = e->kv_v[l] + (size_t)slot * MG_KV_DIM;
-                for (int d = 0; d < MG_KV_DIM; d++) {
-                    k_dst[d] = qmxy_f32_to_f16(kt[d]);
-                    v_dst[d] = qmxy_f32_to_f16(vt[d]);
-                }
+                mg_kv_store_i8(e, l, slot, kt, vt);
                 int t_start = 0;
                 if (is_sliding && pos >= MG_SLIDING_WIN) t_start = pos - MG_SLIDING_WIN + 1;
                 int t_len = pos - t_start + 1;
@@ -731,10 +832,11 @@ static int forward_prompt_layer_major(mg_engine_t *e, const int *prompt, int sta
                     float max_s = -1e30f;
                     for (int ti = 0; ti < t_len; ti++) {
                         int ts = is_sliding ? ((t_start + ti) % cap) : (t_start + ti);
-                        const uint16_t *ksrc = e->kv_k[l] + (size_t)ts * MG_KV_DIM + kvh * MG_HEAD_DIM;
+                        const int8_t *ksrc = e->kv_k[l] + (size_t)ts * MG_KV_DIM + kvh * MG_HEAD_DIM;
+                        float ksc = e->kv_ks[l][(size_t)ts * MG_N_KV_HEADS + kvh];
                         float dot = 0.0f;
-                        for (int d = 0; d < MG_HEAD_DIM; d++) dot += qh[d] * qmxy_f16_to_f32(ksrc[d]);
-                        float sc = dot * attn_scale;
+                        for (int d = 0; d < MG_HEAD_DIM; d++) dot += qh[d] * (float)ksrc[d];
+                        float sc = dot * ksc * attn_scale;
                         e->attn_scores[ti] = sc;
                         if (sc > max_s) max_s = sc;
                     }
@@ -747,10 +849,10 @@ static int forward_prompt_layer_major(mg_engine_t *e, const int *prompt, int sta
                     float inv_p = 1.0f / (sum_p + 1e-12f);
                     float *oh = ot + h * MG_HEAD_DIM;
                     for (int ti = 0; ti < t_len; ti++) {
-                        float p = e->attn_scores[ti] * inv_p;
                         int ts = is_sliding ? ((t_start + ti) % cap) : (t_start + ti);
-                        const uint16_t *vsrc = e->kv_v[l] + (size_t)ts * MG_KV_DIM + kvh * MG_HEAD_DIM;
-                        for (int d = 0; d < MG_HEAD_DIM; d++) oh[d] += p * qmxy_f16_to_f32(vsrc[d]);
+                        float p_sc = (e->attn_scores[ti] * inv_p) * e->kv_vs[l][(size_t)ts * MG_N_KV_HEADS + kvh];
+                        const int8_t *vsrc = e->kv_v[l] + (size_t)ts * MG_KV_DIM + kvh * MG_HEAD_DIM;
+                        for (int d = 0; d < MG_HEAD_DIM; d++) oh[d] += p_sc * (float)vsrc[d];
                     }
                 }
                 for (int i = 0; i < MG_Q_DIM; i++) ot[i] *= sigmoidf_fast(gt[i]);
@@ -867,33 +969,81 @@ static int forward_prompt_layer_major(mg_engine_t *e, const int *prompt, int sta
 #endif
         }
 
-        if (rc == 0 && need_logits && c0 + T == n_prompt) {
+        if (rc == 0 && need_logits && c0 + T == n_end) {
             const float *ln_final = e->norms + (size_t)(MG_N_LAYERS * 4) * MG_HIDDEN;
-            rms_norm_vec(X + (size_t)(T - 1) * MG_HIDDEN, ln_final, MG_HIDDEN, MG_RMS_EPS, e->xn);
-            memcpy(e->xrot, e->xn, MG_HIDDEN * sizeof(float));
-            qmxy_fwht_rows_inplace(e->xrot, MG_HIDDEN);
-            qmxy_quantize_x_q4_256(e->xrot, MG_HIDDEN, e->xq_h, e->xsc_h, e->xsum_h);
-            if (e->lm_head_pin) {
-                qmxy_q4_256_matvec_preq_mt(e->lm_head_pin, MG_VOCAB, MG_HIDDEN, e->xq_h, e->xsc_h, e->xsum_h, e->logits, e->num_threads);
-            } else {
-                const size_t row_bytes = (size_t)MG_H_BLKS * QMXY_Q4_256_BYTES;
-                for (size_t r0 = 0; r0 < MG_VOCAB; r0 += MG_LM_CHUNK_ROWS) {
-                    size_t rows = MG_LM_CHUNK_ROWS;
-                    if (r0 + rows > MG_VOCAB) rows = MG_VOCAB - r0;
-                    size_t nbytes = rows * row_bytes;
-                    if (pread_full(e->fd_lm, e->lm_chunk_buf, nbytes, (qmxy_off_t)(r0 * row_bytes)) != 0) { rc = -1; break; }
-                    e->bytes_read += nbytes;
-                    qmxy_q4_256_matvec_preq_mt(e->lm_chunk_buf, rows, MG_HIDDEN, e->xq_h, e->xsc_h, e->xsum_h, e->logits + r0, e->num_threads);
-                }
-            }
             const float sc_in = MG_OUT_MULT / MG_SOFTCAP;
-            for (int i = 0; i < MG_VOCAB; i++) e->logits[i] = MG_SOFTCAP * tanhf(e->logits[i] * sc_in);
+            if (multi_logits_out && T <= 8) {
+                const int8_t *xqk[8];
+                float *yk[8];
+                memset(e->xsc_h8, 0, (size_t)MG_H_BLKS * 8 * sizeof(float));
+                memset(e->xsum_h8, 0, (size_t)MG_H_BLKS * 8 * sizeof(int32_t));
+                for (int k = 0; k < 8; k++) {
+                    int8_t *dst_q = XQ8_H + (size_t)k * MG_HIDDEN;
+                    if (k < T) {
+                        rms_norm_vec(X + (size_t)k * MG_HIDDEN, ln_final, MG_HIDDEN, MG_RMS_EPS, e->xn);
+                        memcpy(e->xrot, e->xn, MG_HIDDEN * sizeof(float));
+                        qmxy_fwht_rows_inplace(e->xrot, MG_HIDDEN);
+                        qmxy_quantize_x_q4_256(e->xrot, MG_HIDDEN, dst_q, e->xsc_h, e->xsum_h);
+                        for (int b = 0; b < MG_H_BLKS; b++) {
+                            e->xsc_h8[b * 8 + k] = e->xsc_h[b];
+                            e->xsum_h8[b * 8 + k] = e->xsum_h[b];
+                        }
+                    }
+                    xqk[k] = (k < T) ? dst_q : XQ8_H;
+                    yk[k] = multi_logits_out + (size_t)(k < T ? k : 0) * MG_VOCAB;
+                }
+                if (e->lm_head_pin) {
+                    qmxy_q4_256_matvec_batch_mt(e->lm_head_pin, MG_VOCAB, MG_HIDDEN, T, xqk, e->xsc_h8, e->xsum_h8, yk, e->num_threads);
+                } else {
+                    const size_t row_bytes = (size_t)MG_H_BLKS * QMXY_Q4_256_BYTES;
+                    for (size_t r0 = 0; r0 < MG_VOCAB; r0 += MG_LM_CHUNK_ROWS) {
+                        size_t rows = MG_LM_CHUNK_ROWS;
+                        if (r0 + rows > MG_VOCAB) rows = MG_VOCAB - r0;
+                        size_t nbytes = rows * row_bytes;
+                        if (pread_full(e->fd_lm, e->lm_chunk_buf, nbytes, (qmxy_off_t)(r0 * row_bytes)) != 0) { rc = -1; break; }
+                        e->bytes_read += nbytes;
+                        float *yc[8];
+                        for (int k = 0; k < 8; k++) yc[k] = multi_logits_out + (size_t)(k < T ? k : 0) * MG_VOCAB + r0;
+                        qmxy_q4_256_matvec_batch_mt(e->lm_chunk_buf, rows, MG_HIDDEN, T, xqk, e->xsc_h8, e->xsum_h8, yc, e->num_threads);
+                    }
+                }
+                if (rc == 0) {
+                    size_t tot_v = (size_t)T * MG_VOCAB;
+                    for (size_t i = 0; i < tot_v; i++) {
+                        multi_logits_out[i] = MG_SOFTCAP * tanhf(multi_logits_out[i] * sc_in);
+                    }
+                    memcpy(e->logits, multi_logits_out + (size_t)(T - 1) * MG_VOCAB, (size_t)MG_VOCAB * sizeof(float));
+                }
+            } else {
+                rms_norm_vec(X + (size_t)(T - 1) * MG_HIDDEN, ln_final, MG_HIDDEN, MG_RMS_EPS, e->xn);
+                memcpy(e->xrot, e->xn, MG_HIDDEN * sizeof(float));
+                qmxy_fwht_rows_inplace(e->xrot, MG_HIDDEN);
+                qmxy_quantize_x_q4_256(e->xrot, MG_HIDDEN, e->xq_h, e->xsc_h, e->xsum_h);
+                if (e->lm_head_pin) {
+                    qmxy_q4_256_matvec_preq_mt(e->lm_head_pin, MG_VOCAB, MG_HIDDEN, e->xq_h, e->xsc_h, e->xsum_h, e->logits, e->num_threads);
+                } else {
+                    const size_t row_bytes = (size_t)MG_H_BLKS * QMXY_Q4_256_BYTES;
+                    for (size_t r0 = 0; r0 < MG_VOCAB; r0 += MG_LM_CHUNK_ROWS) {
+                        size_t rows = MG_LM_CHUNK_ROWS;
+                        if (r0 + rows > MG_VOCAB) rows = MG_VOCAB - r0;
+                        size_t nbytes = rows * row_bytes;
+                        if (pread_full(e->fd_lm, e->lm_chunk_buf, nbytes, (qmxy_off_t)(r0 * row_bytes)) != 0) { rc = -1; break; }
+                        e->bytes_read += nbytes;
+                        qmxy_q4_256_matvec_preq_mt(e->lm_chunk_buf, rows, MG_HIDDEN, e->xq_h, e->xsc_h, e->xsum_h, e->logits + r0, e->num_threads);
+                    }
+                }
+                for (int i = 0; i < MG_VOCAB; i++) e->logits[i] = MG_SOFTCAP * tanhf(e->logits[i] * sc_in);
+            }
         }
     }
 
     free(X); free(XR); free(Q); free(K_b); free(V_b); free(G); free(AO); free(OO);
     free(MG); free(MU); free(MD); free(XQ8_H); free(XQ8_Q); free(XQ8_I); free(XSC_Q8); free(XSM_Q8);
     return rc;
+}
+
+static int forward_prompt_layer_major(mg_engine_t *e, const int *prompt, int start_pos, int n_prompt, int need_logits) {
+    return forward_span_layer_major(e, prompt + start_pos, n_prompt - start_pos, start_pos, need_logits, NULL);
 }
 
 /* =========================================================================
@@ -1114,16 +1264,27 @@ static int mg_init(mg_engine_t *e, const char *weights_dir, int use_rvq92, int l
         if (!qmxy_fd_valid(e->fd_mlp[l])) { fprintf(stderr, "Cannot open %s\n", p); return -1; }
     }
 
-    /* 5. Allocate KV cache & RoPE tables */
+    /* 5. Allocate INT8 per-head KV cache & RoPE tables */
     size_t kv_bytes_total = 0;
     for (int l = 0; l < MG_N_LAYERS; l++) {
         int cap = ((l & 3) != 3) ? e->kv_win : e->max_ctx;
-        size_t sz = (size_t)cap * MG_KV_DIM * sizeof(uint16_t);
-        e->kv_k[l] = (uint16_t *)calloc(1, sz);
-        e->kv_v[l] = (uint16_t *)calloc(1, sz);
-        if (!e->kv_k[l] || !e->kv_v[l]) return -1;
-        kv_bytes_total += 2 * sz;
+        size_t sz_q = (size_t)cap * MG_KV_DIM;
+        size_t sz_s = (size_t)cap * MG_N_KV_HEADS * sizeof(float);
+        e->kv_k[l]  = (int8_t *)calloc(1, sz_q);
+        e->kv_v[l]  = (int8_t *)calloc(1, sz_q);
+        e->kv_ks[l] = (float *)calloc(1, sz_s);
+        e->kv_vs[l] = (float *)calloc(1, sz_s);
+        if (!e->kv_k[l] || !e->kv_v[l] || !e->kv_ks[l] || !e->kv_vs[l]) return -1;
+        kv_bytes_total += 2 * (sz_q + sz_s);
     }
+    /* Sliding-window backup buffers (39 sliding layers * MG_PLD_MAX_D slots, ~110 KiB total) */
+    size_t bak_q = (size_t)39 * MG_PLD_MAX_D * MG_KV_DIM;
+    size_t bak_s = (size_t)39 * MG_PLD_MAX_D * MG_N_KV_HEADS * sizeof(float);
+    e->sw_bak_k  = (int8_t *)calloc(1, bak_q);
+    e->sw_bak_v  = (int8_t *)calloc(1, bak_q);
+    e->sw_bak_ks = (float *)calloc(1, bak_s);
+    e->sw_bak_vs = (float *)calloc(1, bak_s);
+    e->verify_logits = NULL; /* lazy-allocated on first PLD hit */
     e->kv_tok_ids = (int *)malloc((size_t)e->max_ctx * sizeof(int));
     e->rope_cos = (float *)malloc((size_t)e->max_ctx * 64 * sizeof(float));
     e->rope_sin = (float *)malloc((size_t)e->max_ctx * 64 * sizeof(float));
@@ -1249,7 +1410,14 @@ static void mg_free(mg_engine_t *e) {
         qmxy_close_fd(e->fd_mlp[l]);
         free(e->kv_k[l]);
         free(e->kv_v[l]);
+        free(e->kv_ks[l]);
+        free(e->kv_vs[l]);
     }
+    free(e->verify_logits);
+    free(e->sw_bak_k);
+    free(e->sw_bak_v);
+    free(e->sw_bak_ks);
+    free(e->sw_bak_vs);
     qmxy_close_fd(e->fd_emb);
     qmxy_close_fd(e->fd_lm);
     qmxy_aligned_free(e->lm_head_pin);
@@ -1308,24 +1476,98 @@ static void run_turn(mg_engine_t *e, const int *prompt, int n_prompt, int gen_ma
 
     uint64_t rng = seed ? seed : ((uint64_t)(qmxy_now_s() * 1e9) ^ 0x9E3779B97F4A7C15ULL);
     if (rng == 0) rng = 0x9E3779B97F4A7C15ULL;
+    const int no_pld = (getenv("FEQ_NO_PLD") != NULL && getenv("FEQ_NO_PLD")[0] == '1');
     uint64_t bd0 = e->bytes_read, hd0 = e->layer_hits, md0 = e->layer_misses;
     double td0 = qmxy_now_s();
-    int emitted = 0;
-    int pos = n_prompt;
+    int emitted = 0, pld_steps = 0, pld_drafted = 0, pld_acc = 0;
+    int pos_feed = n_prompt;
     printf("GEN_IDS: ");
     fflush(stdout);
-    for (int step = 0; step < gen_max && pos < e->max_ctx; step++) {
-        int next = sample_token(e->logits, MG_VOCAB, temp, top_p, top_k, e->kv_tok_ids + n_prompt, pos - n_prompt, rep_pen, &rng);
-        printf("%s%d", emitted > 0 ? "," : "", next);
+
+    if (gen_max > 0 && pos_feed < e->max_ctx) {
+        int next = sample_token(e->logits, MG_VOCAB, temp, top_p, top_k, e->kv_tok_ids + n_prompt, 0, rep_pen, &rng);
+        printf("%d", next);
         fflush(stdout);
-        emitted++;
+        emitted = 1;
         if (live_stats) emit_stats("LIVE_STATS", e, emitted, 0, td0, bd0, hd0, md0);
-        if (next == MG_EOS_0 || next == MG_EOS_1) break;
-        if (step + 1 < gen_max && pos < e->max_ctx) {
-            if (forward_token(e, next, pos, 1) != 0) break;
-            e->kv_tok_ids[pos] = next;
-            e->kv_len = pos + 1;
-            pos++;
+
+        while (emitted < gen_max && pos_feed < e->max_ctx) {
+            if (next == MG_EOS_0 || next == MG_EOS_1) break;
+            e->kv_tok_ids[pos_feed] = next;
+            e->kv_len = pos_feed + 1;
+
+            int max_d = MG_PLD_MAX_D;
+            if (emitted + 1 + max_d > gen_max) max_d = gen_max - emitted - 1;
+            if (e->max_ctx - pos_feed - 1 < max_d) max_d = e->max_ctx - pos_feed - 1;
+
+            int draft[MG_PLD_MAX_D];
+            int nd = (!no_pld && max_d > 0) ? mg_ngram_find_draft(e->kv_tok_ids, pos_feed + 1, max_d, draft) : 0;
+            if (nd > 0 && !e->verify_logits) {
+                e->verify_logits = (float *)malloc((size_t)(MG_PLD_MAX_D + 1) * MG_VOCAB * sizeof(float));
+                if (!e->verify_logits) nd = 0;
+            }
+
+            if (nd == 0) {
+                if (forward_token(e, next, pos_feed, 1) != 0) break;
+                pos_feed++;
+                e->kv_len = pos_feed;
+                next = sample_token(e->logits, MG_VOCAB, temp, top_p, top_k, e->kv_tok_ids + n_prompt, pos_feed - n_prompt, rep_pen, &rng);
+                printf(",%d", next);
+                fflush(stdout);
+                emitted++;
+                if (live_stats) emit_stats("LIVE_STATS", e, emitted, 0, td0, bd0, hd0, md0);
+            } else {
+                int K = nd + 1;
+                int vtoks[MG_PLD_MAX_D + 1];
+                vtoks[0] = next;
+                for (int d = 0; d < nd; d++) vtoks[d + 1] = draft[d];
+
+                int did_bak = 0;
+                if (pos_feed + K > e->kv_win) {
+                    mg_sw_backup(e, pos_feed + 1, nd);
+                    did_bak = 1;
+                }
+                if (forward_span_layer_major(e, vtoks, K, pos_feed, 1, e->verify_logits) != 0) break;
+
+                pld_steps++;
+                pld_drafted += nd;
+                int stop_all = 0;
+                int accepted = 0;
+                for (int j = 0; j <= nd; j++) {
+                    int ot = sample_token(e->verify_logits + (size_t)j * MG_VOCAB, MG_VOCAB, temp, top_p, top_k,
+                                          e->kv_tok_ids + n_prompt, (pos_feed + 1 + j) - n_prompt, rep_pen, &rng);
+                    printf(",%d", ot);
+                    fflush(stdout);
+                    emitted++;
+                    if (live_stats) emit_stats("LIVE_STATS", e, emitted, 0, td0, bd0, hd0, md0);
+                    if (ot == MG_EOS_0 || ot == MG_EOS_1 || emitted >= gen_max) {
+                        if (did_bak && j < nd) mg_sw_restore(e, pos_feed + 1, j, nd);
+                        e->kv_len = pos_feed + j + 1;
+                        next = ot;
+                        stop_all = 1;
+                        break;
+                    }
+                    if (j < nd) {
+                        if (ot == vtoks[j + 1]) {
+                            e->kv_tok_ids[pos_feed + 1 + j] = ot;
+                            accepted++;
+                            pld_acc++;
+                        } else {
+                            if (did_bak) mg_sw_restore(e, pos_feed + 1, j, nd);
+                            pos_feed = pos_feed + j + 1;
+                            e->kv_len = pos_feed;
+                            next = ot;
+                            break;
+                        }
+                    } else {
+                        pos_feed = pos_feed + K;
+                        e->kv_len = pos_feed;
+                        next = ot;
+                    }
+                }
+                (void)accepted;
+                if (stop_all) break;
+            }
         }
     }
     printf("\n");
@@ -1338,6 +1580,10 @@ static void run_turn(mg_engine_t *e, const int *prompt, int n_prompt, int gen_ma
     printf("DECODE %d tokens in %.2f s -> %.2f tok/s (hit_rate=%.1f%%) nvme_read=%.2f GiB\n",
            emitted, td_dt, (double)emitted / (td_dt > 1e-6 ? td_dt : 1e-6),
            hit_pct, (double)(e->bytes_read - bd0) / (1024.0 * 1024.0 * 1024.0));
+    if (pld_steps > 0) {
+        fprintf(stderr, "PLD STATS: steps=%d drafted=%d accepted=%d (%.1f%%)\n",
+                pld_steps, pld_drafted, pld_acc, pld_drafted ? 100.0 * pld_acc / pld_drafted : 0.0);
+    }
     fflush(stdout);
     fprintf(stderr, "DECODE %d tokens in %.2f s -> %.2f tok/s (hit_rate=%.1f%%) nvme_read=%.2f GiB\n",
             emitted, td_dt, (double)emitted / (td_dt > 1e-6 ? td_dt : 1e-6),
@@ -1569,28 +1815,115 @@ int feq_mg_run_turn(void *handle, const int *prompt, int n_prompt, int gen_max,
     uint64_t bd0 = e->bytes_read, hd0 = e->layer_hits, md0 = e->layer_misses;
     double td0 = qmxy_now_s();
     int emitted = 0;
-    int pos = n_prompt;
-    for (int step = 0; step < gen_max && pos < e->max_ctx; step++) {
-        int next = sample_token(e->logits, MG_VOCAB, temp, top_p, top_k, e->kv_tok_ids + n_prompt, pos - n_prompt, rep_pen, &rng);
-        emitted++;
-        if (tok_cb && tok_cb(next, cb_ctx) != 0) break;
+    int pos_feed = n_prompt;
+    if (gen_max > 0 && pos_feed < e->max_ctx) {
+        int next = sample_token(e->logits, MG_VOCAB, temp, top_p, top_k, e->kv_tok_ids + n_prompt, 0, rep_pen, &rng);
+        emitted = 1;
+        if (tok_cb && tok_cb(next, cb_ctx) != 0) return emitted;
         if (stats_cb) {
             double dt = qmxy_now_s() - td0;
             uint64_t tot = (e->layer_hits - hd0) + (e->layer_misses - md0);
             double hit_pct = tot ? 100.0 * (double)(e->layer_hits - hd0) / (double)tot : 0.0;
             double gib = (double)(e->bytes_read - bd0) / 1073741824.0;
-            stats_cb("decode", emitted, gen_max,
-                     (double)emitted / (dt > 1e-6 ? dt : 1e-6), hit_pct, gib, cb_ctx);
+            stats_cb("decode", emitted, gen_max, (double)emitted / (dt > 1e-6 ? dt : 1e-6), hit_pct, gib, cb_ctx);
         }
-        if (next == MG_EOS_0 || next == MG_EOS_1) break;
-        if (step + 1 < gen_max && pos < e->max_ctx) {
-            if (forward_token(e, next, pos, 1) != 0) break;
-            e->kv_tok_ids[pos] = next;
-            e->kv_len = pos + 1;
-            pos++;
+        while (emitted < gen_max && pos_feed < e->max_ctx) {
+            if (next == MG_EOS_0 || next == MG_EOS_1) break;
+            e->kv_tok_ids[pos_feed] = next;
+            e->kv_len = pos_feed + 1;
+
+            int max_d = MG_PLD_MAX_D;
+            if (emitted + 1 + max_d > gen_max) max_d = gen_max - emitted - 1;
+            if (e->max_ctx - pos_feed - 1 < max_d) max_d = e->max_ctx - pos_feed - 1;
+
+            int draft[MG_PLD_MAX_D];
+            int nd = (max_d > 0) ? mg_ngram_find_draft(e->kv_tok_ids, pos_feed + 1, max_d, draft) : 0;
+            if (nd > 0 && !e->verify_logits) {
+                e->verify_logits = (float *)malloc((size_t)(MG_PLD_MAX_D + 1) * MG_VOCAB * sizeof(float));
+                if (!e->verify_logits) nd = 0;
+            }
+            if (nd == 0) {
+                if (forward_token(e, next, pos_feed, 1) != 0) break;
+                pos_feed++;
+                e->kv_len = pos_feed;
+                next = sample_token(e->logits, MG_VOCAB, temp, top_p, top_k, e->kv_tok_ids + n_prompt, pos_feed - n_prompt, rep_pen, &rng);
+                emitted++;
+                if (tok_cb && tok_cb(next, cb_ctx) != 0) break;
+                if (stats_cb) {
+                    double dt = qmxy_now_s() - td0;
+                    uint64_t tot = (e->layer_hits - hd0) + (e->layer_misses - md0);
+                    double hit_pct = tot ? 100.0 * (double)(e->layer_hits - hd0) / (double)tot : 0.0;
+                    double gib = (double)(e->bytes_read - bd0) / 1073741824.0;
+                    stats_cb("decode", emitted, gen_max, (double)emitted / (dt > 1e-6 ? dt : 1e-6), hit_pct, gib, cb_ctx);
+                }
+            } else {
+                int K = nd + 1;
+                int vtoks[MG_PLD_MAX_D + 1];
+                vtoks[0] = next;
+                for (int d = 0; d < nd; d++) vtoks[d + 1] = draft[d];
+                int did_bak = 0;
+                if (pos_feed + K > e->kv_win) {
+                    mg_sw_backup(e, pos_feed + 1, nd);
+                    did_bak = 1;
+                }
+                if (forward_span_layer_major(e, vtoks, K, pos_feed, 1, e->verify_logits) != 0) break;
+                int stop_all = 0;
+                for (int j = 0; j <= nd; j++) {
+                    int ot = sample_token(e->verify_logits + (size_t)j * MG_VOCAB, MG_VOCAB, temp, top_p, top_k,
+                                          e->kv_tok_ids + n_prompt, (pos_feed + 1 + j) - n_prompt, rep_pen, &rng);
+                    emitted++;
+                    int abort_cb = (tok_cb && tok_cb(ot, cb_ctx) != 0);
+                    if (stats_cb) {
+                        double dt = qmxy_now_s() - td0;
+                        uint64_t tot = (e->layer_hits - hd0) + (e->layer_misses - md0);
+                        double hit_pct = tot ? 100.0 * (double)(e->layer_hits - hd0) / (double)tot : 0.0;
+                        double gib = (double)(e->bytes_read - bd0) / 1073741824.0;
+                        stats_cb("decode", emitted, gen_max, (double)emitted / (dt > 1e-6 ? dt : 1e-6), hit_pct, gib, cb_ctx);
+                    }
+                    if (abort_cb || ot == MG_EOS_0 || ot == MG_EOS_1 || emitted >= gen_max) {
+                        if (did_bak && j < nd) mg_sw_restore(e, pos_feed + 1, j, nd);
+                        e->kv_len = pos_feed + j + 1;
+                        next = ot;
+                        stop_all = 1;
+                        break;
+                    }
+                    if (j < nd) {
+                        if (ot == vtoks[j + 1]) {
+                            e->kv_tok_ids[pos_feed + 1 + j] = ot;
+                        } else {
+                            if (did_bak) mg_sw_restore(e, pos_feed + 1, j, nd);
+                            pos_feed = pos_feed + j + 1;
+                            e->kv_len = pos_feed;
+                            next = ot;
+                            break;
+                        }
+                    } else {
+                        pos_feed = pos_feed + K;
+                        e->kv_len = pos_feed;
+                        next = ot;
+                    }
+                }
+                if (stop_all) break;
+            }
         }
     }
     return emitted;
+}
+
+int feq_mg_warm(void *handle, const int *prompt, int n_prompt) {
+    if (!handle || !prompt || n_prompt <= 0) return -1;
+    mg_engine_t *e = (mg_engine_t *)handle;
+    if (n_prompt >= e->max_ctx) return -2;
+    int reuse = 0;
+    while (reuse < e->kv_len && reuse < n_prompt - 1 && e->kv_tok_ids[reuse] == prompt[reuse]) {
+        reuse++;
+    }
+    if (e->kv_len >= e->kv_win) reuse = 0;
+    if (reuse >= n_prompt) return 0;
+    if (forward_prompt_layer_major(e, prompt, reuse, n_prompt, 0) != 0) return -3;
+    for (int i = reuse; i < n_prompt; i++) e->kv_tok_ids[i] = prompt[i];
+    e->kv_len = n_prompt;
+    return n_prompt - reuse;
 }
 
 void feq_mg_free(void *handle) {

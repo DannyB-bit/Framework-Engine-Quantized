@@ -5308,28 +5308,190 @@ int feq_q4_run_turn(void *handle, const int *prompt, int n_prompt, int gen_max,
     if (next_tok < 0 || gen_max <= 0) return 0;
     double td0 = now_s();
     int emitted = 1;
+    int *tok_hist = (int *)malloc(4096 * sizeof(int));
+    int n_hist = 0;
+    if (tok_hist) {
+        int cp = n_prompt < 4095 ? n_prompt : 4095;
+        memcpy(tok_hist, prompt, (size_t)cp * sizeof(int));
+        n_hist = cp;
+        tok_hist[n_hist++] = next_tok;
+    }
+    snap_t snap;
+    memset(&snap, 0, sizeof(snap));
     if (e->n_gen_hist < 4096) e->gen_hist[e->n_gen_hist++] = next_tok;
-    if (tok_cb && tok_cb(next_tok, cb_ctx) != 0) return emitted;
+    if (tok_cb && tok_cb(next_tok, cb_ctx) != 0) { free(tok_hist); return emitted; }
 
-    while (emitted < gen_max && e->seq_pos < e->max_ctx) {
+    const int no_pld = (getenv("FEQ_NO_PLD") != NULL && getenv("FEQ_NO_PLD")[0] == '1');
+    int aborted = 0;
+    while (!aborted && emitted < gen_max && e->seq_pos < e->max_ctx) {
         if (next_tok == 248044 || next_tok == 248046) break;
-        int pr[MAX_K] = {0}; float lv[MAX_K] = {0};
-        forward_k(e, &next_tok, 1, 1, 0, NULL, pr, lv, NULL, NULL);
-        next_tok = pr[0];
-        emitted++;
-        if (e->n_gen_hist < 4096) e->gen_hist[e->n_gen_hist++] = next_tok;
-        if (tok_cb && tok_cb(next_tok, cb_ctx) != 0) break;
-        if (stats_cb) {
-            uint64_t h=0, ms=0, br=0; size_t rb=0; qmxy_lru_stats(e->lru, &h, &ms, &br, &rb);
-            double dt = now_s() - td0;
-            uint64_t tot = (h - h0) + (ms - ms0);
-            stats_cb("decode", emitted, gen_max,
-                     (double)emitted / (dt > 1e-6 ? dt : 1e-6),
-                     tot ? 100.0 * (double)(h - h0) / (double)tot : 0.0,
-                     (double)(br - br0) / 1073741824.0, cb_ctx);
+        int max_d = 5;
+        if (emitted + 1 + max_d > gen_max) max_d = gen_max - emitted - 1;
+        if ((int)(e->max_ctx - e->seq_pos) - 1 < max_d) max_d = (int)(e->max_ctx - e->seq_pos) - 1;
+        int ng_buf[MAX_K];
+        int nd = (!no_pld && tok_hist && max_d > 0) ? ngram_find_draft(tok_hist, n_hist, max_d, ng_buf) : 0;
+        if (nd == 0) {
+            int pr[MAX_K] = {0}; float lv[MAX_K] = {0};
+            forward_k(e, &next_tok, 1, 1, 0, NULL, pr, lv, NULL, NULL);
+            next_tok = pr[0];
+            emitted++;
+            if (tok_hist && n_hist < 4096) tok_hist[n_hist++] = next_tok;
+            if (e->n_gen_hist < 4096) e->gen_hist[e->n_gen_hist++] = next_tok;
+            if (tok_cb && tok_cb(next_tok, cb_ctx) != 0) { aborted = 1; break; }
+            if (stats_cb) {
+                uint64_t h=0, ms=0, br=0; size_t rb=0; qmxy_lru_stats(e->lru, &h, &ms, &br, &rb);
+                double dt = now_s() - td0;
+                uint64_t tot = (h - h0) + (ms - ms0);
+                stats_cb("decode", emitted, gen_max,
+                         (double)emitted / (dt > 1e-6 ? dt : 1e-6),
+                         tot ? 100.0 * (double)(h - h0) / (double)tot : 0.0,
+                         (double)(br - br0) / 1073741824.0, cb_ctx);
+            }
+        } else {
+            if (!snap.allocated) snap_alloc(&snap);
+            int vtoks[MAX_K]; vtoks[0] = next_tok;
+            for (int d = 0; d < nd; d++) vtoks[d + 1] = ng_buf[d];
+            int preds[MAX_K] = {0}; float lvs[MAX_K] = {0};
+            forward_k(e, vtoks, nd + 1, 1, 0, &snap, preds, lvs, NULL, NULL);
+            for (int j = 0; j <= nd; j++) {
+                int ot = preds[j];
+                emitted++;
+                next_tok = ot;
+                if (tok_hist && n_hist < 4096) tok_hist[n_hist++] = ot;
+                if (e->n_gen_hist < 4096) e->gen_hist[e->n_gen_hist++] = ot;
+                int cb_stop = (tok_cb && tok_cb(ot, cb_ctx) != 0);
+                if (stats_cb) {
+                    uint64_t h=0, ms=0, br=0; size_t rb=0; qmxy_lru_stats(e->lru, &h, &ms, &br, &rb);
+                    double dt = now_s() - td0;
+                    uint64_t tot = (h - h0) + (ms - ms0);
+                    stats_cb("decode", emitted, gen_max,
+                             (double)emitted / (dt > 1e-6 ? dt : 1e-6),
+                             tot ? 100.0 * (double)(h - h0) / (double)tot : 0.0,
+                             (double)(br - br0) / 1073741824.0, cb_ctx);
+                }
+                if (cb_stop || ot == 248044 || ot == 248046 || emitted >= gen_max) {
+                    if (j < nd) snap_restore(e, &snap, j);
+                    aborted = 1;
+                    break;
+                }
+                if (j < nd && ot != vtoks[j + 1]) {
+                    snap_restore(e, &snap, j);
+                    break;
+                }
+            }
         }
     }
+    if (snap.allocated) {
+        for (int j = 0; j < MAX_K - 1; j++) free(snap.ple_conv[j]);
+        for (int l = 0; l < Q4_NUM_LAYERS; l++) {
+            if (is_full_attn(l)) continue;
+            free(snap.lin_conv0[l]);
+            free(snap.ssm_data0[l]);
+            free(snap.ssm_sc0[l]);
+            free(snap.rep_qkv[l]);
+            free(snap.rep_z[l]);
+        }
+    }
+    free(tok_hist);
     return emitted;
+}
+
+int feq_q4_warm(void *handle, const int *prompt, int n_prompt, int moe_top_k) {
+    if (!handle || !prompt || n_prompt <= 0) return -1;
+    q4_embed_ctx_t *ctx = (q4_embed_ctx_t *)handle;
+    eng_t *e = &ctx->eng;
+    if (n_prompt > 2048 || (size_t)n_prompt >= e->max_ctx) return -2;
+    if (moe_top_k >= 4 && moe_top_k <= 8) e->moe_top_k = moe_top_k;
+
+    uint64_t h0 = 0, ms0 = 0, br0 = 0; size_t rb0 = 0;
+    qmxy_lru_stats(e->lru, &h0, &ms0, &br0, &rb0);
+
+    int prefill_start = 0, sys_split = -1, hist_split = -1;
+    if (ctx->pfx_enabled) {
+        for (int i = 0; i < n_prompt - 1; i++) {
+            if (prompt[i] == 248046) {
+                int sp = i + 1;
+                if (sys_split < 0 && sp >= 16 && sp < n_prompt) sys_split = sp;
+                else if (sys_split > 0 && sp > sys_split && sp < n_prompt - 4) hist_split = sp;
+            }
+        }
+        const prefix_ckpt_t *best = NULL;
+        if (ctx->pfx_hist.valid && ctx->pfx_hist.len > 0 && ctx->pfx_hist.len <= n_prompt &&
+            ctx->pfx_hist.saved_moe_top_k == e->moe_top_k &&
+            memcmp(ctx->pfx_hist.tok_ids, prompt, (size_t)ctx->pfx_hist.len * sizeof(int)) == 0) {
+            best = &ctx->pfx_hist;
+        } else if (ctx->pfx_sys.valid && ctx->pfx_sys.len > 0 && ctx->pfx_sys.len <= n_prompt &&
+                   ctx->pfx_sys.saved_moe_top_k == e->moe_top_k &&
+                   memcmp(ctx->pfx_sys.tok_ids, prompt, (size_t)ctx->pfx_sys.len * sizeof(int)) == 0) {
+            best = &ctx->pfx_sys;
+            ctx->pfx_hist.valid = 0;
+        } else {
+            ctx->pfx_sys.valid = 0;
+            ctx->pfx_hist.valid = 0;
+        }
+        if (best) {
+            reset_turn_state_keep_prefix(e, best);
+            prefill_start = best->len;
+            if (prefill_start >= n_prompt) return 0;
+        } else {
+            reset_turn_state(e);
+        }
+    } else {
+        reset_turn_state(e);
+    }
+
+    static int mrope_t[2048], mrope_h[2048], mrope_w[2048];
+    for (int i = 0; i < n_prompt; i++) mrope_t[i] = mrope_h[i] = mrope_w[i] = i;
+    e->rope_delta = 0;
+    double tp0 = now_s();
+    int lmsp_i = prefill_start;
+    while (lmsp_i < n_prompt && (n_prompt - lmsp_i) >= 24 && e->kv_i8 <= 1 && !getenv("FEQ_NO_LMSP")) {
+        int seg_t = n_prompt - lmsp_i;
+        if (seg_t > 512) seg_t = 512;
+        int sv_sys = (ctx->pfx_enabled && sys_split > lmsp_i && sys_split <= lmsp_i + seg_t) ? sys_split : -1;
+        int sv_hist = (ctx->pfx_enabled && hist_split > sys_split && hist_split > lmsp_i && hist_split <= lmsp_i + seg_t) ? hist_split : -1;
+        int l_tok = -1; float l_val = 0.0f;
+        int rc = lmsp_prefill_segment(e, prompt + lmsp_i, seg_t, e->seq_pos,
+                                      0, 0,
+                                      mrope_t + lmsp_i, mrope_h + lmsp_i, mrope_w + lmsp_i,
+                                      lmsp_i, sv_sys, sv_hist,
+                                      (sv_sys > 0) ? &ctx->pfx_sys : NULL, (sv_hist > 0) ? &ctx->pfx_hist : NULL,
+                                      &l_tok, &l_val, NULL,
+                                      0, lmsp_i - prefill_start, n_prompt - prefill_start, tp0, h0, ms0, br0);
+        if (rc != 0) break;
+        if (sv_sys > 0) {
+            ctx->pfx_sys.len = sys_split; ctx->pfx_sys.saved_moe_top_k = e->moe_top_k;
+            ctx->pfx_sys.saved_cache_tail_min = e->cache_tail_min; ctx->pfx_sys.saved_kv_mode = e->kv_i8;
+            memcpy(ctx->pfx_sys.tok_ids, prompt, (size_t)sys_split * sizeof(int));
+            ctx->pfx_sys.mtp_has_prev_h = 0; ctx->pfx_sys.valid = 1;
+        }
+        if (sv_hist > 0) {
+            ctx->pfx_hist.len = hist_split; ctx->pfx_hist.saved_moe_top_k = e->moe_top_k;
+            ctx->pfx_hist.saved_cache_tail_min = e->cache_tail_min; ctx->pfx_hist.saved_kv_mode = e->kv_i8;
+            memcpy(ctx->pfx_hist.tok_ids, prompt, (size_t)hist_split * sizeof(int));
+            ctx->pfx_hist.mtp_has_prev_h = 0; ctx->pfx_hist.valid = 1;
+        }
+        lmsp_i += seg_t;
+    }
+    int pch_max = (e->expert_mode > 0) ? 8 : 4;
+    for (int i = lmsp_i; i < n_prompt; ) {
+        int rem = n_prompt - i;
+        int ch = rem >= pch_max ? pch_max : rem;
+        if (ctx->pfx_enabled) {
+            if (sys_split > i && i + ch > sys_split) ch = sys_split - i;
+            if (hist_split > i && i + ch > hist_split) ch = hist_split - i;
+        }
+        int preds[MAX_K] = {0}; float lvs[MAX_K] = {0};
+        e->cur_pt = mrope_t + i; e->cur_ph = mrope_h + i; e->cur_pw = mrope_w + i;
+        forward_k(e, prompt + i, ch, 0, 0, NULL, preds, lvs, NULL, NULL);
+        e->cur_pt = e->cur_ph = e->cur_pw = NULL;
+        i += ch;
+        if (ctx->pfx_enabled) {
+            if (i == sys_split) prefix_ckpt_save(&ctx->pfx_sys, e, prompt, sys_split);
+            if (hist_split > sys_split && i == hist_split) prefix_ckpt_save(&ctx->pfx_hist, e, prompt, hist_split);
+        }
+    }
+    return n_prompt - prefill_start;
 }
 
 void feq_q4_free(void *handle) {
