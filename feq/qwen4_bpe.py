@@ -235,10 +235,21 @@ class SimpleBPE:
             else "qwen4"
         )
 
-        # Precompile special-token matcher once (avoids recompiling 2,048 tokens per call!)
-        specials = [t for t in self.vocab if t.startswith("<|") and t.endswith("|>")]
+        # Precompile special-token matcher once — include ALL official special added_tokens
+        # (<tool_call>, </tool_call>, <tool_response>, </tool_response>, <think>, </think>)
+        # alongside every <|...|> token so Qwen4 native tool & think tokens are never split!
+        special_set = {t for t in self.vocab if t.startswith("<|") and t.endswith("|>")}
+        for at in d.get("added_tokens") or []:
+            tok_s = at.get("content")
+            if isinstance(tok_s, str) and tok_s in self.vocab and (
+                at.get("special")
+                or tok_s in ("<tool_call>", "</tool_call>", "<tool_response>", "</tool_response>", "<think>", "</think>")
+            ):
+                special_set.add(tok_s)
+        self._special_set = special_set
+        specials = sorted(special_set, key=len, reverse=True)
         self._spec_re = (
-            re.compile("(" + "|".join(re.escape(s) for s in sorted(specials, key=len, reverse=True)) + ")")
+            re.compile("(" + "|".join(re.escape(s) for s in specials) + ")")
             if specials
             else None
         )
@@ -284,7 +295,7 @@ class SimpleBPE:
         for seg in segments:
             if not seg:
                 continue
-            if seg in self.vocab and seg.startswith("<|") and seg.endswith("|>"):
+            if seg in self._special_set:
                 ids.append(self.vocab[seg])
                 continue
             for chunk in pretokenize_exact(seg, self.mode):
@@ -300,7 +311,7 @@ class SimpleBPE:
         parts: list[str] = []
         for i in ids:
             t = self.id_to_tok.get(i, "")
-            if t.startswith("<|") and t.endswith("|>"):
+            if t in self._special_set:
                 if bs:
                     parts.append(bs.decode("utf-8", errors="replace"))
                     bs.clear()

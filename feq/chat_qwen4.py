@@ -55,13 +55,24 @@ THINK_CLOSE = 248069
 
 def build_prompt_ids(tok: SimpleBPE, history: list[tuple[str, str]], think: bool, system: str | None) -> list[int]:
     ids: list[int] = []
-    if system:
-        ids += tok.encode(f"<|im_start|>system\n{system}<|im_end|>\n")
+    effort = "high" if think else "off"
+    effort_hdr = f"Reasoning effort is set to {effort}."
+    sys_txt = (system or "").strip()
+    if sys_txt:
+        full_sys = sys_txt if sys_txt.startswith("Reasoning effort is set to ") else f"{effort_hdr}\n\n{sys_txt}"
+    else:
+        full_sys = effort_hdr
+    ids += tok.encode(f"<|im_start|>system\n{full_sys}<|im_end|>\n")
     for role, content in history:
-        ids += tok.encode(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+        r_norm = "system" if role == "developer" else role
+        if r_norm == "tool":
+            ids += tok.encode(f"<|im_start|>tool\n{content}\n<|im_end|>\n")
+        else:
+            ids += tok.encode(f"<|im_start|>{r_norm}\n{content}<|im_end|>\n")
     ids += tok.encode("<|im_start|>assistant\n")
+    ids.append(THINK_OPEN)
     if not think:
-        ids += [THINK_OPEN, 271, THINK_CLOSE, 271]
+        ids.append(THINK_CLOSE)
     return ids
 
 def stream_reply(tok: SimpleBPE, prompt_ids: list[int], args, paths: dict[str, Path], show_stats: bool, image_patches: str | None = None) -> tuple[str, list[int]]:

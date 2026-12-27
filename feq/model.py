@@ -795,12 +795,11 @@ class Model:
                         if self.is_muse:
                             warm_ids = build_muse_glimmer_prompt_ids(self.tok, history + [("assistant", content_out)], think=think, system=system)
                         else:
-                            warm_ids = []
-                            if system:
-                                warm_ids += self.tok.encode(f"<|im_start|>system\n{system}<|im_end|>\n")
-                            for r_h, c_h in history:
-                                warm_ids += self.tok.encode(f"<|im_start|>{r_h}\n{c_h}<|im_end|>\n")
-                            warm_ids += self.tok.encode(f"<|im_start|>assistant\n{content_out}<|im_end|>")
+                            warm_ids = build_prompt_ids(self.tok, history + [("assistant", content_out)], think=think, system=system)
+                            # Replace trailing assistant generation prompt with the actual assistant turn end
+                            if warm_ids and warm_ids[-1] in (248068, 248069):
+                                cut = len(warm_ids) - 2 if (not think and len(warm_ids) >= 2 and warm_ids[-2] == 248068) else len(warm_ids) - 1
+                                warm_ids = warm_ids[:cut] + self.tok.encode(f"{content_out}<|im_end|>")
                         if 16 <= len(warm_ids) <= 2048:
                             self._schedule_bg_warm(warm_ids, top_k_moe, tail_min)
             finally:
@@ -885,11 +884,7 @@ class Model:
             if self.is_muse:
                 warm_ids = build_muse_glimmer_prompt_ids(self.tok, history, think=think, system=system)
             else:
-                warm_ids: list[int] = []
-                if system:
-                    warm_ids += self.tok.encode(f"<|im_start|>system\n{system}<|im_end|>\n")
-                for r_h, c_h in history:
-                    warm_ids += self.tok.encode(f"<|im_start|>{r_h}\n{c_h}<|im_end|>\n")
+                warm_ids = build_prompt_ids(self.tok, history, think=think, system=system)
             if not warm_ids or len(warm_ids) > 2048:
                 return {"ok": True, "skipped": "length", "total": len(warm_ids)}
             proc = self._ensure_daemon(self.lru_mb)

@@ -107,6 +107,23 @@ def _esc(val: str) -> str:
     )
 
 
+_ATEM_INVOKE_RE = re.compile(r'<atem:invoke\s+name=["\']([A-Za-z0-9_.-]+)["\']', re.I)
+_ANY_RECIP_RE = re.compile(
+    r"(?:<\|start\|>assistant\s+)?to=([A-Za-z0-9_.-]+)<\|message\|>(.*?)(?:<\|eot\|>|<\|eom\|>|<\|end_of_text\|>|$)",
+    re.S,
+)
+
+
+def _extract_tool_name(body: str) -> str:
+    m = _ATEM_INVOKE_RE.search(body)
+    if m:
+        return m.group(1)
+    m2 = re.search(r'<tool_output\s+name=["\']([A-Za-z0-9_.-]+)["\']', body, re.I)
+    if m2:
+        return m2.group(1)
+    return "web_search"
+
+
 def build_muse_glimmer_prompt(
     history: list[tuple[str, str]],
     *,
@@ -119,34 +136,64 @@ def build_muse_glimmer_prompt(
         "You are an open source large language model trained by Meta Superintelligence Labs",
         "Knowledge cutoff: 2026-02-28.",
     ]
-    if system and system.strip():
-        sys_parts.append(_esc(system.strip()))
+    sys_txt = system.strip() if (system and system.strip()) else ""
+    if sys_txt:
+        sys_parts.append(_esc(sys_txt))
+    has_tools = bool(sys_txt and ("<atem:function_calls>" in sys_txt or "// Function schemas" in sys_txt))
     # Trained Meta reasoning_effort buckets: low=8, medium=32, high=256, xhigh=512
     sys_parts.append(f"Reasoning strength: {256 if think else 8}.")
-    sys_parts.append(
-        "Use the appropriate recipient for each message:\n\n"
-        "- \"self\": private reasoning and tool planning.\n"
-        "- \"commentary\": user-visible intermediate updates while the assistant will continue working, "
-        "including messages sent to the user before or between tool calls.\n"
-        "- \"user\": messages that end the assistant turn, such as a completed response or clarification "
-        "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
-        "# Valid recipients: \"self\", \"commentary\", \"user\"."
-    )
+    if has_tools:
+        sys_parts.append(
+            "Use the appropriate recipient for each message:\n\n"
+            "- \"self\": private reasoning and tool planning.\n"
+            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, "
+            "including messages sent to the user before or between tool calls.\n"
+            "- \"tool\" or \"[tool name]\": the name of the tool to call.\n"
+            "- \"user\": messages that end the assistant turn, such as a completed response or clarification "
+            "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+            "# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., web_search)\", \"user\"."
+        )
+    else:
+        sys_parts.append(
+            "Use the appropriate recipient for each message:\n\n"
+            "- \"self\": private reasoning and tool planning.\n"
+            "- \"commentary\": user-visible intermediate updates while the assistant will continue working, "
+            "including messages sent to the user before or between tool calls.\n"
+            "- \"user\": messages that end the assistant turn, such as a completed response or clarification "
+            "question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n"
+            "# Valid recipients: \"self\", \"commentary\", \"user\"."
+        )
     parts.append("<|start|>system<|message|>" + "\n\n".join(sys_parts) + "<|eot|>")
 
+    last_tool_name = "web_search"
     for role, content in history:
         r = role.strip().lower()
         body = _esc(str(content))
         if r == "user":
             parts.append(f"<|start|>user<|message|>{body}<|eot|>")
         elif r == "assistant":
-            parts.append(f"<|start|>assistant to=user<|message|>{body}<|eot|>")
+            if "<atem:function_calls>" in body:
+                tname = _extract_tool_name(body)
+                last_tool_name = tname
+                parts.append(f"<|start|>assistant to={tname}<|message|>{body}<|eot|>")
+            else:
+                parts.append(f"<|start|>assistant to=user<|message|>{body}<|eot|>")
+        elif r == "tool":
+            tname = _extract_tool_name(body) if "<tool_output" in body else last_tool_name
+            inner = body if "<tool_output" in body else f'<tool_output name="{tname}">\n{body}\n</tool_output>'
+            parts.append(f"<|start|>tool {tname}<|message|>{inner}<|eot|>")
         else:
             parts.append(f"<|start|>{r}<|message|>{body}<|eot|>")
 
-    # Think ON uses full `to=self` private reasoning; Think OFF jumps straight into `to=user<|message|>`
-    # to skip 20-40 wasted reasoning tokens (5x-12x faster time-to-answer on CPU/mobile).
-    parts.append("<|start|>assistant" if think else "<|start|>assistant to=user<|message|>")
+    # Think ON uses full `to=self` private reasoning.
+    # Think OFF without tools jumps straight into `to=user<|message|>` (4.8x faster).
+    # Think OFF with tools uses `<|start|>assistant to=` so Muse chooses `web_search` vs `user` on token 1!
+    if think:
+        parts.append("<|start|>assistant")
+    elif has_tools:
+        parts.append("<|start|>assistant to=")
+    else:
+        parts.append("<|start|>assistant to=user<|message|>")
     return "".join(parts)
 
 
@@ -164,14 +211,21 @@ def split_muse_glimmer_output(raw: str) -> tuple[str, str]:
     """Split Muse-Glimmer assistant output into (content, reasoning)."""
     reasoning_parts = [m.strip() for m in _REASONING_RE.findall(raw) if m.strip()]
     m_user = _USER_MSG_RE.search(raw)
-    if m_user:
+    if "<atem:function_calls>" in raw:
+        # Preserve tool invocation blocks while stripping any recipient header
+        content = raw
+        m_tool = re.search(r"(<atem:function_calls>[\s\S]*?</atem:function_calls>)", raw)
+        if m_tool:
+            content = m_tool.group(1).strip()
+        else:
+            content = re.sub(r"^(?:<\|start\|>assistant\s+)?to=[A-Za-z0-9_.-]+<\|message\|>", "", raw).strip()
+    elif m_user:
         content = m_user.group(1).strip()
     else:
         m_comm = _COMM_MSG_RE.search(raw)
         if m_comm:
             content = m_comm.group(1).strip()
         elif "to=self<|message|>" in raw and "<|eom|>" not in raw:
-            # Unclosed private reasoning block truncated before switching to user channel
             idx = raw.find("to=self<|message|>")
             rem = raw[idx + len("to=self<|message|>"):]
             for tok_s in ("<|eot|>", "<|eom|>", "<|end_of_text|>", "<|begin_of_text|>"):
@@ -180,11 +234,17 @@ def split_muse_glimmer_output(raw: str) -> tuple[str, str]:
                 reasoning_parts.append(rem.strip())
             content = raw[:idx].strip()
         else:
-            m_bare = _BARE_MSG_RE.search(raw)
-            content = m_bare.group(1).strip() if m_bare else raw
+            # Handle arbitrary `to=<recipient><|message|>` or bare completion after `to=` prefill
+            m_any = next((m for m in _ANY_RECIP_RE.finditer(raw) if m.group(1) != "self"), None)
+            if m_any:
+                content = m_any.group(2).strip()
+            else:
+                m_bare = _BARE_MSG_RE.search(raw)
+                content = m_bare.group(1).strip() if m_bare else raw
     for tok_s in ("<|eot|>", "<|eom|>", "<|end_of_text|>", "<|begin_of_text|>"):
         content = content.replace(tok_s, "")
     content = content.strip()
+    content = re.sub(r"^(?:user|commentary|self|[a-z_][a-z0-9_.-]*)<\|message\|>", "", content).strip()
     for pfx in ("to=user<|message|>", "to=commentary<|message|>", "to=self<|message|>"):
         if content.startswith(pfx):
             content = content[len(pfx):].strip()

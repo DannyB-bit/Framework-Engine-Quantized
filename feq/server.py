@@ -236,9 +236,10 @@ def create_server(model: "Model", host: str = "127.0.0.1", port: int = 8080, mod
 
 
 def serve(model: "Model", host: str = "127.0.0.1", port: int = 8080, model_name: str = "qwen4-35b-a3b") -> None:
+    from . import __version__
     srv = create_server(model, host=host, port=port, model_name=model_name)
     actual_host, actual_port = srv.server_address[:2]
-    print(f"FEQ v4.7.0 OpenAI-compatible server listening on http://{actual_host}:{actual_port}/v1 (model={model_name}, arch={model.arch}, mode={model.mode})", flush=True)
+    print(f"FEQ v{__version__} OpenAI-compatible server listening on http://{actual_host}:{actual_port}/v1 (model={model_name}, arch={model.arch}, mode={model.mode})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
