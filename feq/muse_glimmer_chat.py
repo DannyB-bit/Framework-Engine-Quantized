@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date
 from pathlib import Path
 
 from .qwen4_bpe import SimpleBPE
@@ -108,6 +109,7 @@ def _esc(val: str) -> str:
 
 
 _ATEM_INVOKE_RE = re.compile(r'<atem:invoke\s+name=["\']([A-Za-z0-9_.-]+)["\']', re.I)
+_COMPACT_CALL_RE = re.compile(r"\bto=([A-Za-z0-9_.-]+)\s*\(")
 _ANY_RECIP_RE = re.compile(
     r"(?:<\|start\|>assistant\s+)?to=([A-Za-z0-9_.-]+)<\|message\|>(.*?)(?:<\|eot\|>|<\|eom\|>|<\|end_of_text\|>|$)",
     re.S,
@@ -118,6 +120,9 @@ def _extract_tool_name(body: str) -> str:
     m = _ATEM_INVOKE_RE.search(body)
     if m:
         return m.group(1)
+    m_c = _COMPACT_CALL_RE.search(body)
+    if m_c:
+        return m_c.group(1)
     m2 = re.search(r'<tool_output\s+name=["\']([A-Za-z0-9_.-]+)["\']', body, re.I)
     if m2:
         return m2.group(1)
@@ -135,6 +140,7 @@ def build_muse_glimmer_prompt(
     sys_parts = [
         "You are an open source large language model trained by Meta Superintelligence Labs",
         "Knowledge cutoff: 2026-02-28.",
+        f"Current date: {date.today().isoformat()}.",
     ]
     sys_txt = system.strip() if (system and system.strip()) else ""
     if sys_txt:
@@ -172,7 +178,7 @@ def build_muse_glimmer_prompt(
         if r == "user":
             parts.append(f"<|start|>user<|message|>{body}<|eot|>")
         elif r == "assistant":
-            if "<atem:function_calls>" in body:
+            if "<atem:function_calls>" in body or _COMPACT_CALL_RE.search(body):
                 tname = _extract_tool_name(body)
                 last_tool_name = tname
                 parts.append(f"<|start|>assistant to={tname}<|message|>{body}<|eot|>")

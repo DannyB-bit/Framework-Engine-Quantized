@@ -582,6 +582,11 @@ class Model:
                 if role == "system":
                     system = str(content)
                 else:
+                    if role == "tool" and isinstance(msg, dict) and self.is_muse:
+                        tname = str(msg.get("name") or "").strip()
+                        c_str = str(content)
+                        if tname and "<tool_output" not in c_str:
+                            content = f'<tool_output name="{tname}">\n{c_str}\n</tool_output>'
                     history.append((role, str(content)))
         elif prompt is not None:
             history.append(("user", prompt))

@@ -67,6 +67,11 @@ def build_prompt_ids(tok: SimpleBPE, history: list[tuple[str, str]], think: bool
         r_norm = "system" if role == "developer" else role
         if r_norm == "tool":
             ids += tok.encode(f"<|im_start|>tool\n{content}\n<|im_end|>\n")
+        elif r_norm == "assistant":
+            ids += tok.encode("<|im_start|>assistant\n")
+            if not content.lstrip().startswith("<think>"):
+                ids += [THINK_OPEN, THINK_CLOSE]
+            ids += tok.encode(f"{content}<|im_end|>\n")
         else:
             ids += tok.encode(f"<|im_start|>{r_norm}\n{content}<|im_end|>\n")
     ids += tok.encode("<|im_start|>assistant\n")

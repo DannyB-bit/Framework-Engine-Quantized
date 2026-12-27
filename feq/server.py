@@ -145,7 +145,7 @@ def _make_handler(model: "Model", model_name: str):
             elif "think" in req:
                 think = bool(req["think"])
             mode_ovr = req.get("mode") if req.get("mode") in ("auto", "exact", "turbo", "canp") else None
-            temperature = float(req["temperature"]) if req.get("temperature") is not None else 0.35
+            temperature = float(req["temperature"]) if req.get("temperature") is not None else 0.2
             top_p = float(req["top_p"]) if req.get("top_p") is not None else 0.95
             default_top_k = 64 if getattr(model, "is_muse", False) else 20
             top_k = int(req["top_k"]) if req.get("top_k") is not None else default_top_k
