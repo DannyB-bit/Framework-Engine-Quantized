@@ -557,15 +557,23 @@ void qmxy_nvq2f68_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K
                 int8x16_t w1l = vreinterpretq_s8_u8(vqtbl1q_u8(t1, il)), w1h = vreinterpretq_s8_u8(vqtbl1q_u8(t1, ih));
                 for (int t = 0; t < K; t++) {
                     const int8_t *xp = xq_k[t] + xo;
+                    // Overflow-safe accumulation: int16 lanes hold at most 4 products
+                    // (|w|<=63, |x|<=128 => 4*63*128=32256 < 32767), then widen to
+                    // int32 via vpaddlq_s16 before cross-group accumulation. The prior
+                    // 8-deep vmlal_s8 chain wrapped int16 silently on large-magnitude
+                    // activations (e.g. all-+127 inputs).
+                    int32x4_t acc32 = vdupq_n_s32(0);
                     int16x8_t p = vmull_s8(vget_low_s8(w0l), vld1_s8(xp));
                     p = vmlal_s8(p, vget_high_s8(w0l), vld1_s8(xp + 8));
                     p = vmlal_s8(p, vget_low_s8(w0h), vld1_s8(xp + 16));
                     p = vmlal_s8(p, vget_high_s8(w0h), vld1_s8(xp + 24));
-                    p = vmlal_s8(p, vget_low_s8(w1l), vld1_s8(xp + 32));
+                    acc32 = vaddq_s32(acc32, vpaddlq_s16(p));
+                    p = vmull_s8(vget_low_s8(w1l), vld1_s8(xp + 32));
                     p = vmlal_s8(p, vget_high_s8(w1l), vld1_s8(xp + 40));
                     p = vmlal_s8(p, vget_low_s8(w1h), vld1_s8(xp + 48));
                     p = vmlal_s8(p, vget_high_s8(w1h), vld1_s8(xp + 56));
-                    dot[t] += vaddlvq_s16(p);
+                    acc32 = vaddq_s32(acc32, vpaddlq_s16(p));
+                    dot[t] += vaddlvq_s32(acc32);
                 }
 #else
                 const uint8_t *t0 = gp_nvq2f68_w0[c], *t1 = gp_nvq2f68_w1[c];
