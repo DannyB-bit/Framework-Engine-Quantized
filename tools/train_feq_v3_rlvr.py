@@ -571,6 +571,10 @@ def _load_v3_model(args: argparse.Namespace):
         # Optional Layer 0 BF16 vs INT4/INT8 cosine parity check before replacing experts
         l0_cos_check = _capture_layer0_bf16_ref(model) if getattr(args, "phase1b_probe", False) else None
         load_info = _pin_qwen4_ple_cpu_and_move_all_layers_gpu(model, device="cuda:0", expert_bits=getattr(args, "expert_bits", "auto"))
+        from tools.feq_v3_triton_moe import enable_qwen4_fast_decode
+        fd_rep = enable_qwen4_fast_decode(model)
+        load_info["fast_decode"] = fd_rep
+        print(f"[V3-TURBO] fast_decode={fd_rep}", flush=True)
         if l0_cos_check is not None:
             load_info["l0_int8_cos"] = _verify_layer0_int8_cos(model, l0_cos_check, expert_bits=int(load_info.get("expert_bits", 8)))
     else:
@@ -615,8 +619,8 @@ def _load_v3_model(args: argparse.Namespace):
     return tok, model, load_info
 
 
-def _make_loop_stopper(tok, in_len: int, model=None):
-    """Lightweight early-exit StoppingCriteria for confirmed repetition loops."""
+def _make_loop_stopper(tok, in_len: int, model=None, max_new: int = 0, tag: str = "GEN"):
+    """Lightweight early-exit StoppingCriteria for confirmed repetition loops + live heartbeat."""
     try:
         from transformers import StoppingCriteria, StoppingCriteriaList  # type: ignore[import-not-found]
     except Exception:
@@ -627,6 +631,7 @@ def _make_loop_stopper(tok, in_len: int, model=None):
             eos_ids.add(src)
         elif isinstance(src, (list, tuple, set)):
             eos_ids.update(int(x) for x in src if x is not None)
+    t0 = time.time()
 
     class _FEQLoopStopper(StoppingCriteria):
         def __call__(self, input_ids, scores, **kwargs):
@@ -634,7 +639,9 @@ def _make_loop_stopper(tok, in_len: int, model=None):
 
             bsz, cur_len = int(input_ids.shape[0]), int(input_ids.shape[1])
             step_gen = cur_len - in_len
-            if step_gen < 192 or (step_gen % 64) != 0:
+            is_beat = (step_gen == 192) or (step_gen >= 256 and (step_gen % 256) == 0)
+            is_loop_chk = step_gen >= 192 and (step_gen % 64) == 0
+            if not is_beat and not is_loop_chk:
                 return torch.zeros((bsz,), dtype=torch.bool, device=input_ids.device)
             done = []
             for bi in range(bsz):
@@ -642,8 +649,15 @@ def _make_loop_stopper(tok, in_len: int, model=None):
                 if eos_ids and any(t in eos_ids for t in gen_toks):
                     done.append(True)
                     continue
-                txt = tok.decode(gen_toks, skip_special_tokens=True)
-                done.append(detect_repetition_loop(txt) is not None)
+                if is_loop_chk:
+                    txt = tok.decode(gen_toks, skip_special_tokens=True)
+                    done.append(detect_repetition_loop(txt) is not None)
+                else:
+                    done.append(False)
+            if is_beat:
+                n_act = sum(1 for d in done if not d)
+                dt = max(1e-3, time.time() - t0)
+                print(f"[HEARTBEAT {tag}] step={step_gen}/{max_new or '?'} active={n_act}/{bsz} dt={dt:.1f}s ~tok/s={(bsz * step_gen) / dt:.1f}", flush=True)
             return torch.tensor(done, dtype=torch.bool, device=input_ids.device)
 
     return StoppingCriteriaList([_FEQLoopStopper()])
@@ -719,7 +733,7 @@ def generate_batched_rollouts(
                 tb0 = time.time()
                 gen_kw = dict(max_new_tokens=b_cap, do_sample=True, temperature=temp, top_p=top_p, use_cache=True, pad_token_id=tok.pad_token_id)
                 if b_cap >= 512:
-                    sc = _make_loop_stopper(tok, in_len, model)
+                    sc = _make_loop_stopper(tok, in_len, model, max_new=b_cap, tag=f"R{round_idx}")
                     if sc is not None:
                         gen_kw["stopping_criteria"] = sc
                 try:

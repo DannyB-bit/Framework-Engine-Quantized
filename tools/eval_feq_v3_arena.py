@@ -108,6 +108,7 @@ def eval_backend_hf_gpu(
     batch_size: int = 16,
     max_batch_tokens: int = 16384,
     max_kv_tokens: int = 131072,
+    partial_path: str | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate Base V1 / V2 / V3 directly on GPU using length-sorted batched generation."""
     import torch  # type: ignore[import-not-found]
@@ -155,7 +156,7 @@ def eval_backend_hf_gpu(
                 t0 = time.time()
                 gen_kw = dict(max_new_tokens=max_new, do_sample=False, use_cache=True, pad_token_id=tok.pad_token_id)
                 if max_new >= 512:
-                    sc = _make_loop_stopper(tok, in_len, model)
+                    sc = _make_loop_stopper(tok, in_len, model, max_new=max_new, tag=f"ARENA-{len(out_rows)}")
                     if sc is not None:
                         gen_kw["stopping_criteria"] = sc
                 try:
@@ -176,6 +177,8 @@ def eval_backend_hf_gpu(
                 del gen, enc
                 if plen > 4096:
                     torch.cuda.empty_cache()
+                if partial_path:
+                    Path(partial_path).write_text(json.dumps({"completed": len(out_rows), "total": len(arena_rows), "rows": out_rows}, indent=2), encoding="utf-8")
                 print(f"[ARENA {len(out_rows)}/{len(arena_rows)}] batch={len(chunk)} dt={dt:.1f}s agg_tok_s={tot_tok / max(tot_dt, 1e-6):.2f}", flush=True)
     finally:
         _set_eval_cache(model, False)
@@ -288,10 +291,11 @@ def main() -> int:
     if args.limit > 0:
         arena = arena[: args.limit]
     if args.backend == "hf_gpu":
+        p_path = str(Path(args.out_json).with_suffix(".partial.json")) if args.out_json else None
         rows = eval_backend_hf_gpu(
             arena, args.model_id, args.init_adapter_repo, args.init_adapter_subfolder,
             adapter_dir=args.adapter_dir, max_new=args.max_new, arch=args.arch,
-            batch_size=args.batch_size,
+            batch_size=args.batch_size, partial_path=p_path,
         )
         summary = summarize_arena_results(args.label, rows)
         md = render_arena_markdown([summary])
