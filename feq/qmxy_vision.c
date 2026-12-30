@@ -1,6 +1,6 @@
+#include "qmxy_platform.h"
 #include "qmxy_vision.h"
 #include "qmxy_kernels.h"
-#include "qmxy_platform.h"
 
 #if defined(__AVX2__) && !defined(QMXY_FORCE_SCALAR)
 #include <immintrin.h>

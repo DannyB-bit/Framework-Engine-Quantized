@@ -465,7 +465,7 @@ void qmxy_vq4_init_u32_lut_bits(const float (*lut)[4], int bits) {
         float sgn = (i & 0x80) ? -1.0f : 1.0f;
         for (int j = 0; j < 4; j++) {
             int q = (int)lrintf((sgn * lut[base][j]) * inv) + bias;
-            if (q < 0) q = 0; if (q > hi) q = hi;
+            if (q < 0) q = 0; else if (q > hi) q = hi;
             g_vq4_u8[i][j] = (uint8_t)q;
         }
     }
@@ -521,8 +521,8 @@ void qmxy_nvq2f68_init(const float (*cb)[16][2]) {
         for (int k = 0; k < 16; k++) {
             int q0 = (int)lrintf(cb[c][k][0] * inv) + 32;
             int q1 = (int)lrintf(cb[c][k][1] * inv) + 32;
-            if (q0 < 0) q0 = 0; if (q0 > 63) q0 = 63;
-            if (q1 < 0) q1 = 0; if (q1 > 63) q1 = 63;
+            if (q0 < 0) q0 = 0; else if (q0 > 63) q0 = 63;
+            if (q1 < 0) q1 = 0; else if (q1 > 63) q1 = 63;
             gp_nvq2f68_w0[c][k] = (uint8_t)q0;
             gp_nvq2f68_w1[c][k] = (uint8_t)q1;
         }

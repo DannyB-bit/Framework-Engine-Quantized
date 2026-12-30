@@ -2,12 +2,12 @@
 // Breakthrough: 130 B/256w (4.06 bpw), int16-safe 8-group AVX2 maddubs, zero hadd_epi32,
 // fused multi-proj K=1..8 batching, native MTP K=1..8 + main & draft BHDR-256 lm_head sieve!
 // Zero mocks, zero deleted layers, 100% authentic Qwen4-35B-A3B weights.
+#include "qmxy_platform.h"
 #include "qmxy_kernels.h"
 #include "qmxy_ops.h"
 #include "qmxy_vision.h"
 #include "qmxy_f16_compat.h"
 #include "qmxy_gpu.h"
-#include "qmxy_platform.h"
 
 #if defined(__AVX2__) && !defined(QMXY_FORCE_SCALAR)
 #include <immintrin.h>

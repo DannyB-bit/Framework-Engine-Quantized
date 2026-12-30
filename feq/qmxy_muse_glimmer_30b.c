@@ -15,9 +15,9 @@
  * Copyright (c) 2026 TheAiCollective.art (Autonomous Recycled Tech). Apache-2.0.
  */
 
+#include "qmxy_platform.h"
 #include "qmxy_f16_compat.h"
 #include "qmxy_kernels.h"
-#include "qmxy_platform.h"
 
 #include <errno.h>
 #include <math.h>
