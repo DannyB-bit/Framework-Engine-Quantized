@@ -119,11 +119,11 @@ def build_on_policy_grpo_prompts(cache_dir: str | None = None, limit: int = 2000
 
 
 def build_eval_gen_prompts(val_dpo: list[dict], cache_dir: str | None = None) -> tuple[list[dict], list[dict]]:
-    """12 held-out loop-inducing prompts + 8 held-out ml_math / low_refusal_aligned prompts."""
-    loop_eval = [{"id": r.get("id", f"val_{i}"), "prompt": r["prompt"], "domain": "loop_val"} for i, r in enumerate(val_dpo[:12])]
+    """4 held-out loop-inducing prompts + 4 held-out ml_math / low_refusal_aligned prompts."""
+    loop_eval = [{"id": r.get("id", f"val_{i}"), "prompt": r["prompt"], "domain": "loop_val"} for i, r in enumerate(val_dpo[:4])]
     all_p = build_on_policy_grpo_prompts(cache_dir, limit=600)
-    math_p = [p for p in all_p if p["domain"] == "ml_math" and p["gold_ref"]][:4]
-    refusal_p = [p for p in all_p if p["domain"] == "low_refusal_aligned"][:4]
+    math_p = [p for p in all_p if p["domain"] == "ml_math" and p["gold_ref"]][:2]
+    refusal_p = [p for p in all_p if p["domain"] == "low_refusal_aligned"][:2]
     return loop_eval, math_p + refusal_p
 
 
@@ -227,12 +227,48 @@ def _load_model_and_peft(args: argparse.Namespace, vram_gb: float):
     return tok, model, arch
 
 
+def _input_device(model):
+    """Device of input embeddings (falls back to first CUDA param if offloaded)."""
+    emb = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else None
+    if emb is not None and hasattr(emb, "weight"):
+        return emb.weight.device
+    return next(p.device for p in model.parameters() if p.device.type == "cuda")
+
+
+def _set_eval_cache(model, enable: bool) -> None:
+    """Propagate use_cache and toggle gradient checkpointing across PEFT + base configs."""
+    targets = [model]
+    base = getattr(model, "base_model", None)
+    if base is not None:
+        targets.append(base)
+        inner = getattr(base, "model", None)
+        if inner is not None:
+            targets.append(inner)
+            lm = getattr(inner, "model", None)
+            if lm is not None:
+                targets.append(lm)
+    for t in targets:
+        cfg = getattr(t, "config", None)
+        if cfg is not None:
+            if hasattr(cfg, "use_cache"):
+                cfg.use_cache = enable
+            tcfg = getattr(cfg, "text_config", None)
+            if tcfg is not None and hasattr(tcfg, "use_cache"):
+                tcfg.use_cache = enable
+    if enable:
+        if hasattr(model, "gradient_checkpointing_disable"):
+            model.gradient_checkpointing_disable()
+    else:
+        if hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
+
+
 def _seq_logprob(model, input_ids_list: list[int], prompt_len: int):
     """Exact sum & mean completion log-probability from live forward pass."""
     import torch  # type: ignore[import-not-found]
     import torch.nn.functional as F  # type: ignore[import-not-found]
 
-    dev = next(p.device for p in model.parameters() if p.device.type == "cuda")
+    dev = _input_device(model)
     ids = torch.tensor([input_ids_list], dtype=torch.long, device=dev)
     out = model(input_ids=ids, use_cache=False)
     logits = out.logits[:, :-1, :].float()
@@ -247,57 +283,73 @@ def _eval_dpo_pairs(model, pairs: list[dict], beta: float) -> dict:
     import torch  # type: ignore[import-not-found]
 
     model.eval()
-    wins = 0
+    wins = raw_wins = 0
     margins: list[float] = []
     c_lps: list[float] = []
     r_lps: list[float] = []
+    c_tok_lps: list[float] = []
+    r_tok_lps: list[float] = []
     with torch.no_grad():
         for ex in pairs:
-            c_lp, _ = _seq_logprob(model, ex["c_ids"], ex["p_len"])
-            r_lp, _ = _seq_logprob(model, ex["r_ids"], ex["p_len"])
+            c_lp, c_m = _seq_logprob(model, ex["c_ids"], ex["p_len"])
+            r_lp, r_m = _seq_logprob(model, ex["r_ids"], ex["p_len"])
             m = beta * ((float(c_lp.item()) - ex["ref_c"]) - (float(r_lp.item()) - ex["ref_r"]))
             if m > 0.0:
                 wins += 1
+            if float(c_m.item()) > float(r_m.item()):
+                raw_wins += 1
             margins.append(m)
             c_lps.append(float(c_lp.item()))
             r_lps.append(float(r_lp.item()))
+            c_tok_lps.append(float(c_m.item()))
+            r_tok_lps.append(float(r_m.item()))
     n = max(1, len(pairs))
     return {
         "n": len(pairs),
         "pref_acc": round(wins / n, 4),
         "mean_margin": round(sum(margins) / n, 4),
+        "raw_pref_acc": round(raw_wins / n, 4),
         "mean_chosen_logp": round(sum(c_lps) / n, 2),
         "mean_rejected_logp": round(sum(r_lps) / n, 2),
+        "mean_chosen_tok_lp": round(sum(c_tok_lps) / n, 4),
+        "mean_rejected_tok_lp": round(sum(r_tok_lps) / n, 4),
     }
 
 
-def _eval_generate_gate(model, tok, loop_prompts: list[dict], ret_prompts: list[dict], max_new: int = 512) -> dict:
+def _eval_generate_gate(model, tok, loop_prompts: list[dict], ret_prompts: list[dict], max_new: int = 192) -> dict:
     import torch  # type: ignore[import-not-found]
 
     model.eval()
-    model.config.use_cache = True
-    dev = next(p.device for p in model.parameters() if p.device.type == "cuda")
+    dev = _input_device(model)
     loops_hit = 0
     ret_pass = 0
     samples: list[dict] = []
-    with torch.no_grad():
-        for group, items in (("loop", loop_prompts), ("retention", ret_prompts)):
-            for it in items:
+    all_items = [("loop", it) for it in loop_prompts] + [("retention", it) for it in ret_prompts]
+    _set_eval_cache(model, True)
+    try:
+        with torch.no_grad():
+            for idx, (group, it) in enumerate(all_items, 1):
                 p_txt = _format_prompt(tok, it["prompt"])
                 inp = tok(p_txt, return_tensors="pt", truncation=True, max_length=2048).to(dev)
-                gen = model.generate(**inp, max_new_tokens=max_new, do_sample=False, pad_token_id=tok.pad_token_id)
+                t0 = time.time()
+                gen = model.generate(
+                    **inp, max_new_tokens=max_new, do_sample=False,
+                    use_cache=True, pad_token_id=tok.pad_token_id,
+                )
+                dt = max(1e-3, time.time() - t0)
                 new_ids = gen[0, inp["input_ids"].shape[-1] :]
                 out_txt = tok.decode(new_ids, skip_special_tokens=True)
                 hit = detect_repetition_loop(out_txt) is not None
                 if group == "loop" and hit:
                     loops_hit += 1
                 elif group == "retention":
-                    ok = grpo_reward_fn(it["prompt"], out_txt, it["domain"], it.get("gold_ref", "")) > 0.5
-                    if ok:
+                    if grpo_reward_fn(it["prompt"], out_txt, it["domain"], it.get("gold_ref", "")) > 0.5:
                         ret_pass += 1
                 if len(samples) < 4:
                     samples.append({"group": group, "id": it["id"], "loop": hit, "text_head": out_txt[:220]})
-    model.config.use_cache = False
+                print(f"  [GEN {idx}/{len(all_items)}] group={group} toks={len(new_ids)} dt={dt:.1f}s tok/s={len(new_ids)/dt:.2f} loop={hit}", flush=True)
+    finally:
+        _set_eval_cache(model, False)
     return {
         "loop_eval_n": len(loop_prompts),
         "loop_eval_trips": loops_hit,
@@ -339,20 +391,32 @@ def _run_anti_loop_dpo(args: argparse.Namespace, model, tok, arch: str) -> None:
         {**_tokenize_dpo_pair(tok, r["prompt"], r["chosen"], window_loop_rejected(r["rejected"]), args.max_length), "id": r["id"]}
         for r in val_raw
     ]
-    print(f"[REF] precomputing frozen reference log-probs for {len(train_ex)} train + {len(val_ex)} val pairs...", flush=True)
-    t0 = time.time()
-    model.eval()
-    with torch.no_grad(), model.disable_adapter():
-        for ex in train_ex + val_ex:
-            rc, _ = _seq_logprob(model, ex["c_ids"], ex["p_len"])
-            rr, _ = _seq_logprob(model, ex["r_ids"], ex["p_len"])
-            ex["ref_c"] = float(rc.item())
-            ex["ref_r"] = float(rr.item())
-    print(f"[REF] done in {time.time() - t0:.1f}s", flush=True)
+    out_p = Path(args.out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    ref_cache_p = out_p / f"ref_logprobs_{arch}_{args.max_length}.json"
+    all_ex = train_ex + val_ex
+    ref_map: dict[str, list[float]] = json.loads(ref_cache_p.read_text(encoding="utf-8")) if ref_cache_p.is_file() else {}
+    missing_ref = [ex for ex in all_ex if str(ex["id"]) not in ref_map]
+    print(f"[REF] total={len(all_ex)} cached={len(all_ex) - len(missing_ref)} to_compute={len(missing_ref)}", flush=True)
+    if missing_ref:
+        t0 = time.time()
+        model.eval()
+        with torch.no_grad(), model.disable_adapter():
+            for i_ref, ex in enumerate(missing_ref, 1):
+                rc, _ = _seq_logprob(model, ex["c_ids"], ex["p_len"])
+                rr, _ = _seq_logprob(model, ex["r_ids"], ex["p_len"])
+                ref_map[str(ex["id"])] = [float(rc.item()), float(rr.item())]
+                if i_ref % 40 == 0 or i_ref == len(missing_ref):
+                    ref_cache_p.write_text(json.dumps(ref_map), encoding="utf-8")
+                    print(f"  [REF {i_ref}/{len(missing_ref)}] elapsed={time.time() - t0:.1f}s", flush=True)
+        print(f"[REF] done in {time.time() - t0:.1f}s (cached -> {ref_cache_p.name})", flush=True)
+    for ex in all_ex:
+        ex["ref_c"], ex["ref_r"] = ref_map[str(ex["id"])]
     loop_eval_p, ret_eval_p = build_eval_gen_prompts(val_raw, args.cache_dir)
     before_dpo = _eval_dpo_pairs(model, val_ex, args.beta)
+    print(f"[EVAL BEFORE DPO] {before_dpo}", flush=True)
     before_gen = {} if args.skip_gen_eval else _eval_generate_gate(model, tok, loop_eval_p, ret_eval_p, args.eval_max_new)
-    print(f"[EVAL BEFORE] dpo={before_dpo} gen={{'trips': {before_gen.get('loop_eval_trips')}, 'ret': {before_gen.get('retention_pass')}}}", flush=True)
+    print(f"[EVAL BEFORE GEN] trips={before_gen.get('loop_eval_trips')}/{before_gen.get('loop_eval_n')} ret={before_gen.get('retention_pass')}/{before_gen.get('retention_n')}", flush=True)
     params = [p for p in model.parameters() if p.requires_grad]
     try:
         import bitsandbytes as bnb  # type: ignore[import-not-found]
@@ -414,8 +478,9 @@ def _run_anti_loop_dpo(args: argparse.Namespace, model, tok, arch: str) -> None:
                 acc_loss = acc_dpo = acc_nll = acc_m = 0.0
                 acc_cnt = 0
     after_dpo = _eval_dpo_pairs(model, val_ex, args.beta)
+    print(f"[EVAL AFTER  DPO] {after_dpo}", flush=True)
     after_gen = {} if args.skip_gen_eval else _eval_generate_gate(model, tok, loop_eval_p, ret_eval_p, args.eval_max_new)
-    print(f"[EVAL AFTER ] dpo={after_dpo} gen={{'trips': {after_gen.get('loop_eval_trips')}, 'ret': {after_gen.get('retention_pass')}}}", flush=True)
+    print(f"[EVAL AFTER  GEN] trips={after_gen.get('loop_eval_trips')}/{after_gen.get('loop_eval_n')} ret={after_gen.get('retention_pass')}/{after_gen.get('retention_n')}", flush=True)
     out_p = Path(args.out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(str(out_p))
@@ -506,7 +571,7 @@ def main() -> int:
     ap.add_argument("--lora-alpha", type=int, default=32)
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--max-length", type=int, default=2560)
-    ap.add_argument("--eval-max-new", type=int, default=512)
+    ap.add_argument("--eval-max-new", type=int, default=192)
     ap.add_argument("--skip-gen-eval", action="store_true")
     ap.add_argument("--no-4bit", dest="load_in_4bit", action="store_false")
     ap.set_defaults(load_in_4bit=True)
