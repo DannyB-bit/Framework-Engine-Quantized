@@ -6,7 +6,7 @@ from .model import Model
 from . import quantize
 from .server import create_server, serve
 
-__version__ = "4.7.3"
+__version__ = "4.7.4"
 __author__ = "TheAiCollective.art (Autonomous Recycled Tech)"
 __url__ = "https://github.com/DannyB-bit/Framework-Engine-Quantized"
 
