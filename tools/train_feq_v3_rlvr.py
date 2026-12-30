@@ -363,15 +363,41 @@ def _pin_qwen4_ple_cpu_and_move_all_layers_gpu(model, device="cuda:0") -> dict[s
     gc.collect()
     if gpu.type == "cuda":
         torch.cuda.empty_cache()
+    _ensure_language_model_first_for_device(model, gpu)
     vram_gb = (torch.cuda.memory_allocated(gpu) / (1024**3)) if gpu.type == "cuda" else 0.0
     if gpu.type == "cuda" and vram_gb >= 48.0:
         raise RuntimeError(f"40/40 INT8-MoE VRAM exceeded 48 GiB guard: {vram_gb:.2f} GiB (check PLE/expert leak!)")
     print(
         f"[V3-LOAD] 40/40 layers on {gpu} | INT8 experts={conv_rep['int8_gib']:.2f} GiB "
-        f"(saved {conv_rep['savings_pct']}%) | CPU PLE={n_cpu:,} params | alloc={vram_gb:.2f} GiB",
+        f"(saved {conv_rep['savings_pct']}%) | CPU PLE={n_cpu:,} params | alloc={vram_gb:.2f} GiB | model.device={getattr(model, 'device', None)}",
         flush=True,
     )
     return {"conv": conv_rep, "ple_cpu_params": n_cpu, "vram_alloc_gib": round(vram_gb, 3)}
+
+
+def _ensure_language_model_first_for_device(model, gpu) -> str:
+    """Ensure model.device / next(model.parameters()).device resolves to gpu (not CPU visual)."""
+    import collections
+
+    for container in (model, getattr(model, "model", None)):
+        mods = getattr(container, "_modules", None)
+        if mods is not None and "language_model" in mods:
+            reordered = collections.OrderedDict()
+            reordered["language_model"] = mods["language_model"]
+            for k, v in mods.items():
+                if k != "language_model":
+                    reordered[k] = v
+            container._modules = reordered
+    first_p = next(model.parameters(), None)
+    if gpu.type == "cuda" and (first_p is None or first_p.device.type != "cuda"):
+        for attr in ("visual", "vision_tower"):
+            m = getattr(model, attr, None) or getattr(getattr(model, "model", None), attr, None)
+            if m is not None:
+                m.to(gpu)
+        first_p = next(model.parameters(), None)
+    if gpu.type == "cuda" and (first_p is None or first_p.device.type != "cuda"):
+        raise RuntimeError(f"Expected model.device on cuda after reorder, got {getattr(first_p, 'device', None)}")
+    return str(getattr(first_p, "device", "unknown"))
 
 
 RSI_SYSTEM_PROMPT = (
@@ -526,6 +552,8 @@ def _load_v3_model(args: argparse.Namespace):
     for pn, p in model.named_parameters():
         if p.requires_grad and p.device.type != "cuda":
             raise RuntimeError(f"LoRA param {pn} not on CUDA: {p.device}")
+    if args.arch == "qwen4_moe" and model.device.type != "cuda":
+        raise RuntimeError(f"Expected model.device on cuda after PEFT wrap, got {model.device}")
     model.print_trainable_parameters()
     return tok, model, load_info
 
@@ -943,8 +971,13 @@ def _validate_pipeline(cache_dir: str | None = None) -> int:
     grp_all = grp_mix[:2]
     _chk("Gate 4 ssopd_teacher", pick_ssopd_teacher(grp_mix) == 1 and pick_ssopd_teacher(grp_all) is None)
 
-    # Gate 5: Curriculum schedule covers core -> kernel_swe -> full
-    _chk("Gate 5 curriculum", "kernel" not in curriculum_domains_for_round(1) and "kernel" in curriculum_domains_for_round(4) and "omniscience_cal" in curriculum_domains_for_round(8))
+    # Gate 5: Curriculum schedule + model.device reorder keeps language_model first
+    mock_m = torch.nn.Module()
+    mock_m.visual = torch.nn.Linear(2, 2)
+    mock_m.language_model = torch.nn.Linear(2, 2)
+    _ensure_language_model_first_for_device(mock_m, torch.device("cpu"))
+    first_key = next(iter(mock_m._modules.keys()))
+    _chk("Gate 5 curriculum", "kernel" not in curriculum_domains_for_round(1) and "kernel" in curriculum_domains_for_round(4) and "omniscience_cal" in curriculum_domains_for_round(8) and first_key == "language_model", f"first={first_key}")
 
     # Gate 6: Decontaminated split loads cleanly (if cache exists)
     if cache_dir and (Path(cache_dir) / "data" / "default" / "train-00000-of-00001.parquet").exists():
