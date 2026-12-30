@@ -28,6 +28,7 @@ FEQ_ROOT = Path(__file__).resolve().parents[1]
 if str(FEQ_ROOT) not in sys.path:
     sys.path.insert(0, str(FEQ_ROOT))
 
+from feq.loop_guard import detect_repetition_loop
 from tools.feq_v3_qat_moe import (
     FEQQATSTEController,
     _find_qwen4_layers,
@@ -474,10 +475,26 @@ def _set_eval_cache(model, enable: bool) -> None:
         model.gradient_checkpointing_enable()
 
 
+def _unwrap_backbone_and_lm_head(model):
+    """Return (backbone, lm_head, softcap) while preserving active PEFT adapters."""
+    cur = model
+    if hasattr(cur, "base_model") and hasattr(cur.base_model, "model"):
+        cur = cur.base_model.model
+    lm_head = cur.get_output_embeddings() if hasattr(cur, "get_output_embeddings") else getattr(cur, "lm_head", None)
+    backbone = getattr(cur, "model", None)
+    if backbone is None or lm_head is None:
+        return None, None, None
+    cfg = getattr(cur, "config", None)
+    tcfg = getattr(cfg, "text_config", cfg) if cfg is not None else None
+    softcap = getattr(tcfg, "final_logit_softcapping", None) if tcfg is not None else None
+    return backbone, lm_head, softcap
+
+
 def _seq_logprob_chunked(model, input_ids_list: list[int], prompt_len: int, chunk: int = 256):
-    """Exact completion-only sum & token count log-prob with logits_to_keep + 256-tok chunked CE."""
+    """Exact completion-only sum & token count log-prob with chunked checkpointed lm_head CE."""
     import torch  # type: ignore[import-not-found]
     import torch.nn.functional as F  # type: ignore[import-not-found]
+    from torch.utils.checkpoint import checkpoint  # type: ignore[import-not-found]
 
     emb = model.get_input_embeddings()
     dev = emb.weight.device
@@ -486,6 +503,33 @@ def _seq_logprob_chunked(model, input_ids_list: list[int], prompt_len: int, chun
     n_tok = max(0, len(input_ids_list) - 1 - start)
     if n_tok == 0:
         return torch.zeros((), dtype=torch.float32, device=dev), 0
+    backbone, lm_head, softcap = _unwrap_backbone_and_lm_head(model)
+    if backbone is not None and lm_head is not None:
+        try:
+            out = backbone(input_ids=ids, use_cache=False, return_dict=True)
+            h = getattr(out, "last_hidden_state", None)
+        except TypeError:
+            h = None
+        if h is not None:
+            h_comp = h[0, start : start + n_tok, :]
+            t_comp = ids[0, start + 1 : start + 1 + n_tok].to(h_comp.device)
+            assert h_comp.shape[0] == n_tok and t_comp.shape[0] == n_tok, (h_comp.shape, t_comp.shape, n_tok)
+
+            def _ce_chunk(hc, tc):
+                lg = lm_head(hc).float()
+                if softcap:
+                    sc = float(softcap)
+                    lg = sc * torch.tanh(lg / sc)
+                return -F.cross_entropy(lg, tc, reduction="sum")
+
+            total_lp = None
+            use_ckpt = torch.is_grad_enabled() and h_comp.requires_grad
+            for s in range(0, n_tok, chunk):
+                e = min(s + chunk, n_tok)
+                ch_lp = checkpoint(_ce_chunk, h_comp[s:e], t_comp[s:e], use_reentrant=False) if use_ckpt else _ce_chunk(h_comp[s:e], t_comp[s:e])
+                total_lp = ch_lp if total_lp is None else (total_lp + ch_lp)
+            return total_lp, n_tok
+
     keep = n_tok + 1
     try:
         logits = model(input_ids=ids, use_cache=False, logits_to_keep=keep).logits
@@ -571,6 +615,39 @@ def _load_v3_model(args: argparse.Namespace):
     return tok, model, load_info
 
 
+def _make_loop_stopper(tok, in_len: int, model=None):
+    """Lightweight early-exit StoppingCriteria for confirmed repetition loops."""
+    try:
+        from transformers import StoppingCriteria, StoppingCriteriaList  # type: ignore[import-not-found]
+    except Exception:
+        return None
+    eos_ids: set[int] = set()
+    for src in (getattr(tok, "eos_token_id", None), getattr(tok, "pad_token_id", None), getattr(getattr(model, "generation_config", None), "eos_token_id", None)):
+        if isinstance(src, int):
+            eos_ids.add(src)
+        elif isinstance(src, (list, tuple, set)):
+            eos_ids.update(int(x) for x in src if x is not None)
+
+    class _FEQLoopStopper(StoppingCriteria):
+        def __call__(self, input_ids, scores, **kwargs) -> bool:
+            cur_len = int(input_ids.shape[1])
+            step_gen = cur_len - in_len
+            if step_gen < 192 or (step_gen % 64) != 0:
+                return False
+            bsz = int(input_ids.shape[0])
+            start = max(in_len, cur_len - 512)
+            for bi in range(bsz):
+                tail = input_ids[bi, in_len:].tolist()
+                if eos_ids and any(t in eos_ids for t in tail):
+                    continue
+                txt = tok.decode(input_ids[bi, start:].tolist(), skip_special_tokens=True)
+                if not detect_repetition_loop(txt).tripped:
+                    return False
+            return True
+
+    return StoppingCriteriaList([_FEQLoopStopper()])
+
+
 SHORT_GEN_DOMAINS = frozenset({"trinity_grounding", "roadmap_mcq", "omniscience_cal", "low_refusal_aligned"})
 
 
@@ -586,6 +663,7 @@ def generate_batched_rollouts(
     max_prompt_len: int = 4096,
     long_prompt_len: int = 32768,
     max_batch_tokens: int = 16384,
+    max_kv_tokens: int = 131072,
     round_idx: int = 1,
     seed: int = 2026,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -599,7 +677,7 @@ def generate_batched_rollouts(
     for p_idx, pr in enumerate(prompts):
         is_long = (pr.get("domain") == "long_context") or (len(pr.get("prompt", "")) > 12000)
         plen_cap = long_prompt_len if is_long else max_prompt_len
-        gen_cap = min(max_new, 640) if pr.get("domain") in SHORT_GEN_DOMAINS else max_new
+        gen_cap = min(max_new, 2048) if pr.get("domain") in SHORT_GEN_DOMAINS else max_new
         for gi in range(group_size):
             rng_s = random.Random(seed + round_idx * 17 + p_idx * 31 + gi)
             fmt = _format_prompt(tok, pr["prompt"], RSI_SYSTEM_PROMPT if rng_s.random() < sys_keep else None)
@@ -616,7 +694,7 @@ def generate_batched_rollouts(
         cur: list[tuple[Any, ...]] = []
         for entry in bucket:
             cand_max = max(cur[-1][3], entry[3]) if cur else entry[3]
-            if cur and (len(cur) >= batch_size or (len(cur) + 1) * cand_max > max_batch_tokens):
+            if cur and (len(cur) >= batch_size or (len(cur) + 1) * cand_max > max_batch_tokens or (len(cur) + 1) * (cand_max + cap) > max_kv_tokens):
                 batches.append((cur, max_prompt_len, False, cap))
                 cur = []
             cur.append(entry)
@@ -639,6 +717,10 @@ def generate_batched_rollouts(
                 in_len = int(enc["input_ids"].shape[1])
                 tb0 = time.time()
                 gen_kw = dict(max_new_tokens=b_cap, do_sample=True, temperature=temp, top_p=top_p, use_cache=True, pad_token_id=tok.pad_token_id)
+                if b_cap >= 512:
+                    sc = _make_loop_stopper(tok, in_len, model)
+                    if sc is not None:
+                        gen_kw["stopping_criteria"] = sc
                 try:
                     gen = model.generate(**enc, logits_to_keep=1, **gen_kw)
                 except TypeError:
@@ -1060,6 +1142,36 @@ def _validate_pipeline(cache_dir: str | None = None) -> int:
     lp_k, nt_k = _seq_logprob_chunked(mlm_k, [1, 3, 5, 7, 9, 11], prompt_len=3)
     lp_f, nt_f = _seq_logprob_chunked(mlm_f, [1, 3, 5, 7, 9, 11], prompt_len=3)
     assert nt_k == nt_f == 3 and abs(float((lp_k - lp_f).item())) < 1e-5, (lp_k, lp_f, nt_k, nt_f)
+    # Verify PeftModel-style backbone + chunked checkpointed lm_head forward AND backward grad parity
+    class _MockBackbone(torch.nn.Module):
+        def __init__(self, emb):
+            super().__init__()
+            self.emb = emb
+        def forward(self, input_ids, use_cache=False, return_dict=True):
+            return argparse.Namespace(last_hidden_state=self.emb(input_ids))
+    class _MockPeftInner(torch.nn.Module):
+        def __init__(self, emb, head):
+            super().__init__()
+            self.model = _MockBackbone(emb)
+            self.lm_head = head
+        def get_output_embeddings(self): return self.lm_head
+    class _MockPeft(torch.nn.Module):
+        def __init__(self, emb, head):
+            super().__init__()
+            self.base_model = argparse.Namespace(model=_MockPeftInner(emb, head))
+            self._emb = emb
+        def get_input_embeddings(self): return self._emb
+    mlm_p = _MockPeft(mlm_f.emb, mlm_f.lm_head)
+    mlm_f.zero_grad(set_to_none=True)
+    lp_f2, _ = _seq_logprob_chunked(mlm_f, [1, 3, 5, 7, 9, 11], prompt_len=2, chunk=2)
+    lp_f2.backward()
+    g_f = mlm_f.emb.weight.grad.detach().clone()
+    mlm_f.zero_grad(set_to_none=True)
+    lp_p, nt_p = _seq_logprob_chunked(mlm_p, [1, 3, 5, 7, 9, 11], prompt_len=2, chunk=2)
+    lp_p.backward()
+    g_p = mlm_f.emb.weight.grad.detach().clone()
+    g_diff = float((g_p - g_f).abs().max().item())
+    assert nt_p == 4 and abs(float((lp_p - lp_f2).item())) < 1e-5 and g_diff < 1e-5, (lp_p, lp_f2, g_diff)
 
     # Gate 6: Decontaminated split loads cleanly (if cache exists)
     if cache_dir and (Path(cache_dir) / "data" / "default" / "train-00000-of-00001.parquet").exists():

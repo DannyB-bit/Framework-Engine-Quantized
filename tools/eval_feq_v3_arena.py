@@ -107,10 +107,11 @@ def eval_backend_hf_gpu(
     arch: str = "qwen4_moe",
     batch_size: int = 16,
     max_batch_tokens: int = 16384,
+    max_kv_tokens: int = 131072,
 ) -> list[dict[str, Any]]:
     """Evaluate Base V1 / V2 / V3 directly on GPU using length-sorted batched generation."""
     import torch  # type: ignore[import-not-found]
-    from tools.train_feq_v3_rlvr import _format_prompt, _load_v3_model, _set_eval_cache
+    from tools.train_feq_v3_rlvr import _format_prompt, _load_v3_model, _make_loop_stopper, _set_eval_cache
 
     ns = argparse.Namespace(
         arch=arch, model_id=model_id,
@@ -135,7 +136,7 @@ def eval_backend_hf_gpu(
     cur: list[tuple[Any, str, int]] = []
     for entry in short_jobs:
         cand_max = max(cur[-1][2], entry[2]) if cur else entry[2]
-        if cur and (len(cur) >= max(1, batch_size) or (len(cur) + 1) * cand_max > max_batch_tokens):
+        if cur and (len(cur) >= max(1, batch_size) or (len(cur) + 1) * cand_max > max_batch_tokens or (len(cur) + 1) * (cand_max + max_new) > max_kv_tokens):
             batches.append((cur, 4096))
             cur = []
         cur.append(entry)
@@ -153,6 +154,10 @@ def eval_backend_hf_gpu(
                 in_len = int(enc["input_ids"].shape[1])
                 t0 = time.time()
                 gen_kw = dict(max_new_tokens=max_new, do_sample=False, use_cache=True, pad_token_id=tok.pad_token_id)
+                if max_new >= 512:
+                    sc = _make_loop_stopper(tok, in_len, model)
+                    if sc is not None:
+                        gen_kw["stopping_criteria"] = sc
                 try:
                     gen = model.generate(**enc, logits_to_keep=1, **gen_kw)
                 except TypeError:
