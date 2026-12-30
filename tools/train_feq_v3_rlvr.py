@@ -713,8 +713,8 @@ def generate_batched_rollouts(
     top_p: float = 0.95,
     max_prompt_len: int = 4096,
     long_prompt_len: int = 32768,
-    max_batch_tokens: int = 16384,
-    max_kv_tokens: int = 131072,
+    max_batch_tokens: int = 24576,
+    max_kv_tokens: int = 196608,
     round_idx: int = 1,
     seed: int = 2026,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
