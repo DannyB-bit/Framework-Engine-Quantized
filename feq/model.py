@@ -15,6 +15,7 @@ from ._build import ensure_built
 from .autotune import probe_memory_only, recommend_config, validate_lru_cap
 from .chat_qwen4 import EOS_ID, IM_END, build_prompt_ids, resolve_paths
 from .download_weights import CORE_PATTERNS, DEFAULT_REPO, patterns_for_repo, resolve_repo_for_model
+from .loop_guard import StreamingLoopGuard
 from .muse_glimmer_chat import (
     EOS_IDS as MG_EOS_IDS,
     MuseGlimmerTokenizer,
@@ -567,6 +568,7 @@ class Model:
         top_k: int | None = None,
         repeat_penalty: float | None = None,
         seed: int | None = None,
+        loop_guard: bool = False,
         stats_out: dict | None = None,
     ) -> Iterator[str]:
         history: list[tuple[str, str]] = []
@@ -714,6 +716,8 @@ class Model:
                 buf = b""
                 in_gen = False
                 num_buf = ""
+                guard = StreamingLoopGuard() if loop_guard else None
+                loop_trip = None
                 gen_ids: list[int] = []
                 printed_len = 0
                 tail_lines: list[str] = []
@@ -754,7 +758,13 @@ class Model:
                                     if len(full) > printed_len:
                                         delta = full[printed_len:]
                                         printed_len = len(full)
+                                        if guard is not None:
+                                            loop_trip = guard.push(delta)
                                         yield delta
+                                        if loop_trip is not None:
+                                            if not use_daemon:
+                                                proc.terminate()
+                                            break
                             if ch == "\n":
                                 if use_daemon:
                                     while True:
@@ -789,6 +799,8 @@ class Model:
                 parsed_stats["warm_daemon"] = use_daemon
                 parsed_stats["prefix_cache_reused"] = prefix_reused
                 parsed_stats["prefix_cache_total"] = prefix_total
+                if loop_trip is not None:
+                    parsed_stats["loop_guard"] = loop_trip.to_dict()
                 self.last_stats = dict(parsed_stats)
                 if stats_out is not None:
                     stats_out.clear()

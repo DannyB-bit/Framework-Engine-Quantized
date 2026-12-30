@@ -1435,6 +1435,58 @@ static void mg_free(mg_engine_t *e) {
     free(e->xsc_h8); free(e->xsum_h8); free(e->xsc_i8); free(e->xsum_i8);
 }
 
+static int feq_detect_tok_loop(const int *hist, int n) {
+    if (!hist || n < 12) return 0;
+    for (int p = 1; p <= 3; p++) {
+        if (n < p * 12) break;
+        if (hist[n - 1] != hist[n - 1 - p]) continue;
+        int ok = 1;
+        for (int k = 1; k < 12 && ok; k++) {
+            for (int j = 0; j < p; j++) {
+                if (hist[n - 1 - j] != hist[n - 1 - k * p - j]) { ok = 0; break; }
+            }
+        }
+        if (ok) return p;
+    }
+    for (int p = 4; p <= 64; p++) {
+        if (n < p * 4) break;
+        if (hist[n - 1] != hist[n - 1 - p]) continue;
+        int ok = 1;
+        for (int k = 1; k < 4 && ok; k++) {
+            for (int j = 0; j < p; j++) {
+                if (hist[n - 1 - j] != hist[n - 1 - k * p - j]) { ok = 0; break; }
+            }
+        }
+        if (ok) return p;
+    }
+    return 0;
+}
+
+static int feq_env_loop_guard(void) {
+    const char *v = getenv("FEQ_LOOP_GUARD");
+    return (v && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y'));
+}
+
+static int feq_read_tokens_file(const char *path, int *out, int cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "Failed to open --tokens-file %s\n", path); return -1; }
+    int n = 0;
+    char buf[128];
+    int bi = 0, ch;
+    while ((ch = fgetc(f)) != EOF) {
+        if ((ch >= '0' && ch <= '9') || ch == '-') {
+            if (bi < 120) buf[bi++] = (char)ch;
+        } else if (bi > 0) {
+            buf[bi] = '\0';
+            if (n < cap) out[n++] = atoi(buf);
+            bi = 0;
+        }
+    }
+    if (bi > 0 && n < cap) { buf[bi] = '\0'; out[n++] = atoi(buf); }
+    fclose(f);
+    return n;
+}
+
 /* =========================================================================
  * Turn runner (prefill with prefix reuse + decode)
  * ========================================================================= */
@@ -1477,6 +1529,7 @@ static void run_turn(mg_engine_t *e, const int *prompt, int n_prompt, int gen_ma
     uint64_t rng = seed ? seed : ((uint64_t)(qmxy_now_s() * 1e9) ^ 0x9E3779B97F4A7C15ULL);
     if (rng == 0) rng = 0x9E3779B97F4A7C15ULL;
     const int no_pld = (getenv("FEQ_NO_PLD") != NULL && getenv("FEQ_NO_PLD")[0] == '1');
+    const int loop_guard = feq_env_loop_guard();
     uint64_t bd0 = e->bytes_read, hd0 = e->layer_hits, md0 = e->layer_misses;
     double td0 = qmxy_now_s();
     int emitted = 0, pld_steps = 0, pld_drafted = 0, pld_acc = 0;
@@ -1516,6 +1569,15 @@ static void run_turn(mg_engine_t *e, const int *prompt, int n_prompt, int gen_ma
                 fflush(stdout);
                 emitted++;
                 if (live_stats) emit_stats("LIVE_STATS", e, emitted, 0, td0, bd0, hd0, md0);
+                if (loop_guard && pos_feed < e->max_ctx) {
+                    e->kv_tok_ids[pos_feed] = next;
+                    int lp = feq_detect_tok_loop(e->kv_tok_ids + n_prompt, (pos_feed + 1) - n_prompt);
+                    if (lp > 0) {
+                        fprintf(stderr, "FEQ_LOOP_DETECTED period=%d emitted=%d\n", lp, emitted);
+                        fflush(stderr);
+                        break;
+                    }
+                }
             } else {
                 int K = nd + 1;
                 int vtoks[MG_PLD_MAX_D + 1];
@@ -1595,9 +1657,10 @@ static void run_turn(mg_engine_t *e, const int *prompt, int n_prompt, int gen_ma
 int main(int argc, char **argv) {
     const char *weights_dir = NULL;
     const char *tokens_str = NULL;
+    const char *tokens_file = NULL;
     const char *dump_logits_path = NULL;
     int use_rvq92 = 0, lru_mb = 2048, threads = 0, max_ctx = 4096, gen_max = 128;
-    int live_stats = 0, serve_stdio = 0, top_k = 40;
+    int live_stats = 0, serve_stdio = 0, top_k = 40, loop_guard = feq_env_loop_guard();
     float temp = 0.0f, top_p = 0.95f, rep_pen = 1.0f;
     uint64_t seed = 0;
 
@@ -1609,6 +1672,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--threads") && i + 1 < argc) threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--max-ctx") && i + 1 < argc) max_ctx = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--tokens") && i + 1 < argc) tokens_str = argv[++i];
+        else if (!strcmp(argv[i], "--tokens-file") && i + 1 < argc) tokens_file = argv[++i];
+        else if (!strcmp(argv[i], "--loop-guard")) loop_guard = 1;
         else if (!strcmp(argv[i], "--gen") && i + 1 < argc) gen_max = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--temp") && i + 1 < argc) temp = (float)atof(argv[++i]);
         else if (!strcmp(argv[i], "--top-p") && i + 1 < argc) top_p = (float)atof(argv[++i]);
@@ -1690,14 +1755,26 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (!tokens_str) {
-        fprintf(stderr, "Either --tokens or --serve-stdio is required\n");
+    if (!tokens_str && !tokens_file) {
+        fprintf(stderr, "Either --tokens, --tokens-file, or --serve-stdio is required\n");
         mg_free(&eng);
         return 1;
     }
 
     int *prompt = (int *)malloc((size_t)eng.max_ctx * sizeof(int));
-    int np = parse_tokens_csv(tokens_str, prompt, eng.max_ctx);
+    int np = tokens_file ? feq_read_tokens_file(tokens_file, prompt, eng.max_ctx)
+                         : parse_tokens_csv(tokens_str, prompt, eng.max_ctx);
+    if (np <= 0) {
+        fprintf(stderr, "No tokens loaded\n");
+        free(prompt); mg_free(&eng); return 1;
+    }
+    if (loop_guard) {
+#ifdef _WIN32
+        _putenv_s("FEQ_LOOP_GUARD", "1");
+#else
+        setenv("FEQ_LOOP_GUARD", "1", 1);
+#endif
+    }
     if (dump_logits_path) {
         double tp0 = qmxy_now_s();
         if (forward_prompt_layer_major(&eng, prompt, 0, np, 1) != 0) {
@@ -1813,6 +1890,7 @@ int feq_mg_run_turn(void *handle, const int *prompt, int n_prompt, int gen_max,
     uint64_t rng = seed ? seed : ((uint64_t)(qmxy_now_s() * 1e9) ^ 0x9E3779B97F4A7C15ULL);
     if (rng == 0) rng = 0x9E3779B97F4A7C15ULL;
     uint64_t bd0 = e->bytes_read, hd0 = e->layer_hits, md0 = e->layer_misses;
+    const int loop_guard = feq_env_loop_guard();
     double td0 = qmxy_now_s();
     int emitted = 0;
     int pos_feed = n_prompt;
@@ -1849,6 +1927,14 @@ int feq_mg_run_turn(void *handle, const int *prompt, int n_prompt, int gen_max,
                 next = sample_token(e->logits, MG_VOCAB, temp, top_p, top_k, e->kv_tok_ids + n_prompt, pos_feed - n_prompt, rep_pen, &rng);
                 emitted++;
                 if (tok_cb && tok_cb(next, cb_ctx) != 0) break;
+                if (loop_guard && pos_feed < e->max_ctx) {
+                    e->kv_tok_ids[pos_feed] = next;
+                    int lp = feq_detect_tok_loop(e->kv_tok_ids + n_prompt, (pos_feed + 1) - n_prompt);
+                    if (lp > 0) {
+                        fprintf(stderr, "FEQ_LOOP_DETECTED period=%d emitted=%d\n", lp, emitted);
+                        break;
+                    }
+                }
                 if (stats_cb) {
                     double dt = qmxy_now_s() - td0;
                     uint64_t tot = (e->layer_hits - hd0) + (e->layer_misses - md0);

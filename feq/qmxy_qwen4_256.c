@@ -1830,6 +1830,66 @@ static inline int select_token_from_logits(eng_t *e, float *logits, const int *s
     return select_token_from_logits_spec(e, logits, spec_toks, extra_n, -1, 0.0f, lv_out);
 }
 
+static inline void feq_gen_hist_push(eng_t *e, int tid) {
+    if (e->n_gen_hist >= 4096) {
+        memmove(e->gen_hist, e->gen_hist + 1024, 3072 * sizeof(int));
+        e->n_gen_hist = 3072;
+    }
+    e->gen_hist[e->n_gen_hist++] = tid;
+}
+
+static int feq_detect_tok_loop(const int *hist, int n) {
+    if (!hist || n < 12) return 0;
+    for (int p = 1; p <= 3; p++) {
+        if (n < p * 12) break;
+        if (hist[n - 1] != hist[n - 1 - p]) continue;
+        int ok = 1;
+        for (int k = 1; k < 12 && ok; k++) {
+            for (int j = 0; j < p; j++) {
+                if (hist[n - 1 - j] != hist[n - 1 - k * p - j]) { ok = 0; break; }
+            }
+        }
+        if (ok) return p;
+    }
+    for (int p = 4; p <= 64; p++) {
+        if (n < p * 4) break;
+        if (hist[n - 1] != hist[n - 1 - p]) continue;
+        int ok = 1;
+        for (int k = 1; k < 4 && ok; k++) {
+            for (int j = 0; j < p; j++) {
+                if (hist[n - 1 - j] != hist[n - 1 - k * p - j]) { ok = 0; break; }
+            }
+        }
+        if (ok) return p;
+    }
+    return 0;
+}
+
+static int feq_env_loop_guard(void) {
+    const char *v = getenv("FEQ_LOOP_GUARD");
+    return (v && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y'));
+}
+
+static int feq_read_tokens_file(const char *path, int *out, int cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "Failed to open --tokens-file %s\n", path); return -1; }
+    int n = 0;
+    char buf[128];
+    int bi = 0, ch;
+    while ((ch = fgetc(f)) != EOF) {
+        if ((ch >= '0' && ch <= '9') || ch == '-') {
+            if (bi < 120) buf[bi++] = (char)ch;
+        } else if (bi > 0) {
+            buf[bi] = '\0';
+            if (n < cap) out[n++] = atoi(buf);
+            bi = 0;
+        }
+    }
+    if (bi > 0 && n < cap) { buf[bi] = '\0'; out[n++] = atoi(buf); }
+    fclose(f);
+    return n;
+}
+
 static void seed_assistant_repeat_hist(eng_t *e, const int *prompt, int n_prompt) {
     if (e->repeat_penalty <= 1.0001f || n_prompt <= 4) return;
     int tmp[256], n_tmp = 0;
@@ -1852,7 +1912,7 @@ static void seed_assistant_repeat_hist(eng_t *e, const int *prompt, int n_prompt
     }
     int cap = 96;
     int st = (n_tmp > cap) ? (n_tmp - cap) : 0;
-    for (int k = st; k < n_tmp && e->n_gen_hist < 4096; k++) e->gen_hist[e->n_gen_hist++] = tmp[k];
+    for (int k = st; k < n_tmp; k++) feq_gen_hist_push(e, tmp[k]);
 }
 
 static void forward_k(eng_t *e, const int *toks, int K, int want_logits, int main_bhdr_k,
@@ -4031,10 +4091,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     const char *dir_256 = argv[1], *dir_a = argv[2], *dir_ea = argv[3], *dir_eb = argv[4];
-    const char *tok_str = "9707", *vq4_dir = NULL, *rvq92_dir = NULL, *nvq2f68_dir = NULL, *mtp_dir = NULL, *cca_hot = NULL, *vision_dir = NULL, *img_patches = NULL, *gpu_mode = "auto", *lru_policy = "lru";
+    const char *tok_str = "9707", *tokens_file = NULL, *vq4_dir = NULL, *rvq92_dir = NULL, *nvq2f68_dir = NULL, *mtp_dir = NULL, *cca_hot = NULL, *vision_dir = NULL, *img_patches = NULL, *gpu_mode = "auto", *lru_policy = "lru";
     size_t lru_mb = 1200, max_ctx = 4096;
     int gen_n = 64, threads = 4, io_threads = 4, mtp_k = 1, bhdr_k = 8, main_bhdr_k = 0, mtp_top_k = 4, cca_hot_k = 0, vq4_bits = 7, prefetch_k = 0, mnorm_prefetch = 0;
-    int adaptive_mtp = 0, ngram_draft = 0, draft_vocab = 0, live_stats = 0, serve_stdio = 0;
+    int adaptive_mtp = 0, ngram_draft = 0, draft_vocab = 0, live_stats = 0, serve_stdio = 0, loop_guard = feq_env_loop_guard();
     int moe_top_k = 8, cache_tail_min = 0, repeat_window = 64, kv_i8 = 0, kv_glyph = 0;
     const char *pfx_cache_dir = NULL;
     const char *dfly2_path = NULL;
@@ -4050,6 +4110,8 @@ int main(int argc, char **argv) {
     uint64_t rng_seed = 0;
     for (int i = 5; i < argc; i++) {
         if (!strcmp(argv[i], "--tokens") && i+1<argc) tok_str = argv[++i];
+        else if (!strcmp(argv[i], "--tokens-file") && i+1<argc) tokens_file = argv[++i];
+        else if (!strcmp(argv[i], "--loop-guard")) loop_guard = 1;
         else if (!strcmp(argv[i], "--gen") && i+1<argc) gen_n = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--lru-mb") && i+1<argc) lru_mb = strtoull(argv[++i], NULL, 10);
         else if (!strcmp(argv[i], "--lru-policy") && i+1<argc) lru_policy = argv[++i];
@@ -4385,6 +4447,19 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
     static char cmd_buf[65536];
+    size_t prompt_cap = (max_ctx > 2048) ? max_ctx : 2048;
+    int *raw_prompt = (int *)malloc(prompt_cap * sizeof(int));
+    int *prompt     = (int *)malloc(prompt_cap * sizeof(int));
+    int *mrope_t    = (int *)malloc(prompt_cap * sizeof(int));
+    int *mrope_h    = (int *)malloc(prompt_cap * sizeof(int));
+    int *mrope_w    = (int *)malloc(prompt_cap * sizeof(int));
+    int *tok_hist   = (int *)malloc(prompt_cap * sizeof(int));
+    if (!raw_prompt || !prompt || !mrope_t || !mrope_h || !mrope_w || !tok_hist) {
+        fprintf(stderr, "OOM allocating prompt/mrope buffers for max_ctx=%zu\n", max_ctx);
+        free(raw_prompt); free(prompt); free(mrope_t); free(mrope_h); free(mrope_w); free(tok_hist);
+        qmxy_gpu_shutdown();
+        return 22;
+    }
     for (;;) {
         const char *turn_tok_str = tok_str;
         int is_warm = 0;
@@ -4455,15 +4530,24 @@ int main(int argc, char **argv) {
         uint64_t h0 = 0, ms0 = 0, br0 = 0; size_t rb0 = 0;
         qmxy_lru_stats(eng.lru, &h0, &ms0, &br0, &rb0);
 
-        int raw_prompt[2048], n_raw = 0; char *tc = qmxy_strdup(turn_tok_str);
-        for (char *s = strtok(tc, ","); s && n_raw < 2048; s = strtok(NULL, ",")) raw_prompt[n_raw++] = atoi(s); free(tc);
-        static int prompt[2048], mrope_t[2048], mrope_h[2048], mrope_w[2048];
+        int n_raw = 0;
+        if (!serve_stdio && tokens_file) {
+            n_raw = feq_read_tokens_file(tokens_file, raw_prompt, (int)prompt_cap);
+            if (n_raw <= 0) {
+                fprintf(stderr, "No tokens loaded from --tokens-file %s\n", tokens_file);
+                break;
+            }
+        } else {
+            char *tc = qmxy_strdup(turn_tok_str);
+            for (char *s = strtok(tc, ","); s && n_raw < (int)prompt_cap; s = strtok(NULL, ",")) raw_prompt[n_raw++] = atoi(s);
+            free(tc);
+        }
         int n_prompt = 0;
         int n_pad_in = 0; for (int i = 0; i < n_raw; i++) if (raw_prompt[i] == 248056) n_pad_in++;
-        for (int i = 0; i < n_raw && n_prompt < 2048; i++) {
+        for (int i = 0; i < n_raw && n_prompt < (int)prompt_cap; i++) {
             if (raw_prompt[i] == 248056 && eng.img_n > 0 && n_pad_in == 1) {
                 if (n_prompt > 0 && prompt[n_prompt - 1] != 248053) prompt[n_prompt++] = 248053;
-                for (int k = 0; k < eng.img_n && n_prompt < 2048; k++) prompt[n_prompt++] = 248056;
+                for (int k = 0; k < eng.img_n && n_prompt < (int)prompt_cap; k++) prompt[n_prompt++] = 248056;
                 if (i + 1 >= n_raw || raw_prompt[i + 1] != 248054) prompt[n_prompt++] = 248054;
             } else {
                 prompt[n_prompt++] = raw_prompt[i];
@@ -4474,14 +4558,14 @@ int main(int argc, char **argv) {
         size_t pfx_max_bytes = pfx_cache_max_mb * 1048576ULL;
         if (serve_stdio) {
             if (pfx_enabled && eng.img_n == 0) {
-                for (int i = 0; i < n_prompt - 1; i++) {
+                for (int i = 0; i < n_prompt - 1 && i < 2047; i++) {
                     if (prompt[i] == 248046) {
                         int sp = i + 1;
-                        if (sys_split < 0 && sp >= 16 && sp < n_prompt) sys_split = sp;
-                        else if (sys_split > 0 && sp > sys_split && sp < n_prompt - 4) hist_split = sp;
+                        if (sys_split < 0 && sp >= 16 && sp < n_prompt && sp <= 2048) sys_split = sp;
+                        else if (sys_split > 0 && sp > sys_split && sp < n_prompt - 4 && sp <= 2048) hist_split = sp;
                     }
                 }
-                if (hist_split < 0 && n_prompt >= 1088) {
+                if (hist_split < 0 && n_prompt >= 1088 && n_prompt <= 2048) {
                     int ts = n_prompt - 64;
                     if (ts > sys_split + 256) hist_split = ts;
                 }
@@ -4681,32 +4765,40 @@ int main(int argc, char **argv) {
         eng.p_cnt=0; eng.mtp.p_mtp_ms=0; eng.mtp.draft_calls=0; eng.mtp.early_stops=0;
         eng.dfly2.p_dfly2_ms=0; eng.dfly2.draft_calls=0; eng.dfly2.early_stops=0;
         eng.dflash2.p_dflash2_ms=0; eng.dflash2.draft_calls=0; eng.dflash2.early_stops=0;
-        static int tok_hist[4096]; int n_hist = 0;
+        int n_hist = 0;
         // Populate extra draft tokens: always include EOS + any rare prompt tokens >= draft_vocab!
         eng.draft_extra[0] = 248044; eng.draft_extra[1] = 248046; eng.draft_extra_n = 2;
-        for (int i = 0; i < n_prompt && n_hist < 4096; i++) {
-            tok_hist[n_hist++] = prompt[i];
+        for (int i = 0; i < n_prompt; i++) {
+            if (n_hist < (int)prompt_cap) tok_hist[n_hist++] = prompt[i];
             if (eng.draft_vocab > 0 && prompt[i] >= eng.draft_vocab && prompt[i] < Q4_VOCAB && eng.draft_extra_n < 128) {
                 int dup = 0; for (int k = 0; k < eng.draft_extra_n; k++) if (eng.draft_extra[k] == prompt[i]) { dup = 1; break; }
                 if (!dup) eng.draft_extra[eng.draft_extra_n++] = prompt[i];
             }
         }
-        if (n_hist < 4096) tok_hist[n_hist++] = next_tok;
-        if (eng.n_gen_hist < 4096) eng.gen_hist[eng.n_gen_hist++] = next_tok;
+        if (n_hist < (int)prompt_cap) tok_hist[n_hist++] = next_tok;
+        feq_gen_hist_push(&eng, next_tok);
         if (adaptive_mtp && mtp_p_stop <= 0.0f) mtp_p_stop = 0.55f;
         if (adaptive_mtp && mtp_p_cum <= 0.0f) mtp_p_cum = 0.30f;
-        int emitted = 1, s_draft = 0, s_acc = 0, s_steps = 0, ng_steps = 0, ng_acc = 0;
+        int emitted = 1, s_draft = 0, s_acc = 0, s_steps = 0, ng_steps = 0, ng_acc = 0, loop_tripped = 0;
         float ema_acc = 0.65f; int rej_streak = 0, skip_cd = 0;
-        while (emitted < gen_n && eng.seq_pos < max_ctx) {
+        while (!loop_tripped && emitted < gen_n && eng.seq_pos < max_ctx) {
             if (next_tok == 248044 || next_tok == 248046) break;
             if ((!eng.mtp.enabled || eng.mtp.mtp_k <= 1) && !eng.dfly2.enabled && !eng.dflash2.enabled && !ngram_draft) {
                 int pr[MAX_K]; float lv[MAX_K];
                 forward_k(&eng, &next_tok, 1, 1, main_bhdr_k, NULL, pr, lv, NULL, NULL);
                 next_tok = pr[0]; eng.p_cnt++; emitted++;
-                if (n_hist < 4096) tok_hist[n_hist++] = next_tok;
-                if (eng.n_gen_hist < 4096) eng.gen_hist[eng.n_gen_hist++] = next_tok;
+                if (n_hist < (int)prompt_cap) tok_hist[n_hist++] = next_tok;
+                feq_gen_hist_push(&eng, next_tok);
                 if (live_stats) emit_live_stats(&eng, emitted, td0, h0, ms0, br0);
                 printf(",%d", next_tok); fflush(stdout);
+                if (loop_guard) {
+                    int lp = feq_detect_tok_loop(eng.gen_hist, eng.n_gen_hist);
+                    if (lp > 0) {
+                        fprintf(stderr, "FEQ_LOOP_DETECTED period=%d emitted=%d\n", lp, emitted);
+                        fflush(stderr);
+                        break;
+                    }
+                }
             } else {
                 int cap_k = eng.dflash2.enabled ? (eng.dflash2.gamma + 1) : (eng.dfly2.enabled ? (eng.dfly2.gamma + 1) : ((eng.mtp.enabled && eng.mtp.mtp_k > 1) ? eng.mtp.mtp_k : 5));
                 int max_d = cap_k - 1;
@@ -4779,8 +4871,18 @@ int main(int argc, char **argv) {
                     if (live_stats) emit_live_stats(&eng, emitted + 1, td0, h0, ms0, br0);
                     printf(",%d", ot); fflush(stdout);
                     emitted++; next_tok = ot;
-                    if (n_hist < 4096) tok_hist[n_hist++] = ot;
-                    if (eng.n_gen_hist < 4096) eng.gen_hist[eng.n_gen_hist++] = ot;
+                    if (n_hist < (int)prompt_cap) tok_hist[n_hist++] = ot;
+                    feq_gen_hist_push(&eng, ot);
+                    if (loop_guard) {
+                        int lp = feq_detect_tok_loop(eng.gen_hist, eng.n_gen_hist);
+                        if (lp > 0) {
+                            fprintf(stderr, "FEQ_LOOP_DETECTED period=%d emitted=%d\n", lp, emitted);
+                            fflush(stderr);
+                            if (j < nd) snap_restore(&eng, &snap, j);
+                            loop_tripped = 1;
+                            break;
+                        }
+                    }
                     if (eng.draft_vocab > 0 && ot >= eng.draft_vocab && ot < Q4_VOCAB && eng.draft_extra_n < 128) {
                         int dup = 0; for (int k = 0; k < eng.draft_extra_n; k++) if (eng.draft_extra[k] == ot) { dup = 1; break; }
                         if (!dup) eng.draft_extra[eng.draft_extra_n++] = ot;
@@ -4869,6 +4971,7 @@ int main(int argc, char **argv) {
             break;
         }
     }
+    free(raw_prompt); free(prompt); free(mrope_t); free(mrope_h); free(mrope_w); free(tok_hist);
     qmxy_gpu_shutdown();
     return 0;
 }
@@ -5165,7 +5268,7 @@ int feq_q4_run_turn(void *handle, const int *prompt, int n_prompt, int gen_max,
     if (!handle || !prompt || n_prompt <= 0) return -1;
     q4_embed_ctx_t *ctx = (q4_embed_ctx_t *)handle;
     eng_t *e = &ctx->eng;
-    if (n_prompt > 2048 || (size_t)n_prompt >= e->max_ctx) return -2;
+    if ((size_t)n_prompt >= e->max_ctx) return -2;
 
     if (moe_top_k >= 4 && moe_top_k <= 8) e->moe_top_k = moe_top_k;
     e->temperature = (temp > 0.0f) ? temp : 0.0f;
@@ -5180,11 +5283,11 @@ int feq_q4_run_turn(void *handle, const int *prompt, int n_prompt, int gen_max,
 
     int prefill_start = 0, sys_split = -1, hist_split = -1;
     if (ctx->pfx_enabled) {
-        for (int i = 0; i < n_prompt - 1; i++) {
+        for (int i = 0; i < n_prompt - 1 && i < 2047; i++) {
             if (prompt[i] == 248046) {
                 int sp = i + 1;
-                if (sys_split < 0 && sp >= 16 && sp < n_prompt) sys_split = sp;
-                else if (sys_split > 0 && sp > sys_split && sp < n_prompt - 4) hist_split = sp;
+                if (sys_split < 0 && sp >= 16 && sp < n_prompt && sp <= 2048) sys_split = sp;
+                else if (sys_split > 0 && sp > sys_split && sp < n_prompt - 4 && sp <= 2048) hist_split = sp;
             }
         }
         const prefix_ckpt_t *best = NULL;
@@ -5211,7 +5314,13 @@ int feq_q4_run_turn(void *handle, const int *prompt, int n_prompt, int gen_max,
         reset_turn_state(e);
     }
 
-    static int mrope_t[2048], mrope_h[2048], mrope_w[2048];
+    int *mrope_t = (int *)malloc((size_t)n_prompt * sizeof(int));
+    int *mrope_h = (int *)malloc((size_t)n_prompt * sizeof(int));
+    int *mrope_w = (int *)malloc((size_t)n_prompt * sizeof(int));
+    if (!mrope_t || !mrope_h || !mrope_w) {
+        free(mrope_t); free(mrope_h); free(mrope_w);
+        return -3;
+    }
     for (int i = 0; i < n_prompt; i++) mrope_t[i] = mrope_h[i] = mrope_w[i] = i;
     e->rope_delta = 0;
     e->n_gen_hist = 0;
@@ -5305,23 +5414,25 @@ int feq_q4_run_turn(void *handle, const int *prompt, int n_prompt, int gen_max,
     }
     (void)l1_val;
 
-    if (next_tok < 0 || gen_max <= 0) return 0;
+    if (next_tok < 0 || gen_max <= 0) { free(mrope_t); free(mrope_h); free(mrope_w); return 0; }
     double td0 = now_s();
     int emitted = 1;
-    int *tok_hist = (int *)malloc(4096 * sizeof(int));
+    const size_t tok_hist_cap = e->max_ctx > 4096 ? e->max_ctx : 4096;
+    int *tok_hist = (int *)malloc(tok_hist_cap * sizeof(int));
     int n_hist = 0;
     if (tok_hist) {
-        int cp = n_prompt < 4095 ? n_prompt : 4095;
-        memcpy(tok_hist, prompt, (size_t)cp * sizeof(int));
-        n_hist = cp;
+        size_t cp = (size_t)n_prompt < (tok_hist_cap - 1) ? (size_t)n_prompt : (tok_hist_cap - 1);
+        memcpy(tok_hist, prompt, cp * sizeof(int));
+        n_hist = (int)cp;
         tok_hist[n_hist++] = next_tok;
     }
     snap_t snap;
     memset(&snap, 0, sizeof(snap));
-    if (e->n_gen_hist < 4096) e->gen_hist[e->n_gen_hist++] = next_tok;
-    if (tok_cb && tok_cb(next_tok, cb_ctx) != 0) { free(tok_hist); return emitted; }
+    feq_gen_hist_push(e, next_tok);
+    if (tok_cb && tok_cb(next_tok, cb_ctx) != 0) { free(tok_hist); free(mrope_t); free(mrope_h); free(mrope_w); return emitted; }
 
     const int no_pld = (getenv("FEQ_NO_PLD") != NULL && getenv("FEQ_NO_PLD")[0] == '1');
+    const int loop_guard = feq_env_loop_guard();
     int aborted = 0;
     while (!aborted && emitted < gen_max && e->seq_pos < e->max_ctx) {
         if (next_tok == 248044 || next_tok == 248046) break;
@@ -5335,9 +5446,16 @@ int feq_q4_run_turn(void *handle, const int *prompt, int n_prompt, int gen_max,
             forward_k(e, &next_tok, 1, 1, 0, NULL, pr, lv, NULL, NULL);
             next_tok = pr[0];
             emitted++;
-            if (tok_hist && n_hist < 4096) tok_hist[n_hist++] = next_tok;
-            if (e->n_gen_hist < 4096) e->gen_hist[e->n_gen_hist++] = next_tok;
+            if (tok_hist && n_hist < (int)tok_hist_cap) tok_hist[n_hist++] = next_tok;
+            feq_gen_hist_push(e, next_tok);
             if (tok_cb && tok_cb(next_tok, cb_ctx) != 0) { aborted = 1; break; }
+            if (loop_guard) {
+                int lp = feq_detect_tok_loop(e->gen_hist, e->n_gen_hist);
+                if (lp > 0) {
+                    fprintf(stderr, "FEQ_LOOP_DETECTED period=%d emitted=%d\n", lp, emitted);
+                    aborted = 1; break;
+                }
+            }
             if (stats_cb) {
                 uint64_t h=0, ms=0, br=0; size_t rb=0; qmxy_lru_stats(e->lru, &h, &ms, &br, &rb);
                 double dt = now_s() - td0;
@@ -5357,9 +5475,16 @@ int feq_q4_run_turn(void *handle, const int *prompt, int n_prompt, int gen_max,
                 int ot = preds[j];
                 emitted++;
                 next_tok = ot;
-                if (tok_hist && n_hist < 4096) tok_hist[n_hist++] = ot;
-                if (e->n_gen_hist < 4096) e->gen_hist[e->n_gen_hist++] = ot;
+                if (tok_hist && n_hist < (int)tok_hist_cap) tok_hist[n_hist++] = ot;
+                feq_gen_hist_push(e, ot);
                 int cb_stop = (tok_cb && tok_cb(ot, cb_ctx) != 0);
+                if (!cb_stop && loop_guard) {
+                    int lp = feq_detect_tok_loop(e->gen_hist, e->n_gen_hist);
+                    if (lp > 0) {
+                        fprintf(stderr, "FEQ_LOOP_DETECTED period=%d emitted=%d\n", lp, emitted);
+                        cb_stop = 1;
+                    }
+                }
                 if (stats_cb) {
                     uint64_t h=0, ms=0, br=0; size_t rb=0; qmxy_lru_stats(e->lru, &h, &ms, &br, &rb);
                     double dt = now_s() - td0;
@@ -5393,6 +5518,7 @@ int feq_q4_run_turn(void *handle, const int *prompt, int n_prompt, int gen_max,
         }
     }
     free(tok_hist);
+    free(mrope_t); free(mrope_h); free(mrope_w);
     return emitted;
 }
 
@@ -5400,7 +5526,7 @@ int feq_q4_warm(void *handle, const int *prompt, int n_prompt, int moe_top_k) {
     if (!handle || !prompt || n_prompt <= 0) return -1;
     q4_embed_ctx_t *ctx = (q4_embed_ctx_t *)handle;
     eng_t *e = &ctx->eng;
-    if (n_prompt > 2048 || (size_t)n_prompt >= e->max_ctx) return -2;
+    if ((size_t)n_prompt >= e->max_ctx) return -2;
     if (moe_top_k >= 4 && moe_top_k <= 8) e->moe_top_k = moe_top_k;
 
     uint64_t h0 = 0, ms0 = 0, br0 = 0; size_t rb0 = 0;
@@ -5408,11 +5534,11 @@ int feq_q4_warm(void *handle, const int *prompt, int n_prompt, int moe_top_k) {
 
     int prefill_start = 0, sys_split = -1, hist_split = -1;
     if (ctx->pfx_enabled) {
-        for (int i = 0; i < n_prompt - 1; i++) {
+        for (int i = 0; i < n_prompt - 1 && i < 2047; i++) {
             if (prompt[i] == 248046) {
                 int sp = i + 1;
-                if (sys_split < 0 && sp >= 16 && sp < n_prompt) sys_split = sp;
-                else if (sys_split > 0 && sp > sys_split && sp < n_prompt - 4) hist_split = sp;
+                if (sys_split < 0 && sp >= 16 && sp < n_prompt && sp <= 2048) sys_split = sp;
+                else if (sys_split > 0 && sp > sys_split && sp < n_prompt - 4 && sp <= 2048) hist_split = sp;
             }
         }
         const prefix_ckpt_t *best = NULL;
@@ -5440,7 +5566,13 @@ int feq_q4_warm(void *handle, const int *prompt, int n_prompt, int moe_top_k) {
         reset_turn_state(e);
     }
 
-    static int mrope_t[2048], mrope_h[2048], mrope_w[2048];
+    int *mrope_t = (int *)malloc((size_t)n_prompt * sizeof(int));
+    int *mrope_h = (int *)malloc((size_t)n_prompt * sizeof(int));
+    int *mrope_w = (int *)malloc((size_t)n_prompt * sizeof(int));
+    if (!mrope_t || !mrope_h || !mrope_w) {
+        free(mrope_t); free(mrope_h); free(mrope_w);
+        return -3;
+    }
     for (int i = 0; i < n_prompt; i++) mrope_t[i] = mrope_h[i] = mrope_w[i] = i;
     e->rope_delta = 0;
     double tp0 = now_s();
@@ -5491,6 +5623,7 @@ int feq_q4_warm(void *handle, const int *prompt, int n_prompt, int moe_top_k) {
             if (hist_split > sys_split && i == hist_split) prefix_ckpt_save(&ctx->pfx_hist, e, prompt, hist_split);
         }
     }
+    free(mrope_t); free(mrope_h); free(mrope_w);
     return n_prompt - prefill_start;
 }
 

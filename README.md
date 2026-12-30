@@ -1,6 +1,6 @@
 <div align="center" style="background:#000000; border-radius:16px; padding:38px 24px 32px 24px; border:1px solid #1f2937;">
   <img src="assets/construct_u_logo.png" alt="TheAiCollective.art" width="185" style="border-radius:16px;" />
-  <h1 style="color:#ffffff; margin:18px 0 6px 0; font-size:2.3em;">FEQ v4.7.4 — Framework, Engine &amp; Quantized Packaging</h1>
+  <h1 style="color:#ffffff; margin:18px 0 6px 0; font-size:2.3em;">FEQ v4.7.5 — Framework, Engine &amp; Quantized Packaging</h1>
   <p style="color:#d1d5db; font-size:1.12em; margin:0 0 6px 0;">
     <strong>By <a href="https://TheAiCollective.art" style="color:#a78bfa;">TheAiCollective.art</a></strong> · <em>Autonomous Recycled Tech</em>
   </p>
@@ -8,7 +8,7 @@
     Run <strong>full, unmodified 35B–56B frontier MoE &amp; multimodal LLMs</strong> on ordinary &amp; recycled <strong>8 GiB</strong> laptops, phones, and CPUs — zero deleted layers, zero pruned experts, zero mocks.
   </p>
   <p>
-    <img src="https://img.shields.io/badge/Release-FEQ%20v4.7.4-a855f7?style=flat-square" alt="FEQ v4.7.4" />
+    <img src="https://img.shields.io/badge/Release-FEQ%20v4.7.5-a855f7?style=flat-square" alt="FEQ v4.7.5" />
     <img src="https://img.shields.io/badge/License-Apache--2.0-22c55e?style=flat-square" alt="Apache 2.0" />
     <img src="https://img.shields.io/badge/Engine-Pure%20C11%20%2B%20SIMD-f97316?style=flat-square" alt="Pure C11 + SIMD" />
     <img src="https://img.shields.io/badge/GPU-Metal%20%7C%20CUDA%20%7C%20ROCm-0ea5e9?style=flat-square" alt="Metal CUDA ROCm" />
@@ -43,6 +43,8 @@ feq download --model muse-glimmer-1.5-30b --rvq92  # Higher-SNR RVQ92_sym10 tier
 feq serve --model muse-glimmer-1.5-30b --port 8080
 ```
 
+> **FEQ v4.7.5:** Adds C11 `--loop-guard` (`feq_detect_tok_loop`) + `--tokens-file` + unlocked >2048-token prompts across `qmxy_qwen4_256.c` and `qmxy_muse_glimmer_30b.c`, calibrated code-fence-aware `feq/loop_guard.py` wired into `feq/server.py` (SSE & non-stream `finish_reason: "loop_guard"`) and `feq/model.py`, plus the OpenFrontier-10K stratified eval gate, 16k–28k Active-DAG BFS harness, domain calibration/CUDA kernel reference packs, and Colab/Kaggle GPU post-training scripts (`tools/train_openfrontier_gpu.py`).
+>
 > **FEQ v4.7.4:** Fixes the ARM64 NEON `int16` wraparound overflow in `qmxy_nvq2f68_batch_1t` (bit-exact `vpaddlq_s16` → `int32x4_t` accumulation, verified on Cortex-A53 with `tests/test_nvq2f68.c`), scopes Linux glibc `-std=c11` feature-test macros (`_GNU_SOURCE`, `_FILE_OFFSET_BITS=64`) cleanly without breaking Windows/macOS, orders `#include "qmxy_platform.h"` before system headers across all entry points, and fixes 13 `-Wmisleading-indentation` double-`if` warnings.
 
 > **FEQ v4.6.1:** Adds the unified `-DQMXY_EMBEDDED_LIB` C11 API (`feq/feq_embedded.h`) with live per-layer prefill telemetry callbacks and prefix-cache commits — compiled directly into [Construct U](https://github.com/DannyB-bit/construct-u) `v1.28.4` native Android ARM64 APK and Windows MSVC, macOS, and Linux desktop installers — along with MSVC F16C (`_cvtsh_ss`) and Android Bionic (`cpu_set_t`) portability fixes.

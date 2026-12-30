@@ -19,6 +19,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING
 
+from .loop_guard import StreamingLoopGuard, detect_repetition_loop, sanitize_loop_tail
+
 if TYPE_CHECKING:
     from .model import Model
 
@@ -151,6 +153,7 @@ def _make_handler(model: "Model", model_name: str):
             top_k = int(req["top_k"]) if req.get("top_k") is not None else default_top_k
             repeat_penalty = float(req["repeat_penalty"]) if req.get("repeat_penalty") is not None else (1.02 if temperature > 0.0 else 1.0)
             seed = int(req["seed"]) if req.get("seed") is not None else 0
+            loop_guard = bool(req.get("loop_guard", True))
 
             img_payload = _extract_latest_image(messages)
             cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
@@ -171,20 +174,28 @@ def _make_handler(model: "Model", model_name: str):
                         temperature=temperature, top_p=top_p, top_k=top_k, repeat_penalty=repeat_penalty, seed=seed,
                     )
                     msg: dict = {"role": "assistant", "content": res["content"]}
+                    finish_reason = "stop"
+                    lg_meta = None
+                    if loop_guard:
+                        trip = detect_repetition_loop(res["content"]) or detect_repetition_loop(res.get("reasoning") or "")
+                        if trip is not None:
+                            msg["content"] = sanitize_loop_tail(res["content"], trip)
+                            finish_reason = "loop_guard"
+                            lg_meta = trip.to_dict()
                     if res["reasoning"]:
                         msg["reasoning_content"] = res["reasoning"]
-                    self._send_json(
-                        200,
-                        {
-                            "id": cid,
-                            "object": "chat.completion",
-                            "created": created,
-                            "model": req.get("model") or model_name,
-                            "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
-                            "usage": res["usage"],
-                            "feq_stats": res["stats"],
-                        },
-                    )
+                    payload_out = {
+                        "id": cid,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": req.get("model") or model_name,
+                        "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+                        "usage": res["usage"],
+                        "feq_stats": res["stats"],
+                    }
+                    if lg_meta is not None:
+                        payload_out["loop_guard"] = lg_meta
+                    self._send_json(200, payload_out)
                     return
 
                 self.send_response(200)
@@ -193,10 +204,16 @@ def _make_handler(model: "Model", model_name: str):
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
                 self.end_headers()
+                guard = StreamingLoopGuard() if loop_guard else None
+                acc_text = ""
+                trip = None
                 for delta in model.stream(
                     messages=messages, think=think, max_tokens=max_tokens, image=img_path, mode=mode_ovr,
                     temperature=temperature, top_p=top_p, top_k=top_k, repeat_penalty=repeat_penalty, seed=seed,
                 ):
+                    acc_text += delta
+                    if guard is not None:
+                        trip = guard.push(delta)
                     evt = {
                         "id": cid,
                         "object": "chat.completion.chunk",
@@ -208,13 +225,28 @@ def _make_handler(model: "Model", model_name: str):
                         evt["feq_stats"] = dict(model.last_stats)
                     self.wfile.write(f"data: {json.dumps(evt)}\n\n".encode("utf-8"))
                     self.wfile.flush()
+                    if trip is not None:
+                        close_tag = "</think>" if ("<think>" in acc_text and "</think>" not in acc_text) else ""
+                        notice = close_tag + "\n\n*[Stopped a repetition loop — toggle Think OFF or rephrase.]*"
+                        nevt = {
+                            "id": cid,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": req.get("model") or model_name,
+                            "choices": [{"index": 0, "delta": {"content": notice}, "finish_reason": None}],
+                        }
+                        self.wfile.write(f"data: {json.dumps(nevt)}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        break
                 done = {
                     "id": cid,
                     "object": "chat.completion.chunk",
                     "created": created,
                     "model": req.get("model") or model_name,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "loop_guard" if trip is not None else "stop"}],
                 }
+                if trip is not None:
+                    done["loop_guard"] = trip.to_dict()
                 if model.last_stats:
                     done["feq_stats"] = dict(model.last_stats)
                 self.wfile.write(f"data: {json.dumps(done)}\n\ndata: [DONE]\n\n".encode("utf-8"))
