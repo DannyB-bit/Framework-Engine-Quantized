@@ -299,8 +299,8 @@ def _move_tensors(obj, dev):
     return obj
 
 
-def _pin_qwen4_ple_cpu_and_move_all_layers_gpu(model, device="cuda:0") -> dict[str, Any]:
-    """Convert all 40 layers' MoE experts to INT8, move ALL 40 layers to GPU, keep 20.48B PLE on CPU."""
+def _pin_qwen4_ple_cpu_and_move_all_layers_gpu(model, device="cuda:0", expert_bits: str = "auto") -> dict[str, Any]:
+    """Convert all 40 layers' MoE experts to INT4-g64 (40GB GPU) or INT8 (80GB+ GPU), keep PLE on CPU."""
     import torch  # type: ignore[import-not-found]
     try:
         from accelerate.hooks import remove_hook_from_module  # type: ignore[import-not-found]
@@ -309,6 +309,10 @@ def _pin_qwen4_ple_cpu_and_move_all_layers_gpu(model, device="cuda:0") -> dict[s
 
     gpu = torch.device(device)
     cpu = torch.device("cpu")
+    if expert_bits == "auto":
+        bits = 4 if (gpu.type == "cuda" and torch.cuda.get_device_properties(gpu).total_memory < 60 * 1024**3) else 8
+    else:
+        bits = int(expert_bits)
     layers = _find_qwen4_layers(model)
     # Defensively strip any Accelerate AlignDevicesHook before moving tensors
     if remove_hook_from_module is not None:
@@ -325,7 +329,7 @@ def _pin_qwen4_ple_cpu_and_move_all_layers_gpu(model, device="cuda:0") -> dict[s
                 ngram_ids.add(id(sub))
 
     # First quantize all 40 layers' routed experts on CPU -> GPU directly (zero BF16 GPU spike!)
-    conv_rep = convert_qwen4_experts_to_int8(model, device=gpu)
+    conv_rep = convert_qwen4_experts_to_int8(model, device=gpu, bits=bits)
 
     # Move dense parameters/buffers of every layer (except ngram_embedding, vision, mtp) onto GPU 0
     for name, mod in model.named_modules():
@@ -372,11 +376,11 @@ def _pin_qwen4_ple_cpu_and_move_all_layers_gpu(model, device="cuda:0") -> dict[s
     if gpu.type == "cuda" and vram_gb >= 48.0:
         raise RuntimeError(f"40/40 INT8-MoE VRAM exceeded 48 GiB guard: {vram_gb:.2f} GiB (check PLE/expert leak!)")
     print(
-        f"[V3-LOAD] 40/40 layers on {gpu} | INT8 experts={conv_rep['int8_gib']:.2f} GiB "
+        f"[V3-LOAD] 40/40 layers on {gpu} | INT{bits} experts={conv_rep['int8_gib']:.2f} GiB "
         f"(saved {conv_rep['savings_pct']}%) | CPU PLE={n_cpu:,} params | alloc={vram_gb:.2f} GiB | model.device={getattr(model, 'device', None)}",
         flush=True,
     )
-    return {"conv": conv_rep, "ple_cpu_params": n_cpu, "vram_alloc_gib": round(vram_gb, 3)}
+    return {"conv": conv_rep, "expert_bits": bits, "ple_cpu_params": n_cpu, "vram_alloc_gib": round(vram_gb, 3)}
 
 
 def _ensure_language_model_first_for_device(model, gpu) -> str:
@@ -520,11 +524,11 @@ def _load_v3_model(args: argparse.Namespace):
             kw = {"subfolder": args.init_adapter_subfolder} if args.init_adapter_subfolder else {}
             print(f"[V3-WARMSTART] merging V2 adapter {args.init_adapter_repo} ({args.init_adapter_subfolder}) on CPU...", flush=True)
             model = PeftModel.from_pretrained(model, args.init_adapter_repo, **kw).merge_and_unload()
-        # Optional Layer 0 BF16 vs INT8 cosine parity check before replacing experts
+        # Optional Layer 0 BF16 vs INT4/INT8 cosine parity check before replacing experts
         l0_cos_check = _capture_layer0_bf16_ref(model) if getattr(args, "phase1b_probe", False) else None
-        load_info = _pin_qwen4_ple_cpu_and_move_all_layers_gpu(model, device="cuda:0")
+        load_info = _pin_qwen4_ple_cpu_and_move_all_layers_gpu(model, device="cuda:0", expert_bits=getattr(args, "expert_bits", "auto"))
         if l0_cos_check is not None:
-            load_info["l0_int8_cos"] = _verify_layer0_int8_cos(model, l0_cos_check)
+            load_info["l0_int8_cos"] = _verify_layer0_int8_cos(model, l0_cos_check, expert_bits=int(load_info.get("expert_bits", 8)))
     else:
         bnb = BitsAndBytesConfig(
             load_in_4bit=True, bnb_4bit_quant_type="nf4",
@@ -578,7 +582,7 @@ def generate_batched_rollouts(
     top_p: float = 0.95,
     max_prompt_len: int = 4096,
     long_prompt_len: int = 32768,
-    max_batch_tokens: int = 4096,
+    max_batch_tokens: int = 8192,
     round_idx: int = 1,
     seed: int = 2026,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -865,7 +869,7 @@ def _capture_layer0_bf16_ref(model):
     return (h_ref, idx_ref, wt_ref, y_ref.float().cpu())
 
 
-def _verify_layer0_int8_cos(model, ref_tuple) -> float:
+def _verify_layer0_int8_cos(model, ref_tuple, expert_bits: int = 8) -> float:
     import torch  # type: ignore[import-not-found]
     import torch.nn.functional as F  # type: ignore[import-not-found]
 
@@ -875,9 +879,10 @@ def _verify_layer0_int8_cos(model, ref_tuple) -> float:
     with torch.no_grad():
         y_i8 = exp(h_ref.to(dev), idx_ref.to(dev), wt_ref.to(dev)).float().cpu()
     cos = float(F.cosine_similarity(y_ref.flatten(), y_i8.flatten(), dim=0).item())
-    print(f"[PHASE1B] L0 INT8-MoE vs BF16 cos_sim={cos:.6f}", flush=True)
-    if cos < 0.998:
-        raise RuntimeError(f"Phase 1B L0 INT8-MoE parity failed: cos={cos:.6f} < 0.998")
+    min_cos = 0.97 if expert_bits == 4 else 0.998
+    print(f"[PHASE1B] L0 INT{expert_bits}-MoE vs BF16 cos_sim={cos:.6f} (min={min_cos})", flush=True)
+    if cos < min_cos:
+        raise RuntimeError(f"Phase 1B L0 INT{expert_bits}-MoE parity failed: cos={cos:.6f} < {min_cos}")
     return round(cos, 6)
 
 
@@ -933,6 +938,7 @@ def _run_phase1b_probe(model, tok, opt, qat_ctrl, train_pool, args, load_info: d
     smoke_args.compiler_repair = False
     g_step, m_smoke = run_rlvr_round(model, tok, opt, qat_ctrl, 1, short_pool[:2], smoke_args, 0)
     print(f"[PHASE1B] Step 4 smoke_round PASS | steps={g_step} | wall_s={round(time.time() - t_r0, 2)}", flush=True)
+    peak_probe_gib = round(torch.cuda.max_memory_allocated() / (1024**3), 3)
     smoke_wall_s = round(time.time() - t_r0, 2)
     sec_per_step = round(smoke_wall_s / max(1, g_step), 2)
     from tools.feq_v3_polyglot import probe_installed_toolchains
@@ -942,6 +948,7 @@ def _run_phase1b_probe(model, tok, opt, qat_ctrl, train_pool, args, load_info: d
         "toolchains": probe_installed_toolchains(),
         "load_info": load_info,
         "peak_bwd_gib": peak_bwd_gb,
+        "peak_probe_gib": peak_probe_gib,
         "bad_grads": len(bad_grads),
         "qat_ste_layers": qat_ctrl.attached_count,
         "rollout_b8": s8,
@@ -1053,6 +1060,7 @@ def _validate_pipeline(cache_dir: str | None = None) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", choices=("qwen4_moe", "muse_glimmer"), default="qwen4_moe")
+    ap.add_argument("--expert-bits", choices=("auto", "4", "8"), default="auto")
     ap.add_argument("--model-id", default="Qwen/Qwen4-35B-A3B")
     ap.add_argument("--init-adapter-repo", default="TheAiCollectiveART/Qwen4-35b-a3b-Anywhere-V2")
     ap.add_argument("--init-adapter-subfolder", default="adapter_v2")

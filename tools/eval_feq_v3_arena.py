@@ -111,6 +111,7 @@ def eval_backend_hf_gpu(
         arch=arch, model_id=model_id,
         init_adapter_repo=init_adapter_repo, init_adapter_subfolder=init_adapter_subfolder,
         resume_from=adapter_dir, lora_r=32, lora_alpha=64, phase1b_probe=False,
+        expert_bits="auto",
     )
     tok, model, _ = _load_v3_model(ns)
     model.eval()

@@ -41,6 +41,28 @@ def dequantize_rowwise_int8(q, scale, dtype):
     return (q.to(dtype) * scale.to(dtype))
 
 
+def quantize_groupwise_int4(w, group_size: int = 32):
+    """Symmetric per-group packed INT4 quantization along last dimension."""
+    import torch  # type: ignore[import-not-found]
+
+    if w.shape[-1] % group_size != 0 or group_size % 2 != 0:
+        raise ValueError(f"Last dim {w.shape[-1]} must be divisible by even group_size={group_size}")
+    wf = w.float().reshape(*w.shape[:-1], w.shape[-1] // group_size, group_size)
+    scale = (wf.abs().amax(dim=-1, keepdim=True) / 7.0).clamp(min=1e-8)
+    q_u8 = (torch.round(wf / scale).clamp(-7, 7).to(torch.int8) + 8).to(torch.uint8).reshape(*w.shape[:-1], w.shape[-1])
+    packed = (q_u8[..., 0::2] | (q_u8[..., 1::2] << 4)).contiguous()
+    return packed, scale.squeeze(-1).to(torch.bfloat16).contiguous()
+
+
+def dequantize_groupwise_int4(packed_u8, scale_bf16, dtype, group_size: int = 32):
+    import torch  # type: ignore[import-not-found]
+
+    lo = (packed_u8 & 0x0F).to(dtype) - 8.0
+    hi = (packed_u8 >> 4).to(dtype) - 8.0
+    w = torch.stack((lo, hi), dim=-1).reshape(*packed_u8.shape[:-1], -1, group_size)
+    return (w * scale_bf16.to(dtype).unsqueeze(-1)).reshape(*packed_u8.shape[:-1], -1)
+
+
 def make_int8_qwen4_experts_cls():
     """Factory creating Int8Qwen4Experts subclass of torch.nn.Module lazily."""
     import torch  # type: ignore[import-not-found]
@@ -48,8 +70,10 @@ def make_int8_qwen4_experts_cls():
     import torch.nn.functional as F  # type: ignore[import-not-found]
 
     class Int8Qwen4Experts(nn.Module):
-        def __init__(self, src_experts: nn.Module, target_device=None):
+        def __init__(self, src_experts: nn.Module, target_device=None, bits: int = 8, group_size: int = 32):
             super().__init__()
+            if bits not in (4, 8):
+                raise ValueError(f"Unsupported expert bits={bits}; expected 4 or 8")
             if not hasattr(src_experts, "gate_up_proj") or not hasattr(src_experts, "down_proj"):
                 raise ValueError(f"Unsupported experts module attributes: {list(src_experts._parameters.keys())}")
             gu = src_experts.gate_up_proj.detach()
@@ -57,6 +81,8 @@ def make_int8_qwen4_experts_cls():
             if gu.ndim != 3 or dn.ndim != 3 or gu.shape[0] != dn.shape[0]:
                 raise ValueError(f"Unexpected expert shapes: gate_up={tuple(gu.shape)} down={tuple(dn.shape)}")
             self.num_experts = int(gu.shape[0])
+            self.bits = int(bits)
+            self.group_size = int(group_size)
             # Detect layout dynamically: [E, 2*I, H] vs [E, H, 2*I]
             if gu.shape[1] == 2 * dn.shape[2] and gu.shape[2] == dn.shape[1]:
                 self.layout = "e_out_in"
@@ -71,8 +97,12 @@ def make_int8_qwen4_experts_cls():
 
             self.act_fn = getattr(src_experts, "act_fn", F.silu)
             self.is_transposed_gu = self.layout == "e_in_out"
-            gu_q, gu_s = quantize_rowwise_int8(gu)
-            dn_q, dn_s = quantize_rowwise_int8(dn)
+            if self.bits == 4:
+                gu_q, gu_s = quantize_groupwise_int4(gu, self.group_size)
+                dn_q, dn_s = quantize_groupwise_int4(dn, self.group_size)
+            else:
+                gu_q, gu_s = quantize_rowwise_int8(gu)
+                dn_q, dn_s = quantize_rowwise_int8(dn)
             dev = target_device if target_device is not None else gu.device
             self.register_buffer("gate_up_q", gu_q.to(dev), persistent=True)
             self.register_buffer("gate_up_s", gu_s.to(dev), persistent=True)
@@ -81,21 +111,59 @@ def make_int8_qwen4_experts_cls():
             self.orig_bytes = int(gu.numel() * gu.element_size() + dn.numel() * dn.element_size())
             self.int8_bytes = int(gu_q.numel() + dn_q.numel() + gu_s.numel() * 2 + dn_s.numel() * 2)
 
+        def _dequant_gu(self, idx, dtype):
+            if self.bits == 4:
+                return dequantize_groupwise_int4(self.gate_up_q[idx], self.gate_up_s[idx], dtype, self.group_size)
+            return dequantize_rowwise_int8(self.gate_up_q[idx], self.gate_up_s[idx], dtype)
+
+        def _dequant_dn(self, idx, dtype):
+            if self.bits == 4:
+                return dequantize_groupwise_int4(self.down_q[idx], self.down_s[idx], dtype, self.group_size)
+            return dequantize_rowwise_int8(self.down_q[idx], self.down_s[idx], dtype)
+
         def forward(self, hidden_states, top_k_index, top_k_weights):
             orig_dtype = hidden_states.dtype
             orig_shape = hidden_states.shape
             h2 = hidden_states.reshape(-1, orig_shape[-1])
             tk_idx = top_k_index.reshape(-1, top_k_index.shape[-1])
             tk_wt = top_k_weights.reshape(-1, top_k_weights.shape[-1])
+            n_tok, k_top = int(h2.shape[0]), int(tk_idx.shape[1])
+
+            # Zero-sync vectorized torch.bmm path for decode (no .tolist(), no Python expert loop)
+            if n_tok <= 64:
+                flat_exp = tk_idx.reshape(-1)
+                x_rep = h2.unsqueeze(1).expand(n_tok, k_top, -1).reshape(-1, h2.shape[-1])
+                m_tot = n_tok * k_top
+                chunks = []
+                for s in range(0, m_tot, 64):
+                    e = min(s + 64, m_tot)
+                    idx_c = flat_exp[s:e]
+                    gu_w = self._dequant_gu(idx_c, orig_dtype)
+                    dn_w = self._dequant_dn(idx_c, orig_dtype)
+                    xc = x_rep[s:e]
+                    if self.layout == "e_out_in":
+                        gu_out = torch.bmm(gu_w, xc.unsqueeze(-1)).squeeze(-1)
+                        gate, up = gu_out.chunk(2, dim=-1)
+                        mid = self.act_fn(gate) * up
+                        out_c = torch.bmm(dn_w, mid.unsqueeze(-1)).squeeze(-1)
+                    else:
+                        gu_out = torch.bmm(xc.unsqueeze(1), gu_w).squeeze(1)
+                        gate, up = gu_out.chunk(2, dim=-1)
+                        mid = self.act_fn(gate) * up
+                        out_c = torch.bmm(mid.unsqueeze(1), dn_w).squeeze(1)
+                    chunks.append(out_c)
+                out_all = torch.cat(chunks, dim=0) if len(chunks) > 1 else chunks[0]
+                wt = tk_wt.unsqueeze(-1).to(orig_dtype)
+                return (out_all.view(n_tok, k_top, -1) * wt).sum(dim=1).reshape(orig_shape)
+
+            # Low-VRAM O(N*k) argsort+bincount path for large prefill / 32K long_context
             final_h = torch.zeros_like(h2)
             with torch.no_grad():
                 flat_exp = tk_idx.reshape(-1)
                 flat_wt = tk_wt.reshape(-1)
-                flat_tok = torch.arange(h2.shape[0], device=h2.device).repeat_interleave(tk_idx.shape[1])
+                flat_tok = torch.arange(n_tok, device=h2.device).repeat_interleave(k_top)
                 order = torch.argsort(flat_exp, stable=False)
-                s_exp = flat_exp[order]
-                s_tok = flat_tok[order]
-                s_wt = flat_wt[order]
+                s_exp, s_tok, s_wt = flat_exp[order], flat_tok[order], flat_wt[order]
                 counts = torch.bincount(s_exp, minlength=self.num_experts).tolist()
             offset = 0
             for exp_t, cnt in enumerate(counts):
@@ -105,26 +173,24 @@ def make_int8_qwen4_experts_cls():
                 wt = s_wt[offset : offset + cnt].unsqueeze(-1).to(orig_dtype)
                 offset += cnt
                 cur_state = h2[token_idx]
-                gu_w = dequantize_rowwise_int8(self.gate_up_q[exp_t], self.gate_up_s[exp_t], orig_dtype)
-                dn_w = dequantize_rowwise_int8(self.down_q[exp_t], self.down_s[exp_t], orig_dtype)
+                gu_w = self._dequant_gu(exp_t, orig_dtype)
+                dn_w = self._dequant_dn(exp_t, orig_dtype)
                 if self.layout == "e_out_in":
                     gu_out = F.linear(cur_state, gu_w)
                     gate, up = gu_out.chunk(2, dim=-1)
-                    mid = self.act_fn(gate) * up
-                    out = F.linear(mid, dn_w)
+                    out = F.linear(self.act_fn(gate) * up, dn_w)
                 else:
                     gu_out = cur_state @ gu_w
                     gate, up = gu_out.chunk(2, dim=-1)
-                    mid = self.act_fn(gate) * up
-                    out = mid @ dn_w
+                    out = (self.act_fn(gate) * up) @ dn_w
                 final_h.index_add_(0, token_idx, (out * wt).to(orig_dtype))
             return final_h.reshape(orig_shape)
 
     return Int8Qwen4Experts
 
 
-def convert_qwen4_experts_to_int8(model, device="cuda:0") -> dict[str, Any]:
-    """Replace all 40 Qwen4 mlp.experts modules with GPU-resident Int8Qwen4Experts."""
+def convert_qwen4_experts_to_int8(model, device="cuda:0", bits: int = 8, group_size: int = 32) -> dict[str, Any]:
+    """Replace all 40 Qwen4 mlp.experts modules with GPU-resident INT8 or packed INT4-g64 experts."""
     import torch  # type: ignore[import-not-found]
 
     cls = make_int8_qwen4_experts_cls()
@@ -138,7 +204,7 @@ def convert_qwen4_experts_to_int8(model, device="cuda:0") -> dict[str, Any]:
         if mlp is None or not hasattr(mlp, "experts"):
             continue
         old_exp = mlp.experts
-        new_exp = cls(old_exp, target_device=tgt)
+        new_exp = cls(old_exp, target_device=tgt, bits=bits, group_size=group_size)
         orig_total += new_exp.orig_bytes
         int8_total += new_exp.int8_bytes
         mlp.experts = new_exp
@@ -153,10 +219,13 @@ def convert_qwen4_experts_to_int8(model, device="cuda:0") -> dict[str, Any]:
     gc.collect()
     if tgt.type == "cuda":
         torch.cuda.empty_cache()
+    gib = round(int8_total / (1024**3), 3)
     return {
         "layers_converted": replaced,
+        "bits": int(bits),
         "orig_gib": round(orig_total / (1024**3), 3),
-        "int8_gib": round(int8_total / (1024**3), 3),
+        "int8_gib": gib,
+        "quant_gib": gib,
         "savings_pct": round(100.0 * (1.0 - int8_total / max(1, orig_total)), 2),
     }
 
@@ -408,21 +477,30 @@ def _self_test() -> int:
             return out
 
     cls = make_int8_qwen4_experts_cls()
-    cos_vals, grads_ok = [], True
+    cos_vals, cos4_vals, grads_ok = [], [], True
     for lay in ("e_out_in", "e_in_out"):
-        ref = _RefExp(6, 64, 32, lay)
-        i8 = cls(ref, target_device="cpu")
+        ref = _RefExp(6, 64, 64, lay)
+        i8 = cls(ref, target_device="cpu", bits=8)
+        i4 = cls(ref, target_device="cpu", bits=4, group_size=32)
         x1 = torch.randn(5, 64, requires_grad=True)
         x2 = x1.detach().clone().requires_grad_(True)
+        x4 = x1.detach().clone().requires_grad_(True)
         idx = torch.randint(0, 6, (5, 2))
         wt = torch.softmax(torch.randn(5, 2), dim=-1)
         y1 = ref(x1, idx, wt)
         y2 = i8(x2, idx, wt)
-        cos = F.cosine_similarity(y1.flatten(), y2.flatten(), dim=0).item()
-        cos_vals.append(round(cos, 6))
+        y4 = i4(x4, idx, wt)
+        cos_vals.append(round(F.cosine_similarity(y1.flatten(), y2.flatten(), dim=0).item(), 6))
+        cos4_vals.append(round(F.cosine_similarity(y1.flatten(), y4.flatten(), dim=0).item(), 6))
         y2.pow(2).sum().backward()
-        grads_ok = grads_ok and x2.grad is not None and bool(torch.isfinite(x2.grad).all().item())
-    _chk("Gate 2 int8_experts_parity_grad", min(cos_vals) > 0.999 and grads_ok, f"cos={cos_vals} grad_ok={grads_ok}")
+        y4.pow(2).sum().backward()
+        # Verify prefill (>64 tokens) argsort+bincount path on bits=4
+        xp = torch.randn(80, 64)
+        ip = torch.randint(0, 6, (80, 2))
+        wp = torch.softmax(torch.randn(80, 2), dim=-1)
+        cp = F.cosine_similarity(ref(xp, ip, wp).flatten(), i4(xp, ip, wp).flatten(), dim=0).item()
+        grads_ok = grads_ok and x2.grad is not None and x4.grad is not None and bool(torch.isfinite(x4.grad).all().item()) and cp > 0.975
+    _chk("Gate 2 int8_int4_bmm_parity_grad", min(cos_vals) > 0.999 and min(cos4_vals) > 0.975 and grads_ok, f"cos8={cos_vals} cos4={cos4_vals} grad_ok={grads_ok}")
 
     # Gate 3: Q4_256_FWHT STE exact match vs export_lora_to_feq.py
     wm = torch.randn(8, 256, requires_grad=True)
