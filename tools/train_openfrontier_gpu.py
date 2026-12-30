@@ -41,8 +41,8 @@ ARCH_SPECS = {
         "cls": "MuseGlimmerForConditionalGeneration",
     },
     "qwen4_moe": {
-        "regex": r".*language_model\.layers\.\d+\.(?:(?:self_attn\.(?:q_proj|k_proj|v_proj|o_proj))|(?:linear_attn\.(?:in_proj_qkv|in_proj_z|out_proj))|(?:mlp\.shared_expert\.(?:gate_proj|up_proj|down_proj)))$",
-        "expected_modules": 250,
+        "regex": r".*language_model\.layers\.(?:[0-9]|[12][0-9]|3[0-6])\.(?:(?:self_attn\.(?:q_proj|k_proj|v_proj|o_proj))|(?:linear_attn\.(?:in_proj_qkv|in_proj_z|out_proj))|(?:mlp\.shared_expert\.(?:gate_proj|up_proj|down_proj)))$",
+        "expected_modules": 231,
         "cls": "Qwen4MoeForConditionalGeneration",
     },
 }
@@ -327,6 +327,12 @@ def _load_model_and_peft(args: argparse.Namespace, vram_gb: float):
     if spec and len(matched) != spec["expected_modules"]:
         lin_sample = [n for n, m in model.named_modules() if "layers.0." in n and "proj" in n][:15]
         raise RuntimeError(f"Expected {spec['expected_modules']} LoRA modules for {arch}, got {len(matched)}. Sample: {lin_sample}")
+    for pn, p in model.named_parameters():
+        if p.requires_grad:
+            if p.device.type != "cuda":
+                raise RuntimeError(f"Trainable LoRA param {pn} not on CUDA: {p.device}")
+            if not bool(torch.isfinite(p).all().item()):
+                raise RuntimeError(f"Trainable LoRA param {pn} has non-finite values!")
     model.print_trainable_parameters()
     return tok, model, arch
 
@@ -519,6 +525,8 @@ def _run_anti_loop_dpo(args: argparse.Namespace, model, tok, arch: str) -> None:
     loop_eval_p, ret_eval_p = build_eval_gen_prompts(val_raw, args.cache_dir)
     before_dpo = _eval_dpo_pairs(model, val_ex, args.beta)
     print(f"[EVAL BEFORE DPO] {before_dpo}", flush=True)
+    if not (math.isfinite(before_dpo["mean_margin"]) and abs(before_dpo["mean_margin"]) < 0.05):
+        raise RuntimeError(f"Non-finite or drifted step-0 DPO margin: {before_dpo}")
     before_gen = {} if args.skip_gen_eval else _eval_generate_gate(model, tok, loop_eval_p, ret_eval_p, args.eval_max_new)
     print(f"[EVAL BEFORE GEN] trips={before_gen.get('loop_eval_trips')}/{before_gen.get('loop_eval_n')} ret={before_gen.get('retention_pass')}/{before_gen.get('retention_n')}", flush=True)
     params = [p for p in model.parameters() if p.requires_grad]
@@ -554,6 +562,8 @@ def _run_anti_loop_dpo(args: argparse.Namespace, model, tok, arch: str) -> None:
             dpo_loss = -F.logsigmoid(logits_dpo)
             nll_loss = -c_mean
             loss = (dpo_loss + args.nll_alpha * nll_loss) / args.grad_accum
+            if not math.isfinite(float(loss.item())):
+                raise RuntimeError(f"Non-finite loss at ep={ep+1} idx={idx_i} id={ex['id']}: dpo={float(dpo_loss.item())} nll={float(nll_loss.item())}")
             loss.backward()
             acc_loss += float(loss.item()) * args.grad_accum
             acc_dpo += float(dpo_loss.item())
@@ -651,6 +661,8 @@ def _validate_pipeline(cache_dir: str | None = None) -> int:
     assert qw_re.match("base_model.model.model.language_model.layers.0.linear_attn.in_proj_qkv")
     assert qw_re.match("base_model.model.model.language_model.layers.3.self_attn.o_proj")
     assert qw_re.match("base_model.model.model.language_model.layers.0.mlp.shared_expert.up_proj")
+    assert qw_re.match("base_model.model.model.language_model.layers.36.mlp.shared_expert.up_proj")
+    assert not qw_re.match("base_model.model.model.language_model.layers.37.mlp.shared_expert.up_proj")
     assert not qw_re.match("base_model.model.model.language_model.layers.0.mlp.experts.0.gate_proj")
     grpo = build_on_policy_grpo_prompts(cache_dir, limit=200)
     sft = build_fast_mode_sft(cache_dir)
