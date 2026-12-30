@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
+
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 import sys
 import tempfile
 import time
@@ -102,8 +105,10 @@ def eval_backend_hf_gpu(
     max_new: int = 256,
     allow_cuda: bool = True,
     arch: str = "qwen4_moe",
+    batch_size: int = 16,
+    max_batch_tokens: int = 16384,
 ) -> list[dict[str, Any]]:
-    """Evaluate Base V1 / V2 / V3 directly on GPU using 40/40 INT8-MoE or NF4."""
+    """Evaluate Base V1 / V2 / V3 directly on GPU using length-sorted batched generation."""
     import torch  # type: ignore[import-not-found]
     from tools.train_feq_v3_rlvr import _format_prompt, _load_v3_model, _set_eval_cache
 
@@ -114,27 +119,59 @@ def eval_backend_hf_gpu(
         expert_bits="auto",
     )
     tok, model, _ = _load_v3_model(ns)
+    tok.padding_side = "left"
     model.eval()
     _set_eval_cache(model, True)
     dev = model.get_input_embeddings().weight.device
+    short_jobs, long_jobs = [], []
+    for item in arena_rows:
+        is_long = (item.get("domain") == "long_context") or (len(item.get("prompt", "")) > 12000)
+        plen = 32768 if is_long else 4096
+        fmt = _format_prompt(tok, item["prompt"])
+        tok_len = len(tok(fmt, truncation=True, max_length=plen)["input_ids"])
+        (long_jobs if is_long else short_jobs).append((item, fmt, tok_len))
+    short_jobs.sort(key=lambda x: x[2])
+    batches: list[tuple[list[tuple[Any, str, int]], int]] = []
+    cur: list[tuple[Any, str, int]] = []
+    for entry in short_jobs:
+        cand_max = max(cur[-1][2], entry[2]) if cur else entry[2]
+        if cur and (len(cur) >= max(1, batch_size) or (len(cur) + 1) * cand_max > max_batch_tokens):
+            batches.append((cur, 4096))
+            cur = []
+        cur.append(entry)
+    if cur:
+        batches.append((cur, 4096))
+    for entry in long_jobs:
+        batches.append(([entry], 32768))
+
     out_rows: list[dict[str, Any]] = []
+    tot_tok, tot_dt = 0, 0.0
     try:
         with torch.no_grad():
-            for item in arena_rows:
-                is_long = (item.get("domain") == "long_context") or (len(item.get("prompt", "")) > 12000)
-                plen = 32768 if is_long else 4096
-                enc = tok(_format_prompt(tok, item["prompt"]), return_tensors="pt", truncation=True, max_length=plen).to(dev)
+            for chunk, plen in batches:
+                enc = tok([e[1] for e in chunk], return_tensors="pt", padding=True, truncation=True, max_length=plen).to(dev)
                 in_len = int(enc["input_ids"].shape[1])
                 t0 = time.time()
+                gen_kw = dict(max_new_tokens=max_new, do_sample=False, use_cache=True, pad_token_id=tok.pad_token_id)
                 try:
-                    gen = model.generate(**enc, max_new_tokens=max_new, do_sample=False, use_cache=True, logits_to_keep=1, pad_token_id=tok.pad_token_id)
+                    gen = model.generate(**enc, logits_to_keep=1, **gen_kw)
                 except TypeError:
-                    gen = model.generate(**enc, max_new_tokens=max_new, do_sample=False, use_cache=True, pad_token_id=tok.pad_token_id)
+                    gen = model.generate(**enc, **gen_kw)
                 dt = max(1e-3, time.time() - t0)
-                c_ids = gen[0, in_len:].tolist()
-                txt = tok.decode(c_ids, skip_special_tokens=True)
-                ev = compute_v3_reward(item["prompt"], txt, item["domain"], item.get("gold_ref", ""), allow_cuda=allow_cuda, test_cases=item.get("test_cases"))
-                out_rows.append({"id": item["id"], "domain": item["domain"], "gen_tokens": len(c_ids), "wall_s": round(dt, 3), "tok_s": round(len(c_ids) / dt, 2), **ev})
+                per_dt = dt / max(1, len(chunk))
+                for bi, (item, _fmt, _tl) in enumerate(chunk):
+                    c_ids = gen[bi, in_len:].tolist()
+                    while c_ids and c_ids[-1] == tok.pad_token_id:
+                        c_ids.pop()
+                    txt = tok.decode(c_ids, skip_special_tokens=True)
+                    ev = compute_v3_reward(item["prompt"], txt, item["domain"], item.get("gold_ref", ""), allow_cuda=allow_cuda, test_cases=item.get("test_cases"))
+                    tot_tok += len(c_ids)
+                    out_rows.append({"id": item["id"], "domain": item["domain"], "gen_tokens": len(c_ids), "wall_s": round(per_dt, 3), "tok_s": round(len(c_ids) / per_dt, 2), **ev})
+                tot_dt += dt
+                del gen, enc
+                if plen > 4096:
+                    torch.cuda.empty_cache()
+                print(f"[ARENA {len(out_rows)}/{len(arena_rows)}] batch={len(chunk)} dt={dt:.1f}s agg_tok_s={tot_tok / max(tot_dt, 1e-6):.2f}", flush=True)
     finally:
         _set_eval_cache(model, False)
     return out_rows
@@ -234,6 +271,7 @@ def main() -> int:
     ap.add_argument("--init-adapter-subfolder", default="")
     ap.add_argument("--adapter-dir", default=None)
     ap.add_argument("--max-new", type=int, default=256)
+    ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--out-json", default=None)
     ap.add_argument("--out-md", default=None)
@@ -248,6 +286,7 @@ def main() -> int:
         rows = eval_backend_hf_gpu(
             arena, args.model_id, args.init_adapter_repo, args.init_adapter_subfolder,
             adapter_dir=args.adapter_dir, max_new=args.max_new, arch=args.arch,
+            batch_size=args.batch_size,
         )
         summary = summarize_arena_results(args.label, rows)
         md = render_arena_markdown([summary])

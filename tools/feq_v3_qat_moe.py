@@ -135,8 +135,8 @@ def make_int8_qwen4_experts_cls():
                 x_rep = h2.unsqueeze(1).expand(n_tok, k_top, -1).reshape(-1, h2.shape[-1])
                 m_tot = n_tok * k_top
                 chunks = []
-                for s in range(0, m_tot, 64):
-                    e = min(s + 64, m_tot)
+                for s in range(0, m_tot, 128):
+                    e = min(s + 128, m_tot)
                     idx_c = flat_exp[s:e]
                     gu_w = self._dequant_gu(idx_c, orig_dtype)
                     dn_w = self._dequant_dn(idx_c, orig_dtype)

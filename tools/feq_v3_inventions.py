@@ -119,6 +119,9 @@ def profile_taylor_cca_experts(
 
     dev = next(p.device for p in model.parameters() if p.device.type in ("cuda", "cpu"))
     model.eval()
+    was_gc = bool(getattr(model, "is_gradient_checkpointing", False))
+    if was_gc and hasattr(model, "gradient_checkpointing_disable"):
+        model.gradient_checkpointing_disable()
     base_losses = []
     try:
         for pr in prompts[:8]:
@@ -145,6 +148,10 @@ def profile_taylor_cca_experts(
         for h in hooks:
             h.remove()
         model.zero_grad(set_to_none=True)
+        if was_gc and hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     flat = [(float(taylor[li, ei].item()), li, ei) for li in range(n_layers) for ei in range(n_exp) if float(taylor[li, ei].item()) > 0.0]
     flat.sort(reverse=True)

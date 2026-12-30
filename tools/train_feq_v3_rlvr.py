@@ -571,6 +571,9 @@ def _load_v3_model(args: argparse.Namespace):
     return tok, model, load_info
 
 
+SHORT_GEN_DOMAINS = frozenset({"trinity_grounding", "roadmap_mcq", "omniscience_cal", "low_refusal_aligned"})
+
+
 def generate_batched_rollouts(
     model,
     tok,
@@ -582,7 +585,7 @@ def generate_batched_rollouts(
     top_p: float = 0.95,
     max_prompt_len: int = 4096,
     long_prompt_len: int = 32768,
-    max_batch_tokens: int = 8192,
+    max_batch_tokens: int = 16384,
     round_idx: int = 1,
     seed: int = 2026,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -591,31 +594,38 @@ def generate_batched_rollouts(
 
     dev = model.get_input_embeddings().weight.device
     sys_keep = rsi_system_keep_prob(round_idx)
-    short_jobs, long_jobs = [], []
+    short_buckets: dict[int, list[tuple[Any, ...]]] = {}
+    long_jobs = []
     for p_idx, pr in enumerate(prompts):
         is_long = (pr.get("domain") == "long_context") or (len(pr.get("prompt", "")) > 12000)
         plen_cap = long_prompt_len if is_long else max_prompt_len
+        gen_cap = min(max_new, 640) if pr.get("domain") in SHORT_GEN_DOMAINS else max_new
         for gi in range(group_size):
             rng_s = random.Random(seed + round_idx * 17 + p_idx * 31 + gi)
             fmt = _format_prompt(tok, pr["prompt"], RSI_SYSTEM_PROMPT if rng_s.random() < sys_keep else None)
             tok_len = len(tok(fmt, truncation=True, max_length=plen_cap)["input_ids"])
             entry = (pr, gi, fmt, tok_len)
-            (long_jobs if is_long else short_jobs).append(entry)
+            if is_long:
+                long_jobs.append(entry)
+            else:
+                short_buckets.setdefault(gen_cap, []).append(entry)
 
-    short_jobs.sort(key=lambda x: x[3])
-    batches: list[tuple[list[tuple[Any, ...]], int, bool]] = []
-    cur: list[tuple[Any, ...]] = []
-    for entry in short_jobs:
-        cand_max = max(cur[-1][3], entry[3]) if cur else entry[3]
-        if cur and (len(cur) >= batch_size or (len(cur) + 1) * cand_max > max_batch_tokens):
-            batches.append((cur, max_prompt_len, False))
-            cur = []
-        cur.append(entry)
-    if cur:
-        batches.append((cur, max_prompt_len, False))
+    batches: list[tuple[list[tuple[Any, ...]], int, bool, int]] = []
+    for cap in sorted(short_buckets.keys()):
+        bucket = sorted(short_buckets[cap], key=lambda x: x[3])
+        cur: list[tuple[Any, ...]] = []
+        for entry in bucket:
+            cand_max = max(cur[-1][3], entry[3]) if cur else entry[3]
+            if cur and (len(cur) >= batch_size or (len(cur) + 1) * cand_max > max_batch_tokens):
+                batches.append((cur, max_prompt_len, False, cap))
+                cur = []
+            cur.append(entry)
+        if cur:
+            batches.append((cur, max_prompt_len, False, cap))
     for entry in long_jobs:
-        batches.append(([entry], long_prompt_len, True))
+        batches.append(([entry], long_prompt_len, True, max_new))
 
+    tot_jobs = sum(len(b[0]) for b in batches)
     t0 = time.time()
     total_new = 0
     results: list[dict[str, Any]] = []
@@ -623,27 +633,32 @@ def generate_batched_rollouts(
     _set_eval_cache(model, True)
     try:
         with torch.no_grad():
-            for chunk, plen, is_l in batches:
+            for chunk, plen, is_l, b_cap in batches:
                 txts = [e[2] for e in chunk]
                 enc = tok(txts, return_tensors="pt", padding=True, truncation=True, max_length=plen).to(dev)
                 in_len = int(enc["input_ids"].shape[1])
-                gen_kw = dict(max_new_tokens=max_new, do_sample=True, temperature=temp, top_p=top_p, use_cache=True, pad_token_id=tok.pad_token_id)
+                tb0 = time.time()
+                gen_kw = dict(max_new_tokens=b_cap, do_sample=True, temperature=temp, top_p=top_p, use_cache=True, pad_token_id=tok.pad_token_id)
                 try:
                     gen = model.generate(**enc, logits_to_keep=1, **gen_kw)
                 except TypeError:
                     gen = model.generate(**enc, **gen_kw)
+                b_new = 0
                 for bi, (pr, gi, _fmt, _tl) in enumerate(chunk):
                     p_ids = enc["input_ids"][bi][enc["attention_mask"][bi] == 1].tolist()
                     c_ids = gen[bi, in_len:].tolist()
                     while c_ids and c_ids[-1] == tok.pad_token_id:
                         c_ids.pop()
                     comp_txt = tok.decode(c_ids, skip_special_tokens=True)
-                    total_new += len(c_ids)
+                    b_new += len(c_ids)
                     results.append({
                         "id": pr["id"], "domain": pr["domain"], "prompt": pr["prompt"],
                         "gold_ref": pr.get("gold_ref", ""), "test_cases": pr.get("test_cases"),
                         "group_idx": gi, "prompt_ids": p_ids, "comp_ids": c_ids, "completion": comp_txt,
                     })
+                total_new += b_new
+                b_dt = max(1e-3, time.time() - tb0)
+                print(f"[ROLLOUT r{round_idx} {len(results)}/{tot_jobs}] batch={len(chunk)} cap={b_cap} dt={b_dt:.1f}s tok/s={b_new / b_dt:.2f}", flush=True)
                 del gen, enc
                 if is_l or (dev.type == "cuda" and torch.cuda.memory_allocated(dev) > 55 * 1024**3):
                     torch.cuda.empty_cache()
