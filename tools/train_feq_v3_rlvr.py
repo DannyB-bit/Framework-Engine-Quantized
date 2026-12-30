@@ -629,21 +629,22 @@ def _make_loop_stopper(tok, in_len: int, model=None):
             eos_ids.update(int(x) for x in src if x is not None)
 
     class _FEQLoopStopper(StoppingCriteria):
-        def __call__(self, input_ids, scores, **kwargs) -> bool:
-            cur_len = int(input_ids.shape[1])
+        def __call__(self, input_ids, scores, **kwargs):
+            import torch  # type: ignore[import-not-found]
+
+            bsz, cur_len = int(input_ids.shape[0]), int(input_ids.shape[1])
             step_gen = cur_len - in_len
             if step_gen < 192 or (step_gen % 64) != 0:
-                return False
-            bsz = int(input_ids.shape[0])
-            start = max(in_len, cur_len - 512)
+                return torch.zeros((bsz,), dtype=torch.bool, device=input_ids.device)
+            done = []
             for bi in range(bsz):
-                tail = input_ids[bi, in_len:].tolist()
-                if eos_ids and any(t in eos_ids for t in tail):
+                gen_toks = input_ids[bi, in_len:].tolist()
+                if eos_ids and any(t in eos_ids for t in gen_toks):
+                    done.append(True)
                     continue
-                txt = tok.decode(input_ids[bi, start:].tolist(), skip_special_tokens=True)
-                if not detect_repetition_loop(txt).tripped:
-                    return False
-            return True
+                txt = tok.decode(gen_toks, skip_special_tokens=True)
+                done.append(detect_repetition_loop(txt) is not None)
+            return torch.tensor(done, dtype=torch.bool, device=input_ids.device)
 
     return StoppingCriteriaList([_FEQLoopStopper()])
 
@@ -1172,6 +1173,17 @@ def _validate_pipeline(cache_dir: str | None = None) -> int:
     g_p = mlm_f.emb.weight.grad.detach().clone()
     g_diff = float((g_p - g_f).abs().max().item())
     assert nt_p == 4 and abs(float((lp_p - lp_f2).item())) < 1e-5 and g_diff < 1e-5, (lp_p, lp_f2, g_diff)
+    # Verify per-sequence BoolTensor loop stopper (detect_repetition_loop returns LoopTrip | None)
+    class _MockTok:
+        eos_token_id = 0
+        pad_token_id = 0
+        def decode(self, ids, skip_special_tokens=True):
+            return ("evaluating candidate branch alpha now. " * 4) if (2 in ids) else " ".join(f"tok{i}" for i in ids)
+    sc = _make_loop_stopper(_MockTok(), in_len=2)
+    if sc is not None:
+        batch_ids = torch.tensor([[10, 11, 1] + list(range(10, 201)), [10, 11, 2] + [3] * 191], dtype=torch.long)
+        st_out = sc[0](batch_ids, None)
+        assert tuple(st_out.shape) == (2,) and st_out.dtype == torch.bool and st_out.tolist() == [False, True], st_out
 
     # Gate 6: Decontaminated split loads cleanly (if cache exists)
     if cache_dir and (Path(cache_dir) / "data" / "default" / "train-00000-of-00001.parquet").exists():
