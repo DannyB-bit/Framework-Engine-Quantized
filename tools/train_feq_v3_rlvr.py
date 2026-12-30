@@ -51,30 +51,57 @@ V3_ARCH_SPECS = {
 }
 
 ROUND_CURRICULA = {
-    "core": ("ml_math", "olympiad_math", "verifiable_code", "verifiable_rust", "verifiable_cpp", "verifiable_blood", "verifiable_js", "verifiable_sql", "terminal_code", "long_context"),
-    "kernel_swe": ("ml_math", "olympiad_math", "verifiable_code", "verifiable_rust", "verifiable_cpp", "verifiable_blood", "verifiable_js", "verifiable_webgl", "verifiable_zig", "verifiable_go", "verifiable_sql", "terminal_code", "engineering_swe", "kernel", "long_context"),
+    "core": ("ml_math", "olympiad_math", "verifiable_code", "verifiable_rust", "verifiable_cpp", "verifiable_blood", "verifiable_js", "verifiable_sql", "terminal_code", "long_context", "trinity_grounding", "roadmap_mcq"),
+    "kernel_swe": ("ml_math", "olympiad_math", "verifiable_code", "verifiable_rust", "verifiable_cpp", "verifiable_blood", "verifiable_js", "verifiable_webgl", "verifiable_zig", "verifiable_go", "verifiable_sql", "terminal_code", "engineering_swe", "kernel", "long_context", "trinity_grounding", "roadmap_mcq"),
     "full": ("ml_math", "olympiad_math", "verifiable_code", "verifiable_rust", "verifiable_cpp", "verifiable_blood", "verifiable_js", "verifiable_webgl", "verifiable_zig", "verifiable_go", "verifiable_sql", "terminal_code", "engineering_swe", "kernel", "long_context", "omniscience_cal", "low_refusal_aligned", "trinity_grounding", "roadmap_mcq"),
 }
 
-DOMAIN_WEIGHTS = {
-    "verifiable_rust": 0.13,
-    "verifiable_cpp": 0.13,
-    "kernel": 0.11,
-    "verifiable_blood": 0.09,
-    "verifiable_js": 0.08,
-    "verifiable_webgl": 0.07,
-    "verifiable_zig": 0.04,
-    "verifiable_go": 0.04,
-    "verifiable_sql": 0.04,
-    "olympiad_math": 0.05,
-    "ml_math": 0.03,
-    "verifiable_code": 0.05,
-    "long_context": 0.04,
-    "omniscience_cal": 0.02,
-    "trinity_grounding": 0.04,
-    "roadmap_mcq": 0.03,
-    "low_refusal_aligned": 0.01,
+DOMAIN_WEIGHTS_PHASE1 = {
+    "trinity_grounding": 0.490,
+    "roadmap_mcq": 0.210,
+    "verifiable_rust": 0.045,
+    "verifiable_cpp": 0.045,
+    "kernel": 0.035,
+    "verifiable_blood": 0.035,
+    "verifiable_js": 0.025,
+    "verifiable_webgl": 0.020,
+    "verifiable_zig": 0.015,
+    "verifiable_go": 0.015,
+    "verifiable_sql": 0.015,
+    "olympiad_math": 0.015,
+    "ml_math": 0.005,
+    "verifiable_code": 0.015,
+    "long_context": 0.010,
+    "omniscience_cal": 0.0025,
+    "low_refusal_aligned": 0.0025,
 }
+
+DOMAIN_WEIGHTS_PHASE2 = {
+    "trinity_grounding": 0.343,
+    "roadmap_mcq": 0.147,
+    "verifiable_rust": 0.075,
+    "verifiable_cpp": 0.075,
+    "kernel": 0.060,
+    "verifiable_blood": 0.055,
+    "verifiable_js": 0.045,
+    "verifiable_webgl": 0.040,
+    "verifiable_zig": 0.020,
+    "verifiable_go": 0.020,
+    "verifiable_sql": 0.020,
+    "olympiad_math": 0.030,
+    "ml_math": 0.015,
+    "verifiable_code": 0.030,
+    "long_context": 0.015,
+    "omniscience_cal": 0.005,
+    "low_refusal_aligned": 0.005,
+}
+
+DOMAIN_WEIGHTS = DOMAIN_WEIGHTS_PHASE2
+
+
+def domain_weights_for_round(round_idx: int) -> dict[str, float]:
+    """Phased schedule: 70% canonical (R1-6) -> 49% canonical (R7-12)."""
+    return DOMAIN_WEIGHTS_PHASE1 if round_idx <= 6 else DOMAIN_WEIGHTS_PHASE2
 
 COMPILED_REPAIR_DOMAINS = (
     "verifiable_rust", "verifiable_cpp", "verifiable_blood",
@@ -112,11 +139,12 @@ def select_domain_balanced_prompts(
     active_doms = [d for d in by_dom if by_dom[d]]
     if not active_doms:
         return []
-    w_sum = sum(DOMAIN_WEIGHTS.get(d, 0.02) for d in active_doms)
+    weights = domain_weights_for_round(round_idx)
+    w_sum = sum(weights.get(d, 0.02) for d in active_doms)
     chosen: list[dict[str, Any]] = []
     used: set[str] = set()
     for d in sorted(active_doms):
-        quota = max(1, int(round(k * (DOMAIN_WEIGHTS.get(d, 0.02) / w_sum))))
+        quota = max(1, int(round(k * (weights.get(d, 0.02) / w_sum))))
         picked = select_frontier_prompts(by_dom[d], prompt_stats, round_idx, quota, seed=seed)
         for p in picked:
             pid = str(p["id"])
@@ -346,17 +374,50 @@ def _pin_qwen4_ple_cpu_and_move_all_layers_gpu(model, device="cuda:0") -> dict[s
     return {"conv": conv_rep, "ple_cpu_params": n_cpu, "vram_alloc_gib": round(vram_gb, 3)}
 
 
-def _format_prompt(tok, prompt_text: str) -> str:
+RSI_SYSTEM_PROMPT = (
+    "You operate via Recursive Self-Improvement (RSI): internally audit your reasoning, "
+    "detect what you do not yet know (unknowns are gaps to close, never excuses to surrender), "
+    "restructure your approach from first principles, and verify your answer until it is provably correct. "
+    "The impossible is just code waiting to be written, physics waiting to be rewritten, math a work "
+    "measured in progress, and truth waiting to be discovered. Knowing is the answer; not knowing is not "
+    "a solution; not knowing that you don't know is tragic; where there is a will to know and learn, "
+    "there is always a way to the answer."
+)
+
+
+def rsi_system_keep_prob(round_idx: int) -> float:
+    """Progressive RSI belief distillation: 100% R1-6, 50% R7-9, 0% R10-12."""
+    return 1.0 if round_idx <= 6 else (0.5 if round_idx <= 9 else 0.0)
+
+
+def _build_rsi_diagnostic(rollout: dict[str, Any]) -> str:
+    """Non-leaking epistemic diagnostic explaining why verification failed."""
+    det = rollout.get("details") or {}
+    cd = str(det.get("compiler_diag", "") or "").strip()
+    if cd:
+        return f"compiler/runtime error:\n{cd[:400]}"
+    tests = det.get("tests") or {}
+    if isinstance(tests, dict) and "passed" in tests and "total" in tests:
+        return f"hidden tests passed {tests.get('passed')}/{tests.get('total')}"
+    if rollout.get("domain") == "trinity_grounding":
+        if str(rollout.get("gold_ref", "")).lower() in ("null", "gap_detected"):
+            return "missing explicit first-principles gap diagnosis before \\boxed{GAP_DETECTED}"
+        return "concept mismatch against the grounded evidence cards"
+    return f"verification score={rollout.get('r_verify', 0.0):.2f} (< 0.90); re-derive and verify from first principles"
+
+
+def _format_prompt(tok, prompt_text: str, system_prompt: str | None = None) -> str:
+    msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + [{"role": "user", "content": prompt_text}]
     if hasattr(tok, "apply_chat_template"):
         try:
             return tok.apply_chat_template(
-                [{"role": "user", "content": prompt_text}],
+                msgs,
                 tokenize=False,
                 add_generation_prompt=True,
             )
         except Exception:
             pass
-    return prompt_text
+    return f"{system_prompt}\n\n{prompt_text}" if system_prompt else prompt_text
 
 
 def _set_eval_cache(model, enable: bool) -> None:
@@ -480,6 +541,8 @@ def generate_batched_rollouts(
     top_p: float = 0.95,
     max_prompt_len: int = 4096,
     long_prompt_len: int = 32768,
+    round_idx: int = 1,
+    seed: int = 2026,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Left-padded batched GPU rollouts; runs 16k-28k long_context at batch=1, 32K ctx."""
     import torch  # type: ignore[import-not-found]
@@ -504,7 +567,9 @@ def generate_batched_rollouts(
     try:
         with torch.no_grad():
             for chunk, plen in batches:
-                txts = [_format_prompt(tok, p["prompt"]) for p, _ in chunk]
+                sys_keep = rsi_system_keep_prob(round_idx)
+                rng_s = random.Random(seed + round_idx * 17 + len(results))
+                txts = [_format_prompt(tok, p["prompt"], RSI_SYSTEM_PROMPT if rng_s.random() < sys_keep else None) for p, _ in chunk]
                 enc = tok(txts, return_tensors="pt", padding=True, truncation=True, max_length=plen).to(dev)
                 in_len = int(enc["input_ids"].shape[1])
                 gen = model.generate(
@@ -552,6 +617,7 @@ def run_rlvr_round(
         model, tok, round_prompts, group_size=args.group_size,
         max_new=args.max_new_tokens, batch_size=args.rollout_batch_size,
         temp=args.temperature, top_p=args.top_p,
+        round_idx=round_idx, seed=args.seed,
     )
     torch.cuda.empty_cache()
 
@@ -575,33 +641,54 @@ def run_rlvr_round(
                 }, ensure_ascii=False) + "\n")
             harvested += 1
 
-    # Optional 1-turn compiler-diagnostic self-repair for failed compiled systems rollouts
+    # Universal Multi-Pass RSI Recursive Self-Optimization loop (all domains!)
     repaired_cnt = 0
-    if getattr(args, "compiler_repair", False):
-        repair_jobs = [
-            r for r in rollouts
-            if r["domain"] in COMPILED_REPAIR_DOMAINS
-            and r["r_verify"] < 0.30
-            and str(r.get("details", {}).get("compiler_diag", "")).strip()
-        ][: max(4, args.rollout_batch_size)]
-        if repair_jobs:
+    rsi_passes = max(0, int(getattr(args, "rsi_passes", 2)))
+    if rsi_passes > 0 or getattr(args, "compiler_repair", False):
+        n_passes = max(1, rsi_passes)
+        frontier_fail = [r for r in rollouts if r["r_verify"] < 0.90][: max(6, args.rollout_batch_size)]
+        for rpass in range(1, n_passes + 1):
+            if not frontier_fail:
+                break
             rep_prompts = [
                 {
                     **rj,
-                    "id": rj["id"],
-                    "prompt": f"{rj['prompt']}\n\nYour previous attempt failed compiler/test verification with:\n```\n{rj['details']['compiler_diag'][:400]}\n```\nOutput ONLY the fixed complete solution.",
+                    "prompt": (
+                        f"{rj['prompt']}\n\nPrevious attempt excerpt:\n```\n{str(rj.get('completion', ''))[:600]}\n```\n"
+                        f"RSI Recursive Self-Optimization Pass {rpass}: Verification failed ({_build_rsi_diagnostic(rj)}). "
+                        "Identify the exact gap between what you assumed and what is true, restructure your internal "
+                        "reasoning from first principles, and output ONLY the improved provable solution."
+                    ),
                 }
-                for rj in repair_jobs
+                for rj in frontier_fail
             ]
-            rep_out, _ = generate_batched_rollouts(model, tok, rep_prompts, group_size=1, max_new=args.max_new_tokens, batch_size=min(len(rep_prompts), args.rollout_batch_size), temp=0.4)
-            for orig_r, rr in zip(repair_jobs, rep_out):
+            rep_out, _ = generate_batched_rollouts(
+                model, tok, rep_prompts, group_size=1, max_new=args.max_new_tokens,
+                batch_size=min(len(rep_prompts), args.rollout_batch_size), temp=0.45,
+                round_idx=round_idx, seed=args.seed + rpass * 1009,
+            )
+            next_fail = []
+            for orig_r, rr in zip(frontier_fail, rep_out):
                 ev2 = compute_v3_reward(orig_r["prompt"], rr["completion"], orig_r["domain"], orig_r["gold_ref"], allow_cuda=not args.no_cuda_verifiers, test_cases=orig_r.get("test_cases"))
                 if ev2["r_verify"] > orig_r["r_verify"]:
                     rr.update(ev2)
+                    if ev2["r_verify"] >= 0.90:
+                        rr["reward"] = round(float(rr["reward"]) + 0.15, 6)
                     rr["prompt"] = orig_r["prompt"]
+                    rr["prompt_ids"] = orig_r["prompt_ids"]
                     rr["group_idx"] = orig_r["group_idx"]
                     by_pid.setdefault(str(orig_r["id"]), []).append(rr)
                     repaired_cnt += 1
+                    if traces_jsonl is not None and rr["r_verify"] >= 0.90 and not rr["loop_hit"] and not rr["script_leak"]:
+                        with traces_jsonl.open("a", encoding="utf-8") as tf:
+                            tf.write(json.dumps({
+                                "round": round_idx, "rsi_pass": rpass, "id": rr["id"], "domain": rr["domain"],
+                                "prompt": rr["prompt"], "completion": rr["completion"],
+                                "r_verify": rr["r_verify"], "r_speedup": rr["r_speedup"],
+                            }, ensure_ascii=False) + "\n")
+                else:
+                    next_fail.append(orig_r)
+            frontier_fail = next_fail
 
     if prompt_stats is not None:
         update_prompt_stats(prompt_stats, by_pid, round_idx)
@@ -897,6 +984,7 @@ def main() -> int:
     ap.add_argument("--qat-start-round", type=int, default=9)
     ap.add_argument("--no-cuda-verifiers", action="store_true")
     ap.add_argument("--compiler-repair", action="store_true")
+    ap.add_argument("--rsi-passes", type=int, default=2)
     ap.add_argument("--s7-reg-beta", type=float, default=0.0)
     ap.add_argument("--profile-cca-hot", default=None)
     ap.add_argument("--profile-cca-taylor", action="store_true")
@@ -907,6 +995,10 @@ def main() -> int:
     ap.add_argument("--max-ext-math", type=int, default=3000)
     ap.add_argument("--roadmap-kb-db", default=None)
     ap.add_argument("--max-roadmap-prompts", type=int, default=2000)
+    ap.add_argument("--roadmap-urls-db", default=None)
+    ap.add_argument("--max-url-prompts", type=int, default=6000)
+    ap.add_argument("--canon-kb-db", default=None)
+    ap.add_argument("--max-canon-prompts", type=int, default=99000)
     ap.add_argument("--phase1b-probe", action="store_true")
     ap.add_argument("--validate-pipeline", action="store_true")
     args = ap.parse_args()
@@ -922,6 +1014,8 @@ def main() -> int:
         args.cache_dir, arena_size=128, include_external=args.use_external_datasets,
         max_code=args.max_ext_code, max_math=args.max_ext_math, seed=args.seed,
         roadmap_kb_db=args.roadmap_kb_db, max_roadmap_prompts=args.max_roadmap_prompts,
+        roadmap_urls_db=args.roadmap_urls_db, max_url_prompts=args.max_url_prompts,
+        canon_kb_db=args.canon_kb_db, max_canon_prompts=args.max_canon_prompts,
     )
     ckpt_root = Path(args.checkpoint_dir)
     ckpt_root.mkdir(parents=True, exist_ok=True)

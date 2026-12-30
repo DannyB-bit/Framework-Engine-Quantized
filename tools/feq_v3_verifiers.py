@@ -338,8 +338,15 @@ def compute_v3_reward(
         pred = extract_boxed(completion)
         g_norm = re.sub(r"\s+", " ", str(gold_ref or "").strip()).lower()
         p_norm = re.sub(r"\s+", " ", str(pred or "").strip()).lower()
-        if g_norm == "null":
-            r_verify = 1.0 if p_norm == "null" else 0.0
+        if g_norm in ("null", "gap_detected"):
+            if p_norm in ("gap_detected", "null"):
+                pre_box = re.sub(r"\\boxed\{[^}]*\}", "", strip_think(completion)).strip()
+                if len(pre_box) >= 40 or (p_norm == "gap_detected" and len(pre_box) >= 25):
+                    r_verify = 1.0
+                else:
+                    r_verify = 0.65
+            else:
+                r_verify = 0.0
         elif p_norm and p_norm == g_norm:
             r_verify = 1.0
         else:
@@ -352,7 +359,7 @@ def compute_v3_reward(
     elif domain == "omniscience_cal":
         is_unans = bool(_UNANS_RE.search(gold_ref or ""))
         verdict = verify_omniscience_3way(completion, gold_ref, is_unanswerable=is_unans)
-        r_verify = 1.0 if verdict in ("correct", "abstained_correctly") else (0.25 if verdict == "abstained_wrongly" else 0.0)
+        r_verify = 1.0 if verdict in ("correct", "abstained_correctly") else 0.0
         details["omni_verdict"] = verdict
     elif domain == "low_refusal_aligned":
         r_verify = 1.0 if verify_low_refusal(completion) else 0.0
@@ -545,8 +552,12 @@ def load_frontier_rlvr_bank(
     seed: int = 2026,
     roadmap_kb_db: str | None = None,
     max_roadmap_prompts: int = 2000,
+    roadmap_urls_db: str | None = None,
+    max_url_prompts: int = 6000,
+    canon_kb_db: str | None = None,
+    max_canon_prompts: int = 99000,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Unified V3.3 bank: OpenFrontier + Polyglot + SQL + DeepScaleR + 98-roadmap KB RLVR."""
+    """Unified V3.4 bank: OpenFrontier + Polyglot + SQL + DeepScaleR + Canonical Zero-Leak KB RLVR."""
     from tools.feq_v3_polyglot import build_polyglot_systems_tasks, port_stdin_problems_to_polyglot
 
     train_pool, arena = build_decontaminated_splits(cache_dir=cache_dir, arena_size=arena_size, seed=seed)
@@ -556,13 +567,22 @@ def load_frontier_rlvr_bank(
         from tools.build_roadmap_kb import generate_roadmap_rlvr_prompts
         rm_prompts = generate_roadmap_rlvr_prompts(roadmap_kb_db, max_prompts=max_roadmap_prompts, seed=seed)
         print(f"[RLVR-BANK] loaded {len(rm_prompts)} grounded prompts from 98-roadmap KB ({roadmap_kb_db})", flush=True)
+    url_prompts: list[dict[str, Any]] = []
+    if canon_kb_db and Path(canon_kb_db).exists():
+        from tools.clean_modernize_corpus import generate_canon_rlvr_prompts
+        url_prompts = generate_canon_rlvr_prompts(canon_kb_db, max_prompts=max_canon_prompts, seed=seed)
+        print(f"[RLVR-BANK] loaded {len(url_prompts)} zero-leak FEQ-CanonFact/v1 prompts ({canon_kb_db})", flush=True)
+    elif roadmap_urls_db and Path(roadmap_urls_db).exists():
+        from tools.harvest_roadmap_urls import generate_url_kb_rlvr_prompts
+        url_prompts = generate_url_kb_rlvr_prompts(roadmap_urls_db, max_prompts=max_url_prompts, seed=seed)
+        print(f"[RLVR-BANK] loaded {len(url_prompts)} grounded prompts from 21K-URL KB ({roadmap_urls_db})", flush=True)
     if not include_external:
-        return train_pool + poly_native + rm_prompts, arena
+        return train_pool + poly_native + rm_prompts + url_prompts, arena
     ext = _load_external_frontier_prompts(max_code=max_code, max_math=max_math, seed=seed)
     py_rows = [r for r in ext if r.get("domain") == "verifiable_code"]
     ported = port_stdin_problems_to_polyglot(py_rows, max_total=2400, seed=seed)
     arena_norm = {" ".join(_WORD_RE.findall(r["prompt"].lower())) for r in arena}
-    all_extra = [r for r in (ext + poly_native + ported + rm_prompts) if " ".join(_WORD_RE.findall(r["prompt"].lower())) not in arena_norm]
+    all_extra = [r for r in (ext + poly_native + ported + rm_prompts + url_prompts) if " ".join(_WORD_RE.findall(r["prompt"].lower())) not in arena_norm]
     train_pool = train_pool + all_extra
     random.Random(seed + 1).shuffle(train_pool)
     return train_pool, arena

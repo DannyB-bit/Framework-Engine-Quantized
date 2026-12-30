@@ -73,3 +73,25 @@ Post-RLVR: (a) `cca_hot_v3.csv` top-64 super-outlier expert profiling (`97.5 MiB
   1. Census Law (`in_features % 256 == 0`) & octonionic $S^7$ 8D sub-block norm-variance regularizer (`--s7-reg-beta 1e-4`).
   2. Cognitive-Core-Atlas first-order Taylor necessity CCA profiler + random-control certification (`--profile-cca-taylor` -> `cca_hot_v3.csv` + `cca_hot_v3_cert.json`).
   3. 48-bit associative address sidecar (`CCLookup48BitSidecar`) with bounded Hamming fallback and strict `NULL` abstention.
+
+## V3.4 Release Naming, Zero-Leak `FEQ-CanonFact/v1` Corpus & Multi-Pass RSI Addendum
+
+### Official Release Handles
+1. **Model 1 (FIRST):** `TheAiCollectiveART/Qwen4-35b-a3b-TheAiCollective.art` (`--arch qwen4_moe`, `tools/FEQ_V3_Lab_Colab.ipynb`)
+2. **Model 2 (SECOND):** `TheAiCollectiveART/Muse-Glimmer-1.5-30B-TheAiCollective.art` (`--arch muse_glimmer`, `tools/FEQ_V3_MuseGlimmer_Colab.ipynb`)
+
+### Full 21,646-URL Harvest -> Zero-Leak `FEQ-CanonFact/v1` Knowledge Base
+- **Source Harvester (`tools/harvest_roadmap_urls.py`):** Resumable, zero-CAPTCHA/paywall-bypass harvester covering all `21,646 / 21,646` unique URLs across `98` developer roadmaps (`18,813` OK pages, `16,079` SHA-256 deduplicated docs, `13,104,604` raw words, `28,617` code blocks).
+- **Canonical Stripper & Modernizer (`tools/clean_modernize_corpus.py`):** Preserves all `26,925` engineering concepts while stripping all URLs, `©®™℠` glyphs, copyright/license/logo/badge tags, creator bylines, and publisher/vendor identifiers (`zero_leak_audit.ok == true`, `0` leaks). Compacts prose into AI-native `@TRACK / @CONCEPT / @OUTLINE / @FACTS / @CODE` format (`3.55x` token density reduction: `13.10M -> 3.69M` words, `17,207` cleaned code blocks).
+- **Privacy Invariant:** Personal KB SQLite/JSONL artifacts live strictly in `~/.cache/feq_roadmap_kb/` and private Google Drive (`FEQ_Personal_KB/`), never in public GitHub or public Hugging Face.
+
+### Phased RLVR Weight Schedule & `98,970`-Prompt Bank (`70.7% / 29.3%`)
+- **Inside Canonical Bank (`--max-canon-prompts 99000`, `98,970` emitted):** `35.4%` `@CODE`-block grounding (`canon_code`), `17.7%` `@FACTS` multi-doc grounding (`canon_hit`), `17.6%` 4-option verification (`canon_mcq`), `29.3%` active RSI epistemic gap audit (`canon_gap` -> `\boxed{GAP_DETECTED}`).
+- **Global RLVR Phase Schedule (`domain_weights_for_round`):**
+  - **Rounds 1–6:** `70.0%` canonical knowledge (`trinity_grounding: 0.490`, `roadmap_mcq: 0.210`) / `30.0%` live-compiled Rust, C++, Blood, JS, WebGL, Zig, Go, SQL, CUDA, Python, Math, and 32K BFS.
+  - **Rounds 7–12:** `49.0%` canonical knowledge (`trinity_grounding: 0.343`, `roadmap_mcq: 0.147`) / `51.0%` live-compiled systems, CUDA, Math, 32K BFS & `FEQ-QAT-STE`.
+
+### Universal Multi-Pass RSI Brain-Restructuring Loop
+- **Progressive `RSI_SYSTEM_PROMPT` Distillation:** `100%` (R1–6) -> `50%` (R7–9) -> `0%` (R10–12), baking internal reasoning audit, gap detection, and first-principles derivation directly into model weights.
+- **Multi-Pass Self-Optimization (`--rsi-passes 2`):** Runs across ALL domains with non-leaking epistemic diagnostics; winning breakthroughs re-anchor to the original bare prompt with a `+0.15` bonus and feed `DFlash2-V3` co-distillation traces.
+- **Zero Passive Surrender:** `omniscience_cal` wrong-abstention reward is `0.0`; bare passive `\boxed{NULL}` is capped at `0.65` vs `1.0` for explicit gap diagnosis + `\boxed{GAP_DETECTED}`.
