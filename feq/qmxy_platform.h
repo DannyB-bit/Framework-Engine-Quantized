@@ -1,25 +1,35 @@
 #ifndef QMXY_PLATFORM_H
 #define QMXY_PLATFORM_H
 
-// Unified OS portability header for macOS, Linux, Android (Bionic/Termux/NDK), BSD, and Windows (_WIN32 MSVC/MinGW).
-// Provides: file I/O (thread-safe positional pread), read-only mmap, aligned alloc/free,
-//           monotonic clock, peak RSS, CPU count, and lightweight threads/mutex/condvar.
-#ifndef _WIN32
-  #ifndef _POSIX_C_SOURCE
-    #define _POSIX_C_SOURCE 200809L
-  #endif
-  #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-    #define _DARWIN_C_SOURCE 1
-  #endif
+// Feature test macros MUST be defined before any system headers
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DARWIN_C_SOURCE
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1
+#endif
+#endif
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
 #endif
 
+// Global system headers
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifdef _WIN32
+  // ========== WINDOWS IMPLEMENTATION ==========
   #ifndef WIN32_LEAN_AND_MEAN
     #define WIN32_LEAN_AND_MEAN
   #endif
@@ -40,9 +50,8 @@
   typedef int64_t qmxy_off_t;
 
   static inline qmxy_fd_t qmxy_open_ro(const char *path, int nocache) {
-      // FILE_FLAG_OVERLAPPED enables true concurrent NVMe pread() from multiple I/O threads on one HANDLE.
       DWORD flags = FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED;
-      (void)nocache; // Use qmxy_open_ro_direct() for strictly 4 KiB-aligned expert packs.
+      (void)nocache;
       return CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, flags, NULL);
   }
   static inline qmxy_fd_t qmxy_open_ro_direct(const char *path, int nocache) {
@@ -53,23 +62,6 @@
           if (h != INVALID_HANDLE_VALUE) return h;
       }
       return CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, flags, NULL);
-  }
-  static inline double qmxy_avail_ram_mib(void) {
-      MEMORYSTATUSEX ms;
-      ms.dwLength = sizeof(ms);
-      if (GlobalMemoryStatusEx(&ms)) {
-          unsigned long long avail = (ms.ullAvailPhys < ms.ullAvailPageFile) ? ms.ullAvailPhys : ms.ullAvailPageFile;
-          return (double)avail / 1048576.0;
-      }
-      return 0.0;
-  }
-  static inline void qmxy_pin_thread_core(int logical_core) {
-      if (logical_core >= 0 && logical_core < 64) {
-          SetThreadAffinityMask(GetCurrentThread(), ((DWORD_PTR)1u) << logical_core);
-      }
-  }
-  static inline void qmxy_close_fd(qmxy_fd_t fd) {
-      if (qmxy_fd_valid(fd)) CloseHandle(fd);
   }
   static inline int64_t qmxy_pread_once(qmxy_fd_t fd, uint8_t *dst, size_t n, qmxy_off_t off) {
       OVERLAPPED ov;
@@ -93,81 +85,83 @@
           }
       }
       CloseHandle(ov.hEvent);
-      return ok ? (int64_t)got : -1;
+      return (int64_t)got;
   }
   static inline int64_t qmxy_file_size(qmxy_fd_t fd) {
-      LARGE_INTEGER li;
-      if (!GetFileSizeEx(fd, &li)) return -1;
-      return (int64_t)li.QuadPart;
+      LARGE_INTEGER sz;
+      if (!GetFileSizeEx(fd, &sz)) return -1;
+      return (int64_t)sz.QuadPart;
   }
   static inline uint8_t *qmxy_mmap_ro_file(const char *path, size_t *out_sz, int willneed) {
+      HANDLE fd = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, NULL);
+      if (fd == INVALID_HANDLE_VALUE) return NULL;
+      LARGE_INTEGER sz;
+      if (!GetFileSizeEx(fd, &sz) || sz.QuadPart <= 0) { CloseHandle(fd); return NULL; }
+      *out_sz = (size_t)sz.QuadPart;
+      HANDLE fm = CreateFileMappingA(fd, NULL, PAGE_READONLY, 0, 0, NULL);
+      CloseHandle(fd);
+      if (!fm) return NULL;
+      void *m = MapViewOfFile(fm, FILE_MAP_READ, 0, 0, 0);
+      CloseHandle(fm);
+      if (!m) return NULL;
       (void)willneed;
-      HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-      if (h == INVALID_HANDLE_VALUE) { fprintf(stderr, "open failed: %s (err=%lu)\n", path, GetLastError()); return NULL; }
-      LARGE_INTEGER li;
-      if (!GetFileSizeEx(h, &li) || li.QuadPart <= 0) { CloseHandle(h); return NULL; }
-      *out_sz = (size_t)li.QuadPart;
-      HANDLE fm = CreateFileMappingA(h, NULL, PAGE_READONLY, 0, 0, NULL);
-      CloseHandle(h);
-      if (!fm) { fprintf(stderr, "CreateFileMapping failed: %s (err=%lu)\n", path, GetLastError()); return NULL; }
-      void *view = MapViewOfFile(fm, FILE_MAP_READ, 0, 0, 0);
-      CloseHandle(fm); // View retains its own kernel reference.
-      if (!view) { fprintf(stderr, "MapViewOfFile failed: %s (err=%lu)\n", path, GetLastError()); return NULL; }
-      return (uint8_t *)view;
+      return (uint8_t *)m;
   }
   static inline void qmxy_munmap_ro(void *ptr, size_t sz) {
       (void)sz;
       if (ptr) UnmapViewOfFile(ptr);
   }
   static inline void *qmxy_aligned_alloc(size_t align, size_t sz) {
-      return _aligned_malloc(sz, align);
+      void *p = _aligned_malloc(sz, align);
+      return p;
   }
-  static inline void qmxy_aligned_free(void *ptr) {
-      if (ptr) _aligned_free(ptr);
-  }
+  static inline void qmxy_aligned_free(void *ptr) { _aligned_free(ptr); }
   static inline double qmxy_now_s(void) {
-      static LARGE_INTEGER freq = {0};
-      if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
-      LARGE_INTEGER c;
-      QueryPerformanceCounter(&c);
-      return (double)c.QuadPart / (double)freq.QuadPart;
+      LARGE_INTEGER freq, cnt;
+      QueryPerformanceFrequency(&freq);
+      QueryPerformanceCounter(&cnt);
+      return (double)cnt.QuadPart / (double)freq.QuadPart;
   }
   static inline double qmxy_maxrss_mib(void) {
       PROCESS_MEMORY_COUNTERS pmc;
-      if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
-          return (double)pmc.PeakWorkingSetSize / 1048576.0;
-      return 0.0;
+      if (!GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) return 0.0;
+      return (double)pmc.WorkingSetSize / 1048576.0;
   }
   static inline int qmxy_nproc(void) {
       SYSTEM_INFO si;
       GetSystemInfo(&si);
-      return (si.dwNumberOfProcessors > 0) ? (int)si.dwNumberOfProcessors : 2;
+      return (int)si.dwNumberOfProcessors;
   }
   static inline int qmxy_access_ro(const char *path) {
-      return _access(path, 4);
+      DWORD attr = GetFileAttributesA(path);
+      return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) ? 0 : -1;
+  }
+  static inline qmxy_fd_t qmxy_open_ro_direct(const char *path, int nocache) {
+      return qmxy_open_ro(path, nocache);
+  }
+  static inline double qmxy_avail_ram_mib(void) {
+      MEMORYSTATUSEX msx;
+      msx.dwLength = sizeof(msx);
+      if (!GlobalMemoryStatusEx(&msx)) return 0.0;
+      return (double)msx.ullAvailPhys / 1048576.0;
+  }
+  static inline void qmxy_pin_thread_core(int logical_core) {
+      if (logical_core >= 0) {
+          DWORD_PTR mask = (DWORD_PTR)1 << logical_core;
+          SetThreadAffinityMask(GetCurrentThread(), mask);
+      }
   }
 
-  // Native Win32 threading (zero external pthread dependency on MSVC or MinGW!)
-  typedef struct { HANDLE h; void *(*fn)(void *); void *arg; } qmxy_thread_t;
+  typedef HANDLE qmxy_thread_t;
   typedef CRITICAL_SECTION qmxy_mutex_t;
   typedef CONDITION_VARIABLE qmxy_cond_t;
   #define QMXY_MUTEX_INITIALIZER {0}
-  static inline DWORD WINAPI qmxy_win_tramp(LPVOID p) {
-      qmxy_thread_t *t = (qmxy_thread_t *)p;
-      t->fn(t->arg);
-      return 0;
-  }
   static inline int qmxy_thread_create(qmxy_thread_t *t, void *(*fn)(void *), void *arg) {
-      t->fn = fn; t->arg = arg;
-      t->h = CreateThread(NULL, 0, qmxy_win_tramp, t, 0, NULL);
-      return t->h ? 0 : -1;
+      *t = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)fn, arg, 0, NULL);
+      return *t ? 0 : -1;
   }
-  static inline void qmxy_thread_detach(qmxy_thread_t *t) {
-      if (t->h) { CloseHandle(t->h); t->h = NULL; }
-  }
-  static inline void qmxy_thread_join(qmxy_thread_t *t) {
-      if (t->h) { WaitForSingleObject(t->h, INFINITE); CloseHandle(t->h); t->h = NULL; }
-  }
+  static inline void qmxy_thread_detach(qmxy_thread_t *t) { CloseHandle(*t); }
+  static inline void qmxy_thread_join(qmxy_thread_t *t) { WaitForSingleObject(*t, INFINITE); CloseHandle(*t); }
   static inline void qmxy_mutex_init_safe(qmxy_mutex_t *m) { InitializeCriticalSection(m); }
   static inline void qmxy_mutex_destroy_safe(qmxy_mutex_t *m) { DeleteCriticalSection(m); }
   static inline void qmxy_mutex_lock(qmxy_mutex_t *m) { EnterCriticalSection(m); }
@@ -179,6 +173,7 @@
   #define QMXY_ALIGN(n) __declspec(align(n))
 
 #else
+  // ========== UNIX IMPLEMENTATION (Linux, macOS, BSD, Android) ==========
   #include <errno.h>
   #include <fcntl.h>
   #include <pthread.h>
@@ -186,11 +181,14 @@
   #include <sys/resource.h>
   #include <sys/stat.h>
   #include <time.h>
-  #include <unistd.h>
+  // unistd.h already included globally with feature test macros
+
   #ifdef __APPLE__
     #include <mach/mach.h>
-  #elif defined(__linux__)
-    #include <sched.h>
+  #endif
+  #if !defined(_WIN32)
+    #elif defined(__linux__)
+      #include <sched.h>
   #endif
   #define qmxy_strdup strdup
 
@@ -332,6 +330,7 @@
   static inline void qmxy_cond_wait(qmxy_cond_t *c, qmxy_mutex_t *m) { pthread_cond_wait(c, m); }
   static inline void qmxy_cond_broadcast(qmxy_cond_t *c) { pthread_cond_broadcast(c); }
   #define QMXY_ALIGN(n) __attribute__((aligned(n)))
-#endif
 
-#endif
+#endif // _WIN32
+
+#endif // QMXY_PLATFORM_H

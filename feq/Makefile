@@ -3,7 +3,7 @@ UNAME_S := $(shell uname -s 2>/dev/null || echo Windows_NT)
 ARCH ?= $(shell uname -m 2>/dev/null || echo x86_64)
 
 # Auto-detect ISA & GPU backends (override via ARCH=arm64, SCALAR=1, USE_METAL=0, USE_CUDA=1, USE_ROCM=1).
-CFLAGS ?= -O3 -std=c11 -Wall -Wextra -Wno-unused-parameter
+CFLAGS ?= -O3 -std=c11 -Wall -Wextra -Wno-unused-parameter -D_GNU_SOURCE -D_XOPEN_SOURCE=700 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64
 LDFLAGS ?= -lm
 
 ifneq (,$(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring Windows_NT,$(UNAME_S)))
