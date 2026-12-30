@@ -5,11 +5,17 @@
 // Provides: file I/O (thread-safe positional pread), read-only mmap, aligned alloc/free,
 //           monotonic clock, peak RSS, CPU count, and lightweight threads/mutex/condvar.
 #ifndef _WIN32
+  #if defined(__linux__) && !defined(_GNU_SOURCE)
+    #define _GNU_SOURCE
+  #endif
   #ifndef _POSIX_C_SOURCE
     #define _POSIX_C_SOURCE 200809L
   #endif
   #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
     #define _DARWIN_C_SOURCE 1
+  #endif
+  #ifndef _FILE_OFFSET_BITS
+    #define _FILE_OFFSET_BITS 64
   #endif
 #endif
 

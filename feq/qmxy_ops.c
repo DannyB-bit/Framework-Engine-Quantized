@@ -1,6 +1,6 @@
+#include "qmxy_platform.h"
 #include "qmxy_ops.h"
 #include "qmxy_f16_compat.h"
-#include "qmxy_platform.h"
 
 #if defined(__AVX2__) && !defined(QMXY_FORCE_SCALAR)
 #include <immintrin.h>
@@ -537,7 +537,7 @@ static void dn_head_slice_fn(int tid, int nt, void *vctx) {
             float inv = 1.0f / nsc;
             for (size_t i = 0; i < 16384; i++) {
                 int qi = (int)lrintf(buf[i] * inv);
-                if (qi < -32767) qi = -32767; if (qi > 32767) qi = 32767;
+                if (qi < -32767) qi = -32767; else if (qi > 32767) qi = 32767;
                 sd[i] = (int16_t)qi;
             }
 #endif

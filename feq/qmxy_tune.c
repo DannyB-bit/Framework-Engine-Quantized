@@ -4,10 +4,10 @@
 //   1. Compute thread pool scaling on 4096x2048 Q4_256 matvec (T = 1, 2, 4, ... <= min(logical, 32))
 //   2. NVMe pread() queue depth sweep (QD = 2, 4, 8, 12, 16) on real layer_00.vq4
 //   3. Active GPU backend (Metal / CUDA / HIP) parity + CPU-vs-GPU race
+#include "qmxy_platform.h"
 #include "qmxy_kernels.h"
 #include "qmxy_gpu.h"
 #include "qmxy_f16_compat.h"
-#include "qmxy_platform.h"
 
 #include <math.h>
 #include <stdatomic.h>

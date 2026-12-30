@@ -1,9 +1,10 @@
 #ifndef QMXY_KERNELS_H
 #define QMXY_KERNELS_H
 
+#include "qmxy_platform.h"
+
 #include <stddef.h>
 #include <stdint.h>
-#include "qmxy_platform.h"
 
 #ifdef __cplusplus
 extern "C" {

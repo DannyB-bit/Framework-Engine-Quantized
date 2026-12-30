@@ -11,6 +11,10 @@ option(QMXY_USE_ROCM "Enable AMD ROCm/HIP GPU backend" OFF)
 
 find_package(Threads REQUIRED)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_compile_definitions(_GNU_SOURCE _FILE_OFFSET_BITS=64)
+endif()
+
 set(CORE_SRCS
     qmxy_kernels.c
     qmxy_ops.c

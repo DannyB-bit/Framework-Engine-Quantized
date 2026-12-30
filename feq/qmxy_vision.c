@@ -1,6 +1,6 @@
+#include "qmxy_platform.h"
 #include "qmxy_vision.h"
 #include "qmxy_kernels.h"
-#include "qmxy_platform.h"
 
 #if defined(__AVX2__) && !defined(QMXY_FORCE_SCALAR)
 #include <immintrin.h>
@@ -124,7 +124,7 @@ static inline void quant_rows_i8(const float *X, int N, int C, int8_t *Xq, float
         Xsc[n] = sc;
         for (int i = 0; i < C; i++) {
             int q = (int)lrintf(xr[i] * inv);
-            if (q < -127) q = -127; if (q > 127) q = 127;
+            if (q < -127) q = -127; else if (q > 127) q = 127;
             qr[i] = (int8_t)q;
         }
     }

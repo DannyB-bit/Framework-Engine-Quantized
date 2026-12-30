@@ -338,7 +338,7 @@ static void q4_256_batch_rows_p(const uint8_t *W, size_t r0, size_t r1, size_t c
 void qmxy_q4_256_matvec_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K,
                                  const int8_t *const *xq_k, const float *xsc_t8, const int32_t *xsum_t8,
                                  float *const *y_k) {
-    if (K < 1) return; if (K > 8) K = 8;
+    if (K < 1) return; else if (K > 8) K = 8;
     q4_256_batch_rows_p(W, 0, out_rows, cols, K, xq_k, xsc_t8, xsum_t8, y_k);
 }
 
@@ -362,7 +362,7 @@ static void p_q4_256_b_slice(int tid, int nt, void *v) {
 void qmxy_q4_256_matvec_batch_mt(const uint8_t *W, size_t out_rows, size_t cols, int K,
                                  const int8_t *const *xq_k, const float *xsc_t8, const int32_t *xsum_t8,
                                  float *const *y_k, int num_threads) {
-    if (K < 1) return; if (K > 8) K = 8;
+    if (K < 1) return; else if (K > 8) K = 8;
     p_b256_t c = { W, out_rows, cols, K, xq_k, xsc_t8, xsum_t8, y_k };
     qmxy_parallel_run((out_rows < 64) ? 1 : num_threads, p_q4_256_b_slice, &c);
 }
@@ -439,7 +439,7 @@ static void p_q4_256_gb_slice(int tid, int nt, void *v) {
 void qmxy_q4_256_matvec_group_batch_mt(const qmxy_q4_proj_t *projs, int n_projs, size_t cols, int K,
                                        const int8_t *const *xq_k, const float *xsc_t8, const int32_t *xsum_t8,
                                        float *const *y_all_k, int num_threads) {
-    if (K < 1) return; if (K > 8) K = 8;
+    if (K < 1) return; else if (K > 8) K = 8;
     size_t tot = 0; for (int i = 0; i < n_projs; i++) tot += projs[i].out_rows;
     p_grp_t g = { projs, n_projs, K, cols, tot, NULL, NULL, NULL, xq_k, xsc_t8, xsum_t8, y_all_k };
     qmxy_parallel_run((tot < 64) ? 1 : num_threads, p_q4_256_gb_slice, &g);
@@ -465,7 +465,7 @@ void qmxy_vq4_init_u32_lut_bits(const float (*lut)[4], int bits) {
         float sgn = (i & 0x80) ? -1.0f : 1.0f;
         for (int j = 0; j < 4; j++) {
             int q = (int)lrintf((sgn * lut[base][j]) * inv) + bias;
-            if (q < 0) q = 0; if (q > hi) q = hi;
+            if (q < 0) q = 0; else if (q > hi) q = hi;
             g_vq4_u8[i][j] = (uint8_t)q;
         }
     }
@@ -475,7 +475,7 @@ void qmxy_vq4_init_u32_lut(const float (*lut)[4]) { qmxy_vq4_init_u32_lut_bits(l
 void qmxy_vq4_u32_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K,
                            const int8_t *const *xq_k, const float *xsc_t8, const int32_t *xsum_t8,
                            float *const *y_k) {
-    if (K < 1) return; if (K > 8) K = 8;
+    if (K < 1) return; else if (K > 8) K = 8;
     const int bias = 1 << (g_vq4_u32_bits - 1);
     const size_t n_blk = cols / 256, rb = n_blk * QMXY_VQ4_BYTES;
     const float lsc = g_vq4_u32_sc;
@@ -521,8 +521,8 @@ void qmxy_nvq2f68_init(const float (*cb)[16][2]) {
         for (int k = 0; k < 16; k++) {
             int q0 = (int)lrintf(cb[c][k][0] * inv) + 32;
             int q1 = (int)lrintf(cb[c][k][1] * inv) + 32;
-            if (q0 < 0) q0 = 0; if (q0 > 63) q0 = 63;
-            if (q1 < 0) q1 = 0; if (q1 > 63) q1 = 63;
+            if (q0 < 0) q0 = 0; else if (q0 > 63) q0 = 63;
+            if (q1 < 0) q1 = 0; else if (q1 > 63) q1 = 63;
             gp_nvq2f68_w0[c][k] = (uint8_t)q0;
             gp_nvq2f68_w1[c][k] = (uint8_t)q1;
         }
@@ -531,7 +531,7 @@ void qmxy_nvq2f68_init(const float (*cb)[16][2]) {
 void qmxy_nvq2f68_batch_1t(const uint8_t *W, size_t out_rows, size_t cols, int K,
                            const int8_t *const *xq_k, const float *xsc_t8, const int32_t *xsum_t8,
                            float *const *y_k) {
-    if (K < 1) return; if (K > 8) K = 8;
+    if (K < 1) return; else if (K > 8) K = 8;
     const size_t n_blk = cols / 256, rb = n_blk * QMXY_NVQ2F68_BYTES;
     const float lsc = gp_nvq2f68_sc;
 #ifdef QMXY_USE_NEON
@@ -674,7 +674,7 @@ void qmxy_f16_matvec_mt(const uint16_t *W, size_t out_rows, size_t cols,
 }
 void qmxy_f16_matvec_batch_mt(const uint16_t *W, size_t out_rows, size_t cols, int K,
                               const float *const *x_k, float *const *y_k, int num_threads) {
-    if (K < 1) return; if (K > 8) K = 8;
+    if (K < 1) return; else if (K > 8) K = 8;
 #ifdef QMXY_ACCEL_F16
     if (K >= 2 && out_rows * cols <= 2048u * 2048u) {
         float *wf = (float *)malloc(out_rows * cols * sizeof(float));

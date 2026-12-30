@@ -15,6 +15,10 @@ else
   LDFLAGS += -pthread
 endif
 
+ifeq ($(UNAME_S),Linux)
+  CFLAGS += -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64
+endif
+
 ifeq ($(SCALAR),1)
   CFLAGS += -DQMXY_FORCE_SCALAR
 else ifneq (,$(filter x86_64 amd64,$(ARCH)))
