@@ -227,54 +227,45 @@ def _move_tensors(obj, device):
 
 
 def _pin_qwen4_ple_to_cpu(model) -> None:
-    """Keep Qwen4's 38.15 GiB Layer-1 PLE/ngram table strictly on CPU RAM (never GPU VRAM)."""
+    """Keep ONLY the 38.15 GiB ngram_embedding lookup table on CPU; keep tiny PLE conv/projs on GPU 0."""
     import torch  # type: ignore[import-not-found]
     from accelerate.hooks import remove_hook_from_module  # type: ignore[import-not-found]
 
     try:
         ple = model.model.language_model.layers[1].ple
+        ngram_emb = ple.ple_embedding.ngram_embedding
     except Exception:
         return
     cpu = torch.device("cpu")
+    gpu = torch.device("cuda:0")
+    ngram_set = {ngram_emb, *ngram_emb.modules()}
+    # Materialize & detach hooks bottom-up: ngram_embedding -> CPU, tiny PLE ops -> GPU 0
     for m in [ple, *ple.modules()]:
         hook = getattr(m, "_hf_hook", None)
+        tgt = cpu if m in ngram_set else gpu
         if hook is not None:
             if hasattr(hook, "execution_device"):
-                hook.execution_device = cpu
+                hook.execution_device = tgt
             if getattr(hook, "offload", False):
                 hook.pre_forward(m)
             remove_hook_from_module(m)
         for p_name, p in list(m._parameters.items()):
-            if p is not None and p.device.type != "cpu" and p.device.type != "meta":
-                m._parameters[p_name] = torch.nn.Parameter(p.data.to(cpu), requires_grad=False)
+            if p is not None and p.device.type != "meta" and p.device != tgt:
+                m._parameters[p_name] = torch.nn.Parameter(p.data.to(tgt), requires_grad=False)
         for b_name, b in list(m._buffers.items()):
-            if b is not None and b.device.type != "cpu" and b.device.type != "meta":
-                m._buffers[b_name] = b.to(cpu)
-    bad = [n for n, p in ple.named_parameters() if p.device.type != "cpu"]
+            if b is not None and b.device.type != "meta" and b.device != tgt:
+                m._buffers[b_name] = b.to(tgt)
+    bad = [n for n, p in ngram_emb.named_parameters() if p.device.type != "cpu"]
     if bad:
-        raise RuntimeError(f"PLE params not pinned on CPU: {bad[:5]}")
-    orig_fwd = ple.forward
-    def _first_cuda_dev(obj):
-        if isinstance(obj, torch.Tensor) and obj.is_cuda:
-            return obj.device
-        if isinstance(obj, (tuple, list)):
-            for x in obj:
-                d = _first_cuda_dev(x)
-                if d is not None:
-                    return d
-        if isinstance(obj, dict):
-            for x in obj.values():
-                d = _first_cuda_dev(x)
-                if d is not None:
-                    return d
-        return None
-    def _cpu_ple_forward(*args, **kwargs):
-        orig_dev = _first_cuda_dev(args) or _first_cuda_dev(kwargs) or torch.device("cuda:0")
-        out = orig_fwd(*_move_tensors(args, cpu), **_move_tensors(kwargs, cpu))
+        raise RuntimeError(f"ngram_embedding params not pinned on CPU: {bad[:5]}")
+    orig_fwd = ngram_emb.forward
+    def _cpu_ngram_forward(input_ids, *args, **kwargs):
+        orig_dev = input_ids.device if isinstance(input_ids, torch.Tensor) else gpu
+        out = orig_fwd(input_ids.to(cpu), *_move_tensors(args, cpu), **_move_tensors(kwargs, cpu))
         return _move_tensors(out, orig_dev)
-    ple.forward = _cpu_ple_forward
-    n_params = sum(p.numel() for p in ple.parameters())
-    print(f"[PLE] pinned layers.1.ple strictly on CPU (params={n_params:,}, 0 B VRAM)", flush=True)
+    ngram_emb.forward = _cpu_ngram_forward
+    n_cpu = sum(p.numel() for p in ngram_emb.parameters())
+    print(f"[PLE] pinned ngram_embedding strictly on CPU ({n_cpu:,} params, 0 B VRAM); PLE conv/projs on GPU 0", flush=True)
 
 
 def _load_model_and_peft(args: argparse.Namespace, vram_gb: float):
