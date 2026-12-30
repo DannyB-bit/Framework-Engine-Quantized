@@ -13,12 +13,16 @@ import argparse
 import gc
 import json
 import math
+import os
 import random
 import re
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+# Disable HF Hub kernels-community/fla autotuner (overflows A100 164KB SMEM on backward).
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 
 FEQ_ROOT = Path(__file__).resolve().parents[1]
 if str(FEQ_ROOT) not in sys.path:
