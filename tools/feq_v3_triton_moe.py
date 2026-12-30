@@ -188,7 +188,11 @@ def enable_qwen4_fast_decode(model) -> dict[str, Any]:
     layers = _find_qwen4_layers(model)
     cache: dict[int, Any] = {}
     targets = (("recurrent_gated_delta_rule", True), ("causal_conv1d_update", False))
-    glob_targets = (("torch_recurrent_gated_delta_rule", True), ("torch_causal_conv1d_update", False))
+    glob_targets = (
+        ("torch_recurrent_gated_delta_rule", True),
+        ("torch_causal_conv1d_update", False),
+        ("causal_conv1d_update", False),
+    )
     seen_mods: set[int] = set()
     for lyr in layers:
         la = getattr(lyr, "linear_attn", None)

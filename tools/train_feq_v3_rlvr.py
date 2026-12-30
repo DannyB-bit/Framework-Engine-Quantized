@@ -666,6 +666,42 @@ def _make_loop_stopper(tok, in_len: int, model=None, max_new: int = 0, tag: str 
 SHORT_GEN_DOMAINS = frozenset({"trinity_grounding", "roadmap_mcq", "omniscience_cal", "low_refusal_aligned"})
 
 
+def _stage_caps(total_cap: int) -> list[int]:
+    """Split long generation caps into progressive active-row compaction stages."""
+    t = max(1, int(total_cap))
+    if t <= 1536:
+        return [t]
+    if t <= 2560:
+        return [1024, t - 1024]
+    return [1536, 1536, t - 3072]
+
+
+def _collect_eos_ids(tok, model=None) -> set[int]:
+    eos_ids: set[int] = set()
+    for src in (getattr(tok, "eos_token_id", None), getattr(getattr(model, "generation_config", None), "eos_token_id", None)):
+        if isinstance(src, int):
+            eos_ids.add(src)
+        elif isinstance(src, (list, tuple, set)):
+            eos_ids.update(int(x) for x in src if x is not None)
+    return eos_ids
+
+
+def _left_pad_id_batch(id_lists: list[list[int]], pad_id: int, dev):
+    """Build exact left-padded (input_ids, attention_mask) tensors directly from token IDs."""
+    import torch  # type: ignore[import-not-found]
+
+    max_l = max(len(x) for x in id_lists)
+    bsz = len(id_lists)
+    inp = torch.full((bsz, max_l), int(pad_id), dtype=torch.long, device=dev)
+    msk = torch.zeros((bsz, max_l), dtype=torch.long, device=dev)
+    for bi, seq in enumerate(id_lists):
+        ln = len(seq)
+        if ln > 0:
+            inp[bi, max_l - ln :] = torch.tensor(seq, dtype=torch.long, device=dev)
+            msk[bi, max_l - ln :] = 1
+    return {"input_ids": inp, "attention_mask": msk}
+
+
 def generate_batched_rollouts(
     model,
     tok,
@@ -682,13 +718,15 @@ def generate_batched_rollouts(
     round_idx: int = 1,
     seed: int = 2026,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Length-sorted dynamic token-budget GPU rollouts with logits_to_keep=1."""
+    """3-stage active-row compacted GPU rollouts with zero dead-pad waste & zero BPE drift."""
     import torch  # type: ignore[import-not-found]
 
     dev = model.get_input_embeddings().weight.device
+    pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0))
+    eos_ids = _collect_eos_ids(tok, model)
     sys_keep = rsi_system_keep_prob(round_idx)
-    short_buckets: dict[int, list[tuple[Any, ...]]] = {}
-    long_jobs = []
+    short_buckets: dict[int, list[dict[str, Any]]] = {}
+    long_jobs: list[dict[str, Any]] = []
     for p_idx, pr in enumerate(prompts):
         is_long = (pr.get("domain") == "long_context") or (len(pr.get("prompt", "")) > 12000)
         plen_cap = long_prompt_len if is_long else max_prompt_len
@@ -696,71 +734,93 @@ def generate_batched_rollouts(
         for gi in range(group_size):
             rng_s = random.Random(seed + round_idx * 17 + p_idx * 31 + gi)
             fmt = _format_prompt(tok, pr["prompt"], RSI_SYSTEM_PROMPT if rng_s.random() < sys_keep else None)
-            tok_len = len(tok(fmt, truncation=True, max_length=plen_cap)["input_ids"])
-            entry = (pr, gi, fmt, tok_len)
+            p_ids = tok(fmt, truncation=True, max_length=plen_cap)["input_ids"]
+            job = {"pr": pr, "gi": gi, "prompt_ids": list(p_ids), "comp_ids": [], "cap": gen_cap, "is_long": is_long, "done": False}
             if is_long:
-                long_jobs.append(entry)
+                long_jobs.append(job)
             else:
-                short_buckets.setdefault(gen_cap, []).append(entry)
+                short_buckets.setdefault(gen_cap, []).append(job)
 
-    batches: list[tuple[list[tuple[Any, ...]], int, bool, int]] = []
-    for cap in sorted(short_buckets.keys()):
-        bucket = sorted(short_buckets[cap], key=lambda x: x[3])
-        cur: list[tuple[Any, ...]] = []
-        for entry in bucket:
-            cand_max = max(cur[-1][3], entry[3]) if cur else entry[3]
-            if cur and (len(cur) >= batch_size or (len(cur) + 1) * cand_max > max_batch_tokens or (len(cur) + 1) * (cand_max + cap) > max_kv_tokens):
-                batches.append((cur, max_prompt_len, False, cap))
-                cur = []
-            cur.append(entry)
-        if cur:
-            batches.append((cur, max_prompt_len, False, cap))
-    for entry in long_jobs:
-        batches.append(([entry], long_prompt_len, True, max_new))
-
-    tot_jobs = sum(len(b[0]) for b in batches)
+    all_jobs = [j for b in short_buckets.values() for j in b] + long_jobs
+    tot_jobs = len(all_jobs)
     t0 = time.time()
     total_new = 0
-    results: list[dict[str, Any]] = []
     model.eval()
     _set_eval_cache(model, True)
     try:
         with torch.no_grad():
-            for chunk, plen, is_l, b_cap in batches:
-                txts = [e[2] for e in chunk]
-                enc = tok(txts, return_tensors="pt", padding=True, truncation=True, max_length=plen).to(dev)
-                in_len = int(enc["input_ids"].shape[1])
-                tb0 = time.time()
-                gen_kw = dict(max_new_tokens=b_cap, do_sample=True, temperature=temp, top_p=top_p, use_cache=True, pad_token_id=tok.pad_token_id)
-                if b_cap >= 512:
-                    sc = _make_loop_stopper(tok, in_len, model, max_new=b_cap, tag=f"R{round_idx}")
-                    if sc is not None:
-                        gen_kw["stopping_criteria"] = sc
-                try:
-                    gen = model.generate(**enc, logits_to_keep=1, **gen_kw)
-                except TypeError:
-                    gen = model.generate(**enc, **gen_kw)
-                b_new = 0
-                for bi, (pr, gi, _fmt, _tl) in enumerate(chunk):
-                    p_ids = enc["input_ids"][bi][enc["attention_mask"][bi] == 1].tolist()
-                    c_ids = gen[bi, in_len:].tolist()
-                    while c_ids and c_ids[-1] == tok.pad_token_id:
-                        c_ids.pop()
-                    comp_txt = tok.decode(c_ids, skip_special_tokens=True)
-                    b_new += len(c_ids)
-                    results.append({
-                        "id": pr["id"], "domain": pr["domain"], "prompt": pr["prompt"],
-                        "gold_ref": pr.get("gold_ref", ""), "test_cases": pr.get("test_cases"),
-                        "group_idx": gi, "prompt_ids": p_ids, "comp_ids": c_ids, "completion": comp_txt,
-                    })
-                total_new += b_new
-                b_dt = max(1e-3, time.time() - tb0)
-                print(f"[ROLLOUT r{round_idx} {len(results)}/{tot_jobs}] batch={len(chunk)} cap={b_cap} dt={b_dt:.1f}s tok/s={b_new / b_dt:.2f}", flush=True)
-                del gen, enc
-                if is_l or (dev.type == "cuda" and torch.cuda.memory_allocated(dev) > 55 * 1024**3):
-                    torch.cuda.empty_cache()
+            def _run_stage(active_jobs: list[dict[str, Any]], st_cap: int, is_long_pass: bool, si: int, n_st: int) -> None:
+                nonlocal total_new
+                active_jobs.sort(key=lambda j: len(j["prompt_ids"]) + len(j["comp_ids"]))
+                batches: list[list[dict[str, Any]]] = []
+                if is_long_pass:
+                    batches = [[j] for j in active_jobs]
+                else:
+                    cur: list[dict[str, Any]] = []
+                    for j in active_jobs:
+                        j_len = len(j["prompt_ids"]) + len(j["comp_ids"])
+                        cand_max = max(len(cur[-1]["prompt_ids"]) + len(cur[-1]["comp_ids"]), j_len) if cur else j_len
+                        if cur and (len(cur) >= batch_size or (len(cur) + 1) * cand_max > max_batch_tokens or (len(cur) + 1) * (cand_max + st_cap) > max_kv_tokens):
+                            batches.append(cur)
+                            cur = []
+                        cur.append(j)
+                    if cur:
+                        batches.append(cur)
+                for chunk in batches:
+                    enc = _left_pad_id_batch([j["prompt_ids"] + j["comp_ids"] for j in chunk], pad_id, dev)
+                    in_len = int(enc["input_ids"].shape[1])
+                    tb0 = time.time()
+                    gen_kw = dict(max_new_tokens=st_cap, do_sample=True, temperature=temp, top_p=top_p, use_cache=True, pad_token_id=pad_id)
+                    if st_cap >= 512:
+                        sc = _make_loop_stopper(tok, in_len, model, max_new=st_cap, tag=f"R{round_idx}-S{si + 1}")
+                        if sc is not None:
+                            gen_kw["stopping_criteria"] = sc
+                    try:
+                        gen = model.generate(**enc, logits_to_keep=1, **gen_kw)
+                    except TypeError:
+                        gen = model.generate(**enc, **gen_kw)
+                    b_new = 0
+                    for bi, j in enumerate(chunk):
+                        raw_new = gen[bi, in_len:].tolist()
+                        hit_eos = bool(eos_ids and any(t in eos_ids for t in raw_new))
+                        new_ids = list(raw_new)
+                        while new_ids and new_ids[-1] == pad_id:
+                            new_ids.pop()
+                        j["comp_ids"].extend(new_ids)
+                        b_new += len(new_ids)
+                        full_txt = tok.decode(j["comp_ids"], skip_special_tokens=True)
+                        if hit_eos or len(new_ids) < st_cap or len(j["comp_ids"]) >= j["cap"] or (detect_repetition_loop(full_txt) is not None):
+                            j["done"] = True
+                    total_new += b_new
+                    b_dt = max(1e-3, time.time() - tb0)
+                    done_cnt = sum(1 for x in all_jobs if x["done"])
+                    rem_cnt = tot_jobs - done_cnt
+                    print(f"[ROLLOUT r{round_idx} st{si + 1}/{n_st} {done_cnt}/{tot_jobs}] batch={len(chunk)} st_cap={st_cap} active_left={rem_cnt} dt={b_dt:.1f}s tok/s={b_new / b_dt:.2f}", flush=True)
+                    del gen, enc
+                    if is_long_pass or (dev.type == "cuda" and torch.cuda.memory_allocated(dev) > 55 * 1024**3):
+                        torch.cuda.empty_cache()
+
+            for cap in sorted(short_buckets.keys()):
+                stages = _stage_caps(cap)
+                for si, st_cap in enumerate(stages):
+                    rem = [j for j in short_buckets[cap] if not j["done"]]
+                    if not rem:
+                        break
+                    _run_stage(rem, st_cap, False, si, len(stages))
+            if long_jobs:
+                _run_stage(long_jobs, max_new, True, 0, 1)
     finally:
         _set_eval_cache(model, False)
+
+    results: list[dict[str, Any]] = []
+    for j in all_jobs:
+        pr = j["pr"]
+        results.append({
+            "id": pr["id"], "domain": pr["domain"], "prompt": pr["prompt"],
+            "gold_ref": pr.get("gold_ref", ""), "test_cases": pr.get("test_cases"),
+            "group_idx": j["gi"], "prompt_ids": j["prompt_ids"], "comp_ids": j["comp_ids"],
+            "completion": tok.decode(j["comp_ids"], skip_special_tokens=True),
+        })
     dt = max(1e-3, time.time() - t0)
     stats = {"n_rollouts": len(results), "long_rollouts": len(long_jobs), "total_new_tokens": total_new, "wall_s": round(dt, 2), "tok_per_s": round(total_new / dt, 2)}
     return results, stats
@@ -1198,6 +1258,11 @@ def _validate_pipeline(cache_dir: str | None = None) -> int:
         batch_ids = torch.tensor([[10, 11, 1] + list(range(10, 201)), [10, 11, 2] + [3] * 191], dtype=torch.long)
         st_out = sc[0](batch_ids, None)
         assert tuple(st_out.shape) == (2,) and st_out.dtype == torch.bool and st_out.tolist() == [False, True], st_out
+    # Verify 3-stage active-row compaction caps and zero-drift left-pad ID helper
+    assert _stage_caps(6144) == [1536, 1536, 3072] and _stage_caps(5120) == [1536, 1536, 2048]
+    assert _stage_caps(2048) == [1024, 1024] and _stage_caps(128) == [128]
+    lp_b = _left_pad_id_batch([[1, 2], [3, 4, 5, 6]], pad_id=0, dev=torch.device("cpu"))
+    assert tuple(lp_b["input_ids"].shape) == (2, 4) and lp_b["attention_mask"].tolist() == [[0, 0, 1, 1], [1, 1, 1, 1]], lp_b
 
     # Gate 6: Decontaminated split loads cleanly (if cache exists)
     if cache_dir and (Path(cache_dir) / "data" / "default" / "train-00000-of-00001.parquet").exists():

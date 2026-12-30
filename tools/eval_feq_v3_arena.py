@@ -109,10 +109,26 @@ def eval_backend_hf_gpu(
     max_batch_tokens: int = 16384,
     max_kv_tokens: int = 131072,
     partial_path: str | None = None,
+    resume_partial: bool = False,
 ) -> list[dict[str, Any]]:
-    """Evaluate Base V1 / V2 / V3 directly on GPU using length-sorted batched generation."""
+    """Evaluate Base V1 / V2 / V3 with 3-stage active-row compaction & partial resume."""
     import torch  # type: ignore[import-not-found]
-    from tools.train_feq_v3_rlvr import _format_prompt, _load_v3_model, _make_loop_stopper, _set_eval_cache
+    from feq.loop_guard import detect_repetition_loop
+    from tools.train_feq_v3_rlvr import (
+        _collect_eos_ids, _format_prompt, _left_pad_id_batch,
+        _load_v3_model, _make_loop_stopper, _set_eval_cache, _stage_caps,
+    )
+
+    out_rows: list[dict[str, Any]] = []
+    done_ids: set[str] = set()
+    if resume_partial and partial_path and Path(partial_path).exists():
+        saved = json.loads(Path(partial_path).read_text(encoding="utf-8"))
+        out_rows = list(saved.get("rows", []))
+        done_ids = {str(r["id"]) for r in out_rows}
+        print(f"[ARENA-RESUME] loaded {len(out_rows)} completed rows from {partial_path}", flush=True)
+    todo_rows = [it for it in arena_rows if str(it["id"]) not in done_ids]
+    if not todo_rows:
+        return out_rows
 
     ns = argparse.Namespace(
         arch=arch, model_id=model_id,
@@ -125,61 +141,85 @@ def eval_backend_hf_gpu(
     model.eval()
     _set_eval_cache(model, True)
     dev = model.get_input_embeddings().weight.device
-    short_jobs, long_jobs = [], []
-    for item in arena_rows:
+    pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0))
+    eos_ids = _collect_eos_ids(tok, model)
+
+    short_jobs: list[dict[str, Any]] = []
+    long_jobs: list[dict[str, Any]] = []
+    for item in todo_rows:
         is_long = (item.get("domain") == "long_context") or (len(item.get("prompt", "")) > 12000)
         plen = 32768 if is_long else 4096
-        fmt = _format_prompt(tok, item["prompt"])
-        tok_len = len(tok(fmt, truncation=True, max_length=plen)["input_ids"])
-        (long_jobs if is_long else short_jobs).append((item, fmt, tok_len))
-    short_jobs.sort(key=lambda x: x[2])
-    batches: list[tuple[list[tuple[Any, str, int]], int]] = []
-    cur: list[tuple[Any, str, int]] = []
-    for entry in short_jobs:
-        cand_max = max(cur[-1][2], entry[2]) if cur else entry[2]
-        if cur and (len(cur) >= max(1, batch_size) or (len(cur) + 1) * cand_max > max_batch_tokens or (len(cur) + 1) * (cand_max + max_new) > max_kv_tokens):
-            batches.append((cur, 4096))
-            cur = []
-        cur.append(entry)
-    if cur:
-        batches.append((cur, 4096))
-    for entry in long_jobs:
-        batches.append(([entry], 32768))
+        p_ids = tok(_format_prompt(tok, item["prompt"]), truncation=True, max_length=plen)["input_ids"]
+        job = {"item": item, "prompt_ids": list(p_ids), "comp_ids": [], "wall_s": 0.0, "done": False}
+        (long_jobs if is_long else short_jobs).append(job)
 
-    out_rows: list[dict[str, Any]] = []
-    tot_tok, tot_dt = 0, 0.0
+    def _finish_job(j: dict[str, Any]) -> None:
+        item = j["item"]
+        txt = tok.decode(j["comp_ids"], skip_special_tokens=True)
+        ev = compute_v3_reward(item["prompt"], txt, item["domain"], item.get("gold_ref", ""), allow_cuda=allow_cuda, test_cases=item.get("test_cases"))
+        w_s = max(1e-3, float(j["wall_s"]))
+        n_c = len(j["comp_ids"])
+        out_rows.append({"id": item["id"], "domain": item["domain"], "gen_tokens": n_c, "wall_s": round(w_s, 3), "tok_s": round(n_c / w_s, 2), **ev})
+        j["done"] = True
+
+    def _run_stage(active: list[dict[str, Any]], st_cap: int, is_long_pass: bool, si: int, n_st: int) -> None:
+        active.sort(key=lambda j: len(j["prompt_ids"]) + len(j["comp_ids"]))
+        batches: list[list[dict[str, Any]]] = [[j] for j in active] if is_long_pass else []
+        if not is_long_pass:
+            cur: list[dict[str, Any]] = []
+            for j in active:
+                jl = len(j["prompt_ids"]) + len(j["comp_ids"])
+                cand_max = max(len(cur[-1]["prompt_ids"]) + len(cur[-1]["comp_ids"]), jl) if cur else jl
+                if cur and (len(cur) >= max(1, batch_size) or (len(cur) + 1) * cand_max > max_batch_tokens or (len(cur) + 1) * (cand_max + st_cap) > max_kv_tokens):
+                    batches.append(cur)
+                    cur = []
+                cur.append(j)
+            if cur:
+                batches.append(cur)
+        for chunk in batches:
+            enc = _left_pad_id_batch([j["prompt_ids"] + j["comp_ids"] for j in chunk], pad_id, dev)
+            in_len = int(enc["input_ids"].shape[1])
+            t0 = time.time()
+            gen_kw = dict(max_new_tokens=st_cap, do_sample=False, use_cache=True, pad_token_id=pad_id)
+            if st_cap >= 512:
+                sc = _make_loop_stopper(tok, in_len, model, max_new=st_cap, tag=f"ARENA-S{si + 1}-{len(out_rows)}")
+                if sc is not None:
+                    gen_kw["stopping_criteria"] = sc
+            try:
+                gen = model.generate(**enc, logits_to_keep=1, **gen_kw)
+            except TypeError:
+                gen = model.generate(**enc, **gen_kw)
+            dt = max(1e-3, time.time() - t0)
+            per_dt = dt / max(1, len(chunk))
+            for bi, j in enumerate(chunk):
+                raw_new = gen[bi, in_len:].tolist()
+                hit_eos = bool(eos_ids and any(t in eos_ids for t in raw_new))
+                new_ids = list(raw_new)
+                while new_ids and new_ids[-1] == pad_id:
+                    new_ids.pop()
+                j["comp_ids"].extend(new_ids)
+                j["wall_s"] += per_dt
+                full_txt = tok.decode(j["comp_ids"], skip_special_tokens=True)
+                if is_long_pass or hit_eos or len(new_ids) < st_cap or len(j["comp_ids"]) >= max_new or (detect_repetition_loop(full_txt) is not None):
+                    _finish_job(j)
+            del gen, enc
+            if is_long_pass:
+                torch.cuda.empty_cache()
+            if partial_path:
+                Path(partial_path).write_text(json.dumps({"completed": len(out_rows), "total": len(arena_rows), "rows": out_rows}, indent=2), encoding="utf-8")
+            left = sum(1 for x in (short_jobs + long_jobs) if not x["done"])
+            print(f"[ARENA st{si + 1}/{n_st} done={len(out_rows)}/{len(arena_rows)}] batch={len(chunk)} active_left={left} dt={dt:.1f}s", flush=True)
+
     try:
         with torch.no_grad():
-            for chunk, plen in batches:
-                enc = tok([e[1] for e in chunk], return_tensors="pt", padding=True, truncation=True, max_length=plen).to(dev)
-                in_len = int(enc["input_ids"].shape[1])
-                t0 = time.time()
-                gen_kw = dict(max_new_tokens=max_new, do_sample=False, use_cache=True, pad_token_id=tok.pad_token_id)
-                if max_new >= 512:
-                    sc = _make_loop_stopper(tok, in_len, model, max_new=max_new, tag=f"ARENA-{len(out_rows)}")
-                    if sc is not None:
-                        gen_kw["stopping_criteria"] = sc
-                try:
-                    gen = model.generate(**enc, logits_to_keep=1, **gen_kw)
-                except TypeError:
-                    gen = model.generate(**enc, **gen_kw)
-                dt = max(1e-3, time.time() - t0)
-                per_dt = dt / max(1, len(chunk))
-                for bi, (item, _fmt, _tl) in enumerate(chunk):
-                    c_ids = gen[bi, in_len:].tolist()
-                    while c_ids and c_ids[-1] == tok.pad_token_id:
-                        c_ids.pop()
-                    txt = tok.decode(c_ids, skip_special_tokens=True)
-                    ev = compute_v3_reward(item["prompt"], txt, item["domain"], item.get("gold_ref", ""), allow_cuda=allow_cuda, test_cases=item.get("test_cases"))
-                    tot_tok += len(c_ids)
-                    out_rows.append({"id": item["id"], "domain": item["domain"], "gen_tokens": len(c_ids), "wall_s": round(per_dt, 3), "tok_s": round(len(c_ids) / per_dt, 2), **ev})
-                tot_dt += dt
-                del gen, enc
-                if plen > 4096:
-                    torch.cuda.empty_cache()
-                if partial_path:
-                    Path(partial_path).write_text(json.dumps({"completed": len(out_rows), "total": len(arena_rows), "rows": out_rows}, indent=2), encoding="utf-8")
-                print(f"[ARENA {len(out_rows)}/{len(arena_rows)}] batch={len(chunk)} dt={dt:.1f}s agg_tok_s={tot_tok / max(tot_dt, 1e-6):.2f}", flush=True)
+            stages = _stage_caps(max_new)
+            for si, st_cap in enumerate(stages):
+                rem = [j for j in short_jobs if not j["done"]]
+                if not rem:
+                    break
+                _run_stage(rem, st_cap, False, si, len(stages))
+            if long_jobs:
+                _run_stage(long_jobs, max_new, True, 0, 1)
     finally:
         _set_eval_cache(model, False)
     return out_rows
@@ -283,6 +323,7 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--out-json", default=None)
     ap.add_argument("--out-md", default=None)
+    ap.add_argument("--resume-partial", action="store_true")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
@@ -296,6 +337,7 @@ def main() -> int:
             arena, args.model_id, args.init_adapter_repo, args.init_adapter_subfolder,
             adapter_dir=args.adapter_dir, max_new=args.max_new, arch=args.arch,
             batch_size=args.batch_size, partial_path=p_path,
+            resume_partial=args.resume_partial,
         )
         summary = summarize_arena_results(args.label, rows)
         md = render_arena_markdown([summary])
