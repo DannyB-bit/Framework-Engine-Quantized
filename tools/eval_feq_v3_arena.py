@@ -101,13 +101,14 @@ def eval_backend_hf_gpu(
     adapter_dir: str | None = None,
     max_new: int = 256,
     allow_cuda: bool = True,
+    arch: str = "qwen4_moe",
 ) -> list[dict[str, Any]]:
-    """Evaluate Base V1 / V2 / V3 directly on GPU using 40/40 INT8-MoE."""
+    """Evaluate Base V1 / V2 / V3 directly on GPU using 40/40 INT8-MoE or NF4."""
     import torch  # type: ignore[import-not-found]
     from tools.train_feq_v3_rlvr import _format_prompt, _load_v3_model, _set_eval_cache
 
     ns = argparse.Namespace(
-        arch="qwen4_moe", model_id=model_id,
+        arch=arch, model_id=model_id,
         init_adapter_repo=init_adapter_repo, init_adapter_subfolder=init_adapter_subfolder,
         resume_from=adapter_dir, lora_r=32, lora_alpha=64, phase1b_probe=False,
     )
@@ -223,6 +224,7 @@ def main() -> int:
     ap.add_argument("--arena-json", default=None)
     ap.add_argument("--label", default="V3")
     ap.add_argument("--backend", choices=("feq_c11", "hf_gpu"), default="hf_gpu")
+    ap.add_argument("--arch", choices=("qwen4_moe", "muse_glimmer"), default="qwen4_moe")
     ap.add_argument("--model-id", default="Qwen/Qwen4-35B-A3B")
     ap.add_argument("--init-adapter-repo", default="")
     ap.add_argument("--init-adapter-subfolder", default="")
@@ -241,7 +243,7 @@ def main() -> int:
     if args.backend == "hf_gpu":
         rows = eval_backend_hf_gpu(
             arena, args.model_id, args.init_adapter_repo, args.init_adapter_subfolder,
-            adapter_dir=args.adapter_dir, max_new=args.max_new,
+            adapter_dir=args.adapter_dir, max_new=args.max_new, arch=args.arch,
         )
         summary = summarize_arena_results(args.label, rows)
         md = render_arena_markdown([summary])
