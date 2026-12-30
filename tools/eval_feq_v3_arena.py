@@ -79,6 +79,62 @@ def render_arena_markdown(summaries: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _strip_c11_telemetry(stdout: str) -> tuple[str, dict[str, Any]]:
+    """Separate generated model text from FEQ C11 stats/telemetry lines."""
+    import re
+    text_lines, stats = [], {}
+    for ln in (stdout or "").splitlines():
+        if any(tag in ln for tag in ("tok/s", "LRU ", "CCA hot core", "DFlash2", "MTP ")):
+            m_df = re.search(r"DFlash2[^0-9]*([0-9]+/[0-9]+)", ln)
+            if m_df:
+                stats["dflash2_accept"] = m_df.group(1)
+            continue
+        text_lines.append(ln)
+    return "\n".join(text_lines).strip(), stats
+
+
+def eval_backend_hf_gpu(
+    arena_rows: list[dict[str, Any]],
+    model_id: str,
+    init_adapter_repo: str = "",
+    init_adapter_subfolder: str = "",
+    adapter_dir: str | None = None,
+    max_new: int = 256,
+    allow_cuda: bool = True,
+) -> list[dict[str, Any]]:
+    """Evaluate Base V1 / V2 / V3 directly on GPU using 40/40 INT8-MoE."""
+    import torch  # type: ignore[import-not-found]
+    from tools.train_feq_v3_rlvr import _format_prompt, _load_v3_model, _set_eval_cache
+
+    ns = argparse.Namespace(
+        arch="qwen4_moe", model_id=model_id,
+        init_adapter_repo=init_adapter_repo, init_adapter_subfolder=init_adapter_subfolder,
+        resume_from=adapter_dir, lora_r=32, lora_alpha=64, phase1b_probe=False,
+    )
+    tok, model, _ = _load_v3_model(ns)
+    model.eval()
+    _set_eval_cache(model, True)
+    dev = model.get_input_embeddings().weight.device
+    out_rows: list[dict[str, Any]] = []
+    try:
+        with torch.no_grad():
+            for item in arena_rows:
+                is_long = (item.get("domain") == "long_context") or (len(item.get("prompt", "")) > 12000)
+                plen = 32768 if is_long else 4096
+                enc = tok(_format_prompt(tok, item["prompt"]), return_tensors="pt", truncation=True, max_length=plen).to(dev)
+                in_len = int(enc["input_ids"].shape[1])
+                t0 = time.time()
+                gen = model.generate(**enc, max_new_tokens=max_new, do_sample=False, use_cache=True, pad_token_id=tok.pad_token_id)
+                dt = max(1e-3, time.time() - t0)
+                c_ids = gen[0, in_len:].tolist()
+                txt = tok.decode(c_ids, skip_special_tokens=True)
+                ev = compute_v3_reward(item["prompt"], txt, item["domain"], item.get("gold_ref", ""), allow_cuda=allow_cuda, test_cases=item.get("test_cases"))
+                out_rows.append({"id": item["id"], "domain": item["domain"], "gen_tokens": len(c_ids), "wall_s": round(dt, 3), "tok_s": round(len(c_ids) / dt, 2), **ev})
+    finally:
+        _set_eval_cache(model, False)
+    return out_rows
+
+
 def eval_backend_feq_c11(
     arena_rows: list[dict[str, Any]],
     c11_bin: Path,
@@ -120,13 +176,13 @@ def eval_backend_feq_c11(
             t0 = time.time()
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
             dt = max(1e-3, time.time() - t0)
-            txt = proc.stdout or ""
-            ev = compute_v3_reward(item["prompt"], txt, item["domain"], item.get("gold_ref", ""), allow_cuda=allow_cuda)
+            txt, c11_stats = _strip_c11_telemetry(proc.stdout or "")
+            ev = compute_v3_reward(item["prompt"], txt, item["domain"], item.get("gold_ref", ""), allow_cuda=allow_cuda, test_cases=item.get("test_cases"))
             n_gen = len(tok.encode(txt))
             out_rows.append({
-                "id": item["id"], "domain": item["domain"],
-                "rc": proc.returncode, "gen_tokens": n_gen,
-                "wall_s": round(dt, 3), "tok_s": round(n_gen / dt, 2), **ev,
+                "id": item["id"], "domain": item["domain"], "rc": proc.returncode,
+                "gen_tokens": n_gen, "wall_s": round(dt, 3), "tok_s": round(n_gen / dt, 2),
+                "c11_stats": c11_stats, **ev,
             })
     return out_rows
 
@@ -166,16 +222,36 @@ def main() -> int:
     ap.add_argument("--cache-dir", default=None)
     ap.add_argument("--arena-json", default=None)
     ap.add_argument("--label", default="V3")
-    ap.add_argument("--backend", choices=("feq_c11", "hf_gpu"), default="feq_c11")
+    ap.add_argument("--backend", choices=("feq_c11", "hf_gpu"), default="hf_gpu")
+    ap.add_argument("--model-id", default="Qwen/Qwen4-35B-A3B")
+    ap.add_argument("--init-adapter-repo", default="")
+    ap.add_argument("--init-adapter-subfolder", default="")
+    ap.add_argument("--adapter-dir", default=None)
+    ap.add_argument("--max-new", type=int, default=256)
+    ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--out-json", default=None)
+    ap.add_argument("--out-md", default=None)
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         return _self_test(args.cache_dir)
-    if args.arena_json:
-        arena = json.loads(Path(args.arena_json).read_text(encoding="utf-8"))
-    else:
-        _, arena = build_decontaminated_splits(args.cache_dir, arena_size=128)
+    arena = json.loads(Path(args.arena_json).read_text(encoding="utf-8")) if args.arena_json else build_decontaminated_splits(args.cache_dir, arena_size=128)[1]
+    if args.limit > 0:
+        arena = arena[: args.limit]
+    if args.backend == "hf_gpu":
+        rows = eval_backend_hf_gpu(
+            arena, args.model_id, args.init_adapter_repo, args.init_adapter_subfolder,
+            adapter_dir=args.adapter_dir, max_new=args.max_new,
+        )
+        summary = summarize_arena_results(args.label, rows)
+        md = render_arena_markdown([summary])
+        if args.out_json:
+            Path(args.out_json).write_text(json.dumps({"summary": summary, "rows": rows}, indent=2), encoding="utf-8")
+        if args.out_md:
+            Path(args.out_md).write_text(md, encoding="utf-8")
+        print(md)
+        print(json.dumps(summary, indent=2))
+        return 0
     print(json.dumps({"loaded_arena": len(arena), "backend": args.backend, "label": args.label}))
     return 0
 

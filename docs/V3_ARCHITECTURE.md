@@ -56,3 +56,20 @@
 | **9–12** | FEQ-QAT-STE Annealing | Full 7-domain mix + `FEQQ4256LinearSTE` matching `dense_q4_256.bin` | **On** |
 
 Post-RLVR: (a) `cca_hot_v3.csv` top-64 super-outlier expert profiling (`97.5 MiB` RAM in C11 `--cca-hot`), (b) `DFlash2-V3` (`FEQDFL3`) co-distillation on V3 `[19,23,27,31,35]` `hc_mix` taps, (c) byte-exact V3 `dense_q4_256.bin` export (`250` tensors), (d) live C11 + BF16 Arena vetting, (e) public HF release of `TheAiCollectiveART/Qwen4-35b-a3b-Anywhere-V3`, then repeat for **`TheAiCollectiveART/Muse-Glimmer-1.5-30B-Anywhere-V3`**.
+
+## 5. FEQ-V3.2 Polyglot Systems, Blood v0.0.28, WebGL2/WGSL & Clean-Room Inventions
+
+- **Live-Compiled Polyglot Verifier Suite (`tools/feq_v3_polyglot.py`):**
+  - `verifiable_rust` (`14%`): `rustc -O --edition 2021 -D warnings` + hidden tests / `#[test]` (incl. GF(2^8), modpow, CRC-16, lock-free SPSC)
+  - `verifiable_cpp` (`14%`): `g++ -O2 -std=c++20 -Wall -Wextra -fsanitize=address,undefined` / `gcc -std=c11` (incl. FWHT-256, Q4 pack, RAII ring)
+  - `kernel` (`12%`): Live CUDA/Triton subprocess compile + 3-seed `allclose` + speedup (`1,418` tasks)
+  - `verifiable_blood` (`10%`): Official MIT **`blood v0.0.28`** (`blood check` + `blood lint` + `blood test`/`run`) with 2-stage spec-dropout (`100%` R1–5 -> `50%` R6–8 -> `0%` R9–12)
+  - `verifiable_js` (`9%`): `node` ES2024+ / TS / `SharedArrayBuffer` / `Atomics` / WASM
+  - `verifiable_webgl` (`8%`): `glslangValidator` (GLSL ES 3.00) / `naga` (WGSL) + JS↔GLSL uniform/attrib contract check
+  - `verifiable_zig` (`5%`) & `verifiable_go` (`4%`): `zig -OReleaseFast` / `zig test` + `go test -race`
+  - `olympiad_math` + `ml_math` (`10%`), `verifiable_code` Python (`6%`), 32K `long_context` BFS (`4%`), `omniscience_cal` / `trinity_grounding` / `low_refusal_aligned` (`4%`)
+  - Optional 1-turn compiler-diagnostic self-repair (`--compiler-repair`) feeding exact compiler stderr back for rapid systems convergence.
+- **Clean-Room Mathematical Fusion (`tools/feq_v3_inventions.py`, zero private repo dumps):**
+  1. Census Law (`in_features % 256 == 0`) & octonionic $S^7$ 8D sub-block norm-variance regularizer (`--s7-reg-beta 1e-4`).
+  2. Cognitive-Core-Atlas first-order Taylor necessity CCA profiler + random-control certification (`--profile-cca-taylor` -> `cca_hot_v3.csv` + `cca_hot_v3_cert.json`).
+  3. 48-bit associative address sidecar (`CCLookup48BitSidecar`) with bounded Hamming fallback and strict `NULL` abstention.

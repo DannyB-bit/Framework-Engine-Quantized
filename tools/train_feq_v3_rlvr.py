@@ -33,6 +33,7 @@ from tools.feq_v3_qat_moe import (
 from tools.feq_v3_verifiers import (
     build_decontaminated_splits,
     compute_v3_reward,
+    load_frontier_rlvr_bank,
     shape_group_rewards,
 )
 
@@ -50,10 +51,140 @@ V3_ARCH_SPECS = {
 }
 
 ROUND_CURRICULA = {
-    "core": ("ml_math", "terminal_code", "long_context"),
-    "kernel_swe": ("ml_math", "terminal_code", "engineering_swe", "kernel", "long_context"),
-    "full": ("ml_math", "terminal_code", "engineering_swe", "kernel", "long_context", "omniscience_cal", "low_refusal_aligned"),
+    "core": ("ml_math", "olympiad_math", "verifiable_code", "verifiable_rust", "verifiable_cpp", "verifiable_blood", "verifiable_js", "terminal_code", "long_context"),
+    "kernel_swe": ("ml_math", "olympiad_math", "verifiable_code", "verifiable_rust", "verifiable_cpp", "verifiable_blood", "verifiable_js", "verifiable_webgl", "verifiable_zig", "verifiable_go", "terminal_code", "engineering_swe", "kernel", "long_context"),
+    "full": ("ml_math", "olympiad_math", "verifiable_code", "verifiable_rust", "verifiable_cpp", "verifiable_blood", "verifiable_js", "verifiable_webgl", "verifiable_zig", "verifiable_go", "terminal_code", "engineering_swe", "kernel", "long_context", "omniscience_cal", "low_refusal_aligned", "trinity_grounding"),
 }
+
+DOMAIN_WEIGHTS = {
+    "verifiable_rust": 0.14,
+    "verifiable_cpp": 0.14,
+    "kernel": 0.12,
+    "verifiable_blood": 0.10,
+    "verifiable_js": 0.09,
+    "verifiable_webgl": 0.08,
+    "verifiable_zig": 0.05,
+    "verifiable_go": 0.04,
+    "olympiad_math": 0.06,
+    "ml_math": 0.04,
+    "verifiable_code": 0.06,
+    "long_context": 0.04,
+    "omniscience_cal": 0.02,
+    "trinity_grounding": 0.01,
+    "low_refusal_aligned": 0.01,
+}
+
+COMPILED_REPAIR_DOMAINS = (
+    "verifiable_rust", "verifiable_cpp", "verifiable_blood",
+    "verifiable_js", "verifiable_webgl", "verifiable_zig", "verifiable_go",
+)
+
+
+def apply_blood_spec_dropout(prompts: list[dict[str, Any]], round_idx: int, seed: int = 2026) -> list[dict[str, Any]]:
+    """Prepend Blood v0.0.28 cheat-sheet: 100% R1-5, 50% R6-8, 0% R9-12 (context distill)."""
+    from tools.feq_v3_polyglot import BLOOD_V028_SPEC_PROMPT
+
+    keep_prob = 1.0 if round_idx <= 5 else (0.5 if round_idx <= 8 else 0.0)
+    if keep_prob <= 0.0:
+        return prompts
+    rng = random.Random(seed + round_idx * 31)
+    out = []
+    for p in prompts:
+        if p.get("domain") == "verifiable_blood" and rng.random() < keep_prob:
+            p = {**p, "prompt": BLOOD_V028_SPEC_PROMPT + "\n" + p["prompt"]}
+        out.append(p)
+    return out
+
+
+def select_domain_balanced_prompts(
+    pool: list[dict[str, Any]],
+    prompt_stats: dict[str, dict[str, Any]],
+    round_idx: int,
+    k: int,
+    seed: int = 2026,
+) -> list[dict[str, Any]]:
+    """Combine DOMAIN_WEIGHTS target mix with online difficulty-frontier mining."""
+    by_dom: dict[str, list[dict[str, Any]]] = {}
+    for p in pool:
+        by_dom.setdefault(p["domain"], []).append(p)
+    active_doms = [d for d in by_dom if by_dom[d]]
+    if not active_doms:
+        return []
+    w_sum = sum(DOMAIN_WEIGHTS.get(d, 0.02) for d in active_doms)
+    chosen: list[dict[str, Any]] = []
+    used: set[str] = set()
+    for d in sorted(active_doms):
+        quota = max(1, int(round(k * (DOMAIN_WEIGHTS.get(d, 0.02) / w_sum))))
+        picked = select_frontier_prompts(by_dom[d], prompt_stats, round_idx, quota, seed=seed)
+        for p in picked:
+            pid = str(p["id"])
+            if pid not in used and len(chosen) < k:
+                chosen.append(p)
+                used.add(pid)
+    if len(chosen) < k:
+        rest = [p for p in select_frontier_prompts(pool, prompt_stats, round_idx, len(pool), seed=seed) if str(p["id"]) not in used]
+        chosen.extend(rest[: k - len(chosen)])
+    return apply_blood_spec_dropout(chosen[:k], round_idx, seed=seed)
+
+
+def make_cosine_warmup_scheduler(opt, total_steps: int, warmup_frac: float = 0.03, min_lr_ratio: float = 0.10):
+    """3% linear warmup + cosine decay to min_lr_ratio * lr."""
+    import torch  # type: ignore[import-not-found]
+
+    tot = max(1, int(total_steps))
+    warm = max(1, int(tot * warmup_frac))
+
+    def _lr_lambda(step: int) -> float:
+        if step < warm:
+            return float(step + 1) / float(warm)
+        prog = min(1.0, float(step - warm) / float(max(1, tot - warm)))
+        cos = 0.5 * (1.0 + math.cos(math.pi * prog))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * cos
+
+    return torch.optim.lr_scheduler.LambdaLR(opt, _lr_lambda)
+
+
+def select_frontier_prompts(
+    pool: list[dict[str, Any]],
+    prompt_stats: dict[str, dict[str, Any]],
+    round_idx: int,
+    k: int,
+    seed: int = 2026,
+) -> list[dict[str, Any]]:
+    """Prioritize unseen & active frontier (0.10..0.85 pass_rate) prompts; deprioritize mastered/stuck."""
+    rng = random.Random(seed + round_idx * 97)
+    frontier, unseen, retry = [], [], []
+    for p in pool:
+        st = prompt_stats.get(str(p["id"]))
+        if not st or int(st.get("attempts", 0)) == 0:
+            unseen.append(p)
+            continue
+        att = int(st["attempts"])
+        pr = float(st.get("pass_rate", 0.0))
+        last_r = int(st.get("last_round", -99))
+        if 0.10 <= pr <= 0.85:
+            frontier.append(p)
+        elif pr >= 0.875 and att >= 8:
+            if round_idx - last_r >= 6:
+                retry.append(p)
+        elif pr < 0.10 and att >= 8:
+            if round_idx - last_r >= 4:
+                retry.append(p)
+        else:
+            unseen.append(p)
+    rng.shuffle(frontier)
+    rng.shuffle(unseen)
+    rng.shuffle(retry)
+    return (frontier + unseen + retry)[:k]
+
+
+def update_prompt_stats(prompt_stats: dict[str, dict[str, Any]], by_pid: dict[str, list[dict[str, Any]]], round_idx: int) -> None:
+    for pid, grp in by_pid.items():
+        st = prompt_stats.setdefault(pid, {"attempts": 0, "passes": 0, "last_round": 0, "pass_rate": 0.0})
+        st["attempts"] += len(grp)
+        st["passes"] += sum(1 for x in grp if x["r_verify"] >= 0.90)
+        st["last_round"] = round_idx
+        st["pass_rate"] = round(st["passes"] / max(1, st["attempts"]), 4)
 
 
 def curriculum_domains_for_round(round_idx: int) -> tuple[str, ...]:
@@ -345,16 +476,24 @@ def generate_batched_rollouts(
     batch_size: int = 8,
     temp: float = 0.8,
     top_p: float = 0.95,
-    max_prompt_len: int = 2048,
+    max_prompt_len: int = 4096,
+    long_prompt_len: int = 32768,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Left-padded batched GPU rollout generation across G copies per prompt."""
+    """Left-padded batched GPU rollouts; runs 16k-28k long_context at batch=1, 32K ctx."""
     import torch  # type: ignore[import-not-found]
 
     dev = model.get_input_embeddings().weight.device
-    jobs: list[tuple[dict[str, Any], int]] = []
+    short_jobs, long_jobs = [], []
     for pr in prompts:
+        is_long = (pr.get("domain") == "long_context") or (len(pr.get("prompt", "")) > 12000)
         for gi in range(group_size):
-            jobs.append((pr, gi))
+            (long_jobs if is_long else short_jobs).append((pr, gi))
+    batches: list[tuple[list[tuple[dict[str, Any], int]], int]] = []
+    for off in range(0, len(short_jobs), batch_size):
+        batches.append((short_jobs[off : off + batch_size], max_prompt_len))
+    for job in long_jobs:
+        batches.append(([job], long_prompt_len))
+
     t0 = time.time()
     total_new = 0
     results: list[dict[str, Any]] = []
@@ -362,42 +501,30 @@ def generate_batched_rollouts(
     _set_eval_cache(model, True)
     try:
         with torch.no_grad():
-            for off in range(0, len(jobs), batch_size):
-                chunk = jobs[off : off + batch_size]
+            for chunk, plen in batches:
                 txts = [_format_prompt(tok, p["prompt"]) for p, _ in chunk]
-                enc = tok(txts, return_tensors="pt", padding=True, truncation=True, max_length=max_prompt_len).to(dev)
+                enc = tok(txts, return_tensors="pt", padding=True, truncation=True, max_length=plen).to(dev)
                 in_len = int(enc["input_ids"].shape[1])
                 gen = model.generate(
-                    **enc,
-                    max_new_tokens=max_new,
-                    do_sample=True,
-                    temperature=temp,
-                    top_p=top_p,
-                    use_cache=True,
-                    pad_token_id=tok.pad_token_id,
+                    **enc, max_new_tokens=max_new, do_sample=True,
+                    temperature=temp, top_p=top_p, use_cache=True, pad_token_id=tok.pad_token_id,
                 )
                 for bi, (pr, gi) in enumerate(chunk):
                     p_ids = enc["input_ids"][bi][enc["attention_mask"][bi] == 1].tolist()
                     c_ids = gen[bi, in_len:].tolist()
-                    # Trim trailing pad/eos tokens cleanly
                     while c_ids and c_ids[-1] == tok.pad_token_id:
                         c_ids.pop()
                     comp_txt = tok.decode(c_ids, skip_special_tokens=True)
                     total_new += len(c_ids)
                     results.append({
-                        "id": pr["id"],
-                        "domain": pr["domain"],
-                        "prompt": pr["prompt"],
-                        "gold_ref": pr.get("gold_ref", ""),
-                        "group_idx": gi,
-                        "prompt_ids": p_ids,
-                        "comp_ids": c_ids,
-                        "completion": comp_txt,
+                        "id": pr["id"], "domain": pr["domain"], "prompt": pr["prompt"],
+                        "gold_ref": pr.get("gold_ref", ""), "test_cases": pr.get("test_cases"),
+                        "group_idx": gi, "prompt_ids": p_ids, "comp_ids": c_ids, "completion": comp_txt,
                     })
     finally:
         _set_eval_cache(model, False)
     dt = max(1e-3, time.time() - t0)
-    stats = {"n_rollouts": len(results), "total_new_tokens": total_new, "wall_s": round(dt, 2), "tok_per_s": round(total_new / dt, 2)}
+    stats = {"n_rollouts": len(results), "long_rollouts": len(long_jobs), "total_new_tokens": total_new, "wall_s": round(dt, 2), "tok_per_s": round(total_new / dt, 2)}
     return results, stats
 
 
@@ -410,6 +537,9 @@ def run_rlvr_round(
     round_prompts: list[dict[str, Any]],
     args: argparse.Namespace,
     global_step: int,
+    scheduler=None,
+    prompt_stats: dict[str, dict[str, Any]] | None = None,
+    traces_jsonl: Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
     import torch  # type: ignore[import-not-found]
     import torch.nn.functional as F  # type: ignore[import-not-found]
@@ -423,12 +553,56 @@ def run_rlvr_round(
     )
     torch.cuda.empty_cache()
 
-    # Score with real 7-domain execution verifiers (GPU subprocess safe after empty_cache)
+    # Score with real un-gamable execution verifiers (GPU subprocess safe after empty_cache)
     by_pid: dict[str, list[dict[str, Any]]] = {}
+    harvested = 0
     for r in rollouts:
-        ev = compute_v3_reward(r["prompt"], r["completion"], r["domain"], r["gold_ref"], allow_cuda=not args.no_cuda_verifiers)
+        ev = compute_v3_reward(
+            r["prompt"], r["completion"], r["domain"], r["gold_ref"],
+            allow_cuda=not args.no_cuda_verifiers, test_cases=r.get("test_cases"),
+        )
         r.update(ev)
         by_pid.setdefault(str(r["id"]), []).append(r)
+        if traces_jsonl is not None and r["r_verify"] >= 0.90 and not r["loop_hit"] and not r["script_leak"]:
+            traces_jsonl.parent.mkdir(parents=True, exist_ok=True)
+            with traces_jsonl.open("a", encoding="utf-8") as tf:
+                tf.write(json.dumps({
+                    "round": round_idx, "id": r["id"], "domain": r["domain"],
+                    "prompt": r["prompt"], "completion": r["completion"],
+                    "r_verify": r["r_verify"], "r_speedup": r["r_speedup"],
+                }, ensure_ascii=False) + "\n")
+            harvested += 1
+
+    # Optional 1-turn compiler-diagnostic self-repair for failed compiled systems rollouts
+    repaired_cnt = 0
+    if getattr(args, "compiler_repair", False):
+        repair_jobs = [
+            r for r in rollouts
+            if r["domain"] in COMPILED_REPAIR_DOMAINS
+            and r["r_verify"] < 0.30
+            and str(r.get("details", {}).get("compiler_diag", "")).strip()
+        ][: max(4, args.rollout_batch_size)]
+        if repair_jobs:
+            rep_prompts = [
+                {
+                    **rj,
+                    "id": rj["id"],
+                    "prompt": f"{rj['prompt']}\n\nYour previous attempt failed compiler/test verification with:\n```\n{rj['details']['compiler_diag'][:400]}\n```\nOutput ONLY the fixed complete solution.",
+                }
+                for rj in repair_jobs
+            ]
+            rep_out, _ = generate_batched_rollouts(model, tok, rep_prompts, group_size=1, max_new=args.max_new_tokens, batch_size=min(len(rep_prompts), args.rollout_batch_size), temp=0.4)
+            for orig_r, rr in zip(repair_jobs, rep_out):
+                ev2 = compute_v3_reward(orig_r["prompt"], rr["completion"], orig_r["domain"], orig_r["gold_ref"], allow_cuda=not args.no_cuda_verifiers, test_cases=orig_r.get("test_cases"))
+                if ev2["r_verify"] > orig_r["r_verify"]:
+                    rr.update(ev2)
+                    rr["prompt"] = orig_r["prompt"]
+                    rr["group_idx"] = orig_r["group_idx"]
+                    by_pid.setdefault(str(orig_r["id"]), []).append(rr)
+                    repaired_cnt += 1
+
+    if prompt_stats is not None:
+        update_prompt_stats(prompt_stats, by_pid, round_idx)
 
     # Apply DAPO dynamic sampling + conciseness shaping + SSOPD teacher tag
     active_items: list[dict[str, Any]] = []
@@ -486,8 +660,16 @@ def run_rlvr_round(
                 loss_i.backward()
                 b_loss += float(loss_i.item())
                 b_kl += float(t["kl_per_tok"].item()) / float(len(batch))
+            if use_qat and float(getattr(args, "s7_reg_beta", 0.0)) > 0.0:
+                from tools.feq_v3_inventions import compute_s7_block_reg_loss
+                s7_l = compute_s7_block_reg_loss(model, beta=float(args.s7_reg_beta))
+                if s7_l is not None:
+                    s7_l.backward()
+                    b_loss += float(s7_l.detach().item())
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
+            if scheduler is not None:
+                scheduler.step()
             opt.zero_grad(set_to_none=True)
             qat_ctrl.invalidate_cache()
             global_step += 1
@@ -498,9 +680,13 @@ def run_rlvr_round(
     pass_rate = sum(1 for r in rollouts if r["r_verify"] >= 0.90) / max(1, len(rollouts))
     loop_rate = sum(1 for r in rollouts if r["loop_hit"]) / max(1, len(rollouts))
     leak_rate = sum(1 for r in rollouts if r["script_leak"]) / max(1, len(rollouts))
+    cur_lr = float(opt.param_groups[0]["lr"])
     metrics = {
         "round": round_idx,
         "global_step": global_step,
+        "lr": round(cur_lr, 8),
+        "harvested_traces": harvested,
+        "repaired_rollouts": repaired_cnt,
         "qat_ste_enabled": use_qat,
         "domains": list(curriculum_domains_for_round(round_idx)),
         "gen": gen_stats,
@@ -579,7 +765,7 @@ def _run_phase1b_probe(model, tok, opt, qat_ctrl, train_pool, args, load_info: d
 
     # 3. Live CUDA kernel verifier subprocess coexistence test
     ref_p = "```python\nimport torch, torch.nn as nn\nclass Model(nn.Module):\n    def forward(self, x): return x * 2.0\ndef get_inputs(): return [torch.randn(1024, 1024)]\n```"
-    cand_c = "```python\nimport torch, torch.nn as nn\nclass ModelNew(nn.Module):\n    def forward(self, x): return x + x\n```"
+    cand_c = "```python\n# cuda coexistence probe\nimport torch, torch.nn as nn\nclass ModelNew(nn.Module):\n    def forward(self, x): return torch.add(x, x)\n```"
     k_res = verify_kernel_live(ref_p, cand_c, timeout_s=30, allow_cuda=True)
 
     # 4. Mini 2-prompt x G=4 smoke macro-round
@@ -594,9 +780,11 @@ def _run_phase1b_probe(model, tok, opt, qat_ctrl, train_pool, args, load_info: d
     g_step, m_smoke = run_rlvr_round(model, tok, opt, qat_ctrl, 1, train_pool[:2], smoke_args, 0)
     smoke_wall_s = round(time.time() - t_r0, 2)
     sec_per_step = round(smoke_wall_s / max(1, g_step), 2)
+    from tools.feq_v3_polyglot import probe_installed_toolchains
     receipt = {
         "gpu_name": torch.cuda.get_device_name(0),
         "vram_total_gib": round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 2),
+        "toolchains": probe_installed_toolchains(),
         "load_info": load_info,
         "peak_bwd_gib": peak_bwd_gb,
         "bad_grads": len(bad_grads),
@@ -706,8 +894,15 @@ def main() -> int:
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--qat-start-round", type=int, default=9)
     ap.add_argument("--no-cuda-verifiers", action="store_true")
+    ap.add_argument("--compiler-repair", action="store_true")
+    ap.add_argument("--s7-reg-beta", type=float, default=0.0)
     ap.add_argument("--profile-cca-hot", default=None)
+    ap.add_argument("--profile-cca-taylor", action="store_true")
     ap.add_argument("--seed", type=int, default=2026)
+    ap.add_argument("--total-target-steps", type=int, default=4000)
+    ap.add_argument("--use-external-datasets", action="store_true")
+    ap.add_argument("--max-ext-code", type=int, default=3000)
+    ap.add_argument("--max-ext-math", type=int, default=3000)
     ap.add_argument("--phase1b-probe", action="store_true")
     ap.add_argument("--validate-pipeline", action="store_true")
     args = ap.parse_args()
@@ -719,7 +914,10 @@ def main() -> int:
         raise SystemExit("CUDA GPU required for V3 RLVR training (offload to Colab Pro A100/G4 — Rule 13).")
     random.seed(args.seed)
     torch.manual_seed(args.seed)
-    train_pool, arena = build_decontaminated_splits(args.cache_dir, arena_size=128, seed=args.seed)
+    train_pool, arena = load_frontier_rlvr_bank(
+        args.cache_dir, arena_size=128, include_external=args.use_external_datasets,
+        max_code=args.max_ext_code, max_math=args.max_ext_math, seed=args.seed,
+    )
     ckpt_root = Path(args.checkpoint_dir)
     ckpt_root.mkdir(parents=True, exist_ok=True)
     (ckpt_root / "heldout_arena_128.json").write_text(json.dumps(arena, indent=2), encoding="utf-8")
@@ -728,6 +926,7 @@ def main() -> int:
     qat_ctrl = FEQQATSTEController(model, enabled=False)
     print(f"[V3-QAT] attached STE controller to {qat_ctrl.attached_count} dense LoRA layers", flush=True)
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, weight_decay=0.01)
+    sched = make_cosine_warmup_scheduler(opt, total_steps=args.total_target_steps)
 
     if args.phase1b_probe:
         rec = _run_phase1b_probe(model, tok, opt, qat_ctrl, train_pool, args, load_info)
@@ -737,22 +936,36 @@ def main() -> int:
         return 0
 
     global_step = 0
-    if args.resume_from and (Path(args.resume_from) / "trainer_state.json").exists():
-        st = json.loads((Path(args.resume_from) / "trainer_state.json").read_text(encoding="utf-8"))
-        global_step = int(st.get("global_step", 0))
+    prompt_stats: dict[str, dict[str, Any]] = {}
+    if args.resume_from:
+        rd = Path(args.resume_from)
+        if (rd / "trainer_state.json").exists():
+            global_step = int(json.loads((rd / "trainer_state.json").read_text(encoding="utf-8")).get("global_step", 0))
+        if (rd / "optimizer.pt").exists():
+            opt.load_state_dict(torch.load(rd / "optimizer.pt", map_location="cuda:0"))
+        if (rd / "scheduler.pt").exists():
+            sched.load_state_dict(torch.load(rd / "scheduler.pt", map_location="cpu"))
+        if (rd / "prompt_stats.json").exists():
+            prompt_stats = json.loads((rd / "prompt_stats.json").read_text(encoding="utf-8"))
+        print(f"[V3-RESUME] restored step={global_step} tracked_prompts={len(prompt_stats)}", flush=True)
 
+    traces_path = ckpt_root / "verified_traces_v3.jsonl"
     history = []
     for r_idx in range(args.round_start, args.round_end + 1):
         doms = set(curriculum_domains_for_round(r_idx))
         pool = [p for p in train_pool if p["domain"] in doms]
-        rng = random.Random(args.seed + r_idx * 97)
-        rng.shuffle(pool)
-        r_prompts = pool[: args.prompts_per_round]
-        global_step, m = run_rlvr_round(model, tok, opt, qat_ctrl, r_idx, r_prompts, args, global_step)
+        r_prompts = select_domain_balanced_prompts(pool, prompt_stats, r_idx, args.prompts_per_round, seed=args.seed)
+        global_step, m = run_rlvr_round(
+            model, tok, opt, qat_ctrl, r_idx, r_prompts, args, global_step,
+            scheduler=sched, prompt_stats=prompt_stats, traces_jsonl=traces_path,
+        )
         history.append(m)
         r_dir = ckpt_root / f"round_{r_idx:02d}"
         r_dir.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(str(r_dir))
+        torch.save(opt.state_dict(), r_dir / "optimizer.pt")
+        torch.save(sched.state_dict(), r_dir / "scheduler.pt")
+        (r_dir / "prompt_stats.json").write_text(json.dumps(prompt_stats), encoding="utf-8")
         (r_dir / "trainer_state.json").write_text(json.dumps({"round": r_idx, "global_step": global_step, "load_info": load_info}, indent=2), encoding="utf-8")
         (r_dir / f"round_{r_idx:02d}_metrics.json").write_text(json.dumps(m, indent=2), encoding="utf-8")
         print(f"[ROUND {r_idx:02d}] {json.dumps(m)}", flush=True)
@@ -760,7 +973,11 @@ def main() -> int:
     (ckpt_root / "v3_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
     if args.profile_cca_hot:
         p_txts = [p["prompt"] for p in arena[:32]]
-        rep = profile_super_outlier_experts(model, tok, p_txts, Path(args.profile_cca_hot), top_k=64)
+        if args.profile_cca_taylor:
+            from tools.feq_v3_inventions import profile_taylor_cca_experts
+            rep = profile_taylor_cca_experts(model, tok, p_txts, Path(args.profile_cca_hot), top_k=64)
+        else:
+            rep = profile_super_outlier_experts(model, tok, p_txts, Path(args.profile_cca_hot), top_k=64)
         print(f"[CCA-HOT] {json.dumps(rep)}", flush=True)
     return 0
 

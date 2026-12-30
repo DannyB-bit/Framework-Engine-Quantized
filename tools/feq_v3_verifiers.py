@@ -208,11 +208,64 @@ def verify_kernel_live(prompt: str, completion: str, timeout_s: int = 25, allow_
         }
 
 
-def verify_terminal_code_sandbox(prompt: str, completion: str, timeout_s: int = 10) -> dict[str, Any]:
-    """Validate extracted Python/shell code syntax and run safe embedded asserts."""
-    code = _extract_python_code(completion)
-    if not code.strip():
-        return {"ok": False, "reason": "empty_code", "r_verify": 0.0}
+def _norm_stdout(s: str) -> str:
+    return "\n".join(ln.rstrip() for ln in (s or "").replace("\r\n", "\n").strip().splitlines())
+
+
+def verify_verifiable_code(completion: str, test_cases: list[dict[str, Any]], timeout_s: int = 10) -> dict[str, Any]:
+    """Un-gamable hidden test-case verifier for stdin_stdout and function_call tasks."""
+    if not test_cases:
+        return {"ok": False, "mode": "no_tests", "r_verify": 0.0, "passed": 0, "total": 0}
+    py_blocks = re.findall(r"```(?:python|py)\s*\n(.*?)```", completion or "", re.S | re.I)
+    src = max(py_blocks, key=len) if py_blocks else _extract_python_code(completion)
+    if not src.strip():
+        return {"ok": False, "mode": "empty_code", "r_verify": 0.0, "passed": 0, "total": len(test_cases)}
+    try:
+        ast.parse(src)
+    except SyntaxError as exc:
+        return {"ok": False, "mode": "syntax_error", "r_verify": 0.0, "passed": 0, "total": len(test_cases), "reason": exc.msg}
+    passed = 0
+    total = min(len(test_cases), 16)
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "sol.py"
+        sp.write_text(src, encoding="utf-8")
+        for tc in test_cases[:total]:
+            t_type = str(tc.get("type", "stdin_stdout"))
+            inp = str(tc.get("input", ""))
+            exp = _norm_stdout(str(tc.get("output", "")))
+            try:
+                if t_type == "function_call" and tc.get("fn_name"):
+                    fn = str(tc["fn_name"])
+                    runner = (
+                        "import ast, json, sys\n"
+                        "ns = {}\n"
+                        f"exec(compile(open({str(sp)!r}).read(), 'sol.py', 'exec'), ns)\n"
+                        f"raw = sys.stdin.read()\n"
+                        "args = [ast.literal_eval(ln) for ln in raw.splitlines() if ln.strip()]\n"
+                        f"res = ns[{fn!r}](*args)\n"
+                        "print(res if isinstance(res, str) else json.dumps(res) if isinstance(res, (list, dict, bool)) else res)\n"
+                    )
+                    proc = subprocess.run(
+                        [sys.executable, "-I", "-c", runner],
+                        input=inp, capture_output=True, text=True, timeout=timeout_s, env=_safe_subprocess_env(),
+                    )
+                else:
+                    proc = subprocess.run(
+                        [sys.executable, "-I", str(sp)],
+                        input=inp, capture_output=True, text=True, timeout=timeout_s, env=_safe_subprocess_env(),
+                    )
+                if proc.returncode == 0 and _norm_stdout(proc.stdout) == exp:
+                    passed += 1
+            except subprocess.TimeoutExpired:
+                continue
+    frac = passed / float(max(1, total))
+    return {"ok": passed == total, "mode": "hidden_tests", "r_verify": round(frac, 4), "passed": passed, "total": total}
+
+
+def verify_terminal_code_sandbox(prompt: str, completion: str, test_cases: list[dict[str, Any]] | None = None, timeout_s: int = 10) -> dict[str, Any]:
+    """Never reward model-written asserts; require hidden test_cases for 1.0 or syntax-only cap <= 0.35."""
+    if test_cases:
+        return verify_verifiable_code(completion, test_cases, timeout_s=timeout_s)
     py_blocks = re.findall(r"```(?:python|py)\s*\n(.*?)```", completion or "", re.S | re.I)
     if py_blocks:
         src = max(py_blocks, key=len)
@@ -220,25 +273,11 @@ def verify_terminal_code_sandbox(prompt: str, completion: str, timeout_s: int = 
             ast.parse(src)
         except SyntaxError as exc:
             return {"ok": False, "reason": f"syntax:{exc.msg}", "r_verify": 0.0}
-        if "assert " in src and not re.search(r"\b(?:subprocess|shutil\.rmtree|socket|urllib|requests|os\.system)\b", src):
-            with tempfile.TemporaryDirectory() as td:
-                sp = Path(td) / "snippet.py"
-                sp.write_text(src, encoding="utf-8")
-                try:
-                    proc = subprocess.run(
-                        [sys.executable, "-I", str(sp)],
-                        capture_output=True, text=True, timeout=timeout_s, env=_safe_subprocess_env(),
-                    )
-                    if proc.returncode == 0:
-                        return {"ok": True, "mode": "python_assert_exec", "r_verify": 1.0}
-                    return {"ok": False, "mode": "python_assert_exec", "r_verify": 0.25, "reason": (proc.stderr or "")[-160:]}
-                except subprocess.TimeoutExpired:
-                    return {"ok": False, "mode": "python_assert_exec", "r_verify": 0.0, "reason": "timeout"}
-        return {"ok": True, "mode": "python_ast", "r_verify": 0.85 if len(src) >= 40 else 0.5}
+        return {"ok": False, "mode": "python_ast_only", "r_verify": 0.35 if len(src) >= 40 else 0.15}
     sh_blocks = re.findall(r"```(?:bash|sh|shell)\s*\n(.*?)```", completion or "", re.S | re.I)
     if sh_blocks:
-        return {"ok": len(max(sh_blocks, key=len).strip()) >= 15, "mode": "shell_present", "r_verify": 0.75}
-    return {"ok": len(strip_think(completion)) >= 60, "mode": "text_fallback", "r_verify": 0.5}
+        return {"ok": False, "mode": "shell_ast_only", "r_verify": 0.30 if len(max(sh_blocks, key=len).strip()) >= 15 else 0.0}
+    return {"ok": False, "mode": "no_code_block", "r_verify": 0.0}
 
 
 def compute_v3_reward(
@@ -247,8 +286,9 @@ def compute_v3_reward(
     domain: str,
     gold_ref: str = "",
     allow_cuda: bool = True,
+    test_cases: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Compute unified 7-domain FEQ-V3 reward before group conciseness shaping."""
+    """Compute unified un-gamable FEQ-V3 reward before group conciseness shaping."""
     loop_hit = detect_repetition_loop(completion) is not None
     leak_info = detect_script_leakage(prompt, completion)
     script_leak = bool(leak_info["leak"])
@@ -257,7 +297,7 @@ def compute_v3_reward(
     r_speedup = 0.0
     details: dict[str, Any] = {"script_leak": leak_info}
 
-    if domain == "ml_math":
+    if domain in ("ml_math", "olympiad_math"):
         pred = extract_boxed(completion)
         ok = bool(pred and gold_ref and verify_math_equivalence(pred, gold_ref))
         r_verify = 1.0 if ok else 0.0
@@ -271,8 +311,33 @@ def compute_v3_reward(
         r_verify = float(res.get("r_verify", 0.0))
         r_speedup = float(res.get("r_speedup", 0.0))
         details["kernel"] = res
+    elif domain == "verifiable_code":
+        res = verify_verifiable_code(completion, test_cases or [])
+        r_verify = float(res.get("r_verify", 0.0))
+        details["tests"] = res
+    elif domain in (
+        "verifiable_rust",
+        "verifiable_cpp",
+        "verifiable_blood",
+        "verifiable_js",
+        "verifiable_webgl",
+        "verifiable_zig",
+        "verifiable_go",
+    ):
+        from tools.feq_v3_polyglot import dispatch_polyglot_verifier
+        res = dispatch_polyglot_verifier(domain, completion, test_cases=test_cases)
+        r_verify = float(res.get("r_verify", 0.0))
+        details["polyglot"] = res
+        details["compiler_diag"] = res.get("compiler_diag", "")
+    elif domain == "trinity_grounding":
+        pred = extract_boxed(completion)
+        if str(gold_ref).strip().upper() == "NULL":
+            r_verify = 1.0 if (pred and pred.strip().upper() == "NULL") else 0.0
+        else:
+            r_verify = 1.0 if (pred and verify_math_equivalence(pred, gold_ref)) else 0.0
+        details["pred_boxed"] = pred
     elif domain in ("terminal_code", "engineering_swe"):
-        res = verify_terminal_code_sandbox(prompt, completion)
+        res = verify_terminal_code_sandbox(prompt, completion, test_cases=test_cases)
         r_verify = float(res.get("r_verify", 0.0))
         details["sandbox"] = res
     elif domain == "omniscience_cal":
@@ -402,6 +467,91 @@ def build_decontaminated_splits(
     return train_pool, arena
 
 
+def _load_external_frontier_prompts(max_code: int = 3000, max_math: int = 3000, seed: int = 2026) -> list[dict[str, Any]]:
+    """Load un-gamable hidden-test Python coding + MIT DeepScaleR Olympiad math prompts."""
+    from huggingface_hub import hf_hub_download
+    import pyarrow.parquet as pq
+
+    rng = random.Random(seed)
+    ext: list[dict[str, Any]] = []
+    # 1. open-r1/verifiable-coding-problems-python (hidden stdin/stdout & fn test_cases)
+    try:
+        from datasets import load_dataset
+        ds = load_dataset("open-r1/verifiable-coding-problems-python", split="train")
+        idxs = list(range(len(ds)))
+        rng.shuffle(idxs)
+        taken = 0
+        for idx in idxs:
+            row = ds[idx]
+            vi = row.get("verification_info") or {}
+            tcs = vi.get("test_cases") or []
+            if not tcs:
+                continue
+            ext.append({
+                "id": f"or1code_{row.get('problem_id', idx)}",
+                "domain": "verifiable_code",
+                "prompt": str(row.get("problem_statement", "")),
+                "gold_ref": "",
+                "test_cases": list(tcs)[:16],
+            })
+            taken += 1
+            if taken >= max_code:
+                break
+        print(f"[RLVR-BANK] loaded {taken} open-r1 verifiable_code prompts with hidden tests", flush=True)
+    except Exception as exc:
+        print(f"[RLVR-BANK] WARN: open-r1/verifiable-coding-problems-python unavailable: {exc}", flush=True)
+
+    # 2. agentica-org/DeepScaleR-Preview-Dataset (MIT, 40K AIME/AMC/Omni-MATH)
+    try:
+        jp = hf_hub_download("agentica-org/DeepScaleR-Preview-Dataset", "deepscaler.json", repo_type="dataset")
+        rows = json.loads(Path(jp).read_text(encoding="utf-8"))
+        rng.shuffle(rows)
+        taken = 0
+        for idx, row in enumerate(rows):
+            ans = str(row.get("answer", "") or "").strip()
+            prob = str(row.get("problem", "") or "").strip()
+            if not ans or not prob:
+                continue
+            ext.append({
+                "id": f"dsr_{idx}",
+                "domain": "olympiad_math",
+                "prompt": prob + "\nPut your final answer inside \\boxed{...}.",
+                "gold_ref": ans,
+            })
+            taken += 1
+            if taken >= max_math:
+                break
+        print(f"[RLVR-BANK] loaded {taken} DeepScaleR olympiad_math prompts", flush=True)
+    except Exception as exc:
+        print(f"[RLVR-BANK] WARN: DeepScaleR unavailable: {exc}", flush=True)
+    return ext
+
+
+def load_frontier_rlvr_bank(
+    cache_dir: str | None = None,
+    arena_size: int = 128,
+    include_external: bool = True,
+    max_code: int = 3000,
+    max_math: int = 3000,
+    seed: int = 2026,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Unified V3.2 bank: OpenFrontier + Hidden-Test Polyglot (Rust/C++/Blood/JS/WebGL/Zig/Go) + DeepScaleR."""
+    from tools.feq_v3_polyglot import build_polyglot_systems_tasks, port_stdin_problems_to_polyglot
+
+    train_pool, arena = build_decontaminated_splits(cache_dir=cache_dir, arena_size=arena_size, seed=seed)
+    poly_native = build_polyglot_systems_tasks()
+    if not include_external:
+        return train_pool + poly_native, arena
+    ext = _load_external_frontier_prompts(max_code=max_code, max_math=max_math, seed=seed)
+    py_rows = [r for r in ext if r.get("domain") == "verifiable_code"]
+    ported = port_stdin_problems_to_polyglot(py_rows, max_total=2400, seed=seed)
+    arena_norm = {" ".join(_WORD_RE.findall(r["prompt"].lower())) for r in arena}
+    all_extra = [r for r in (ext + poly_native + ported) if " ".join(_WORD_RE.findall(r["prompt"].lower())) not in arena_norm]
+    train_pool = train_pool + all_extra
+    random.Random(seed + 1).shuffle(train_pool)
+    return train_pool, arena
+
+
 def _self_test(cache_dir: str | None = None) -> int:
     fails = 0
 
@@ -425,15 +575,21 @@ def _self_test(cache_dir: str | None = None) -> int:
     _chk("Gate 2 math_bfs", r_m["reward"] == 1.0 and r_m_bad["reward"] == 0.0 and r_b["reward"] == 1.0,
          f"m={r_m['reward']}/{r_m_bad['reward']} bfs={r_b['reward']}")
 
-    # Gate 3: Sandbox Python execution + kernel AST compile fallback
-    py_ok = "```python\ndef add(a, b): return a + b\nassert add(2, 3) == 5\n```"
-    py_bad = "```python\nassert 1 == 2\n```"
-    r_py1 = compute_v3_reward("Write add", py_ok, "terminal_code", allow_cuda=False)
-    r_py2 = compute_v3_reward("Write add", py_bad, "terminal_code", allow_cuda=False)
+    # Gate 3: Un-gamable hidden test-case verifier + anti-cheat assert cap + kernel AST fallback
+    py_cheat = "```python\ndef solve(): return 1\nassert True\n```"
+    py_pass = "```python\nimport sys\na, b = map(int, sys.stdin.read().split())\nprint(a + b)\n```"
+    py_wrong = "```python\nprint(999)\n```"
+    tcs = [{"type": "stdin_stdout", "input": "2 3\n", "output": "5\n"}, {"type": "stdin_stdout", "input": "10 -4\n", "output": "6\n"}]
+    r_cheat = compute_v3_reward("Sum", py_cheat, "terminal_code", allow_cuda=False)
+    r_vp = compute_v3_reward("Sum", py_pass, "verifiable_code", allow_cuda=False, test_cases=tcs)
+    r_vw = compute_v3_reward("Sum", py_wrong, "verifiable_code", allow_cuda=False, test_cases=tcs)
+    fn_tcs = [{"type": "function_call", "fn_name": "mul", "input": "3\n4\n", "output": "12\n"}]
+    r_fn = compute_v3_reward("Mul", "```python\ndef mul(a, b): return a * b\n```", "verifiable_code", allow_cuda=False, test_cases=fn_tcs)
     k_ok = "```python\nimport triton\n@triton.jit\ndef k(x): pass\nclass ModelNew:\n    def forward(self, x): return x\n```"
     r_k = compute_v3_reward("Optimize", k_ok, "kernel", allow_cuda=False)
-    _chk("Gate 3 sandbox_kernel", r_py1["reward"] == 1.0 and r_py2["reward"] < 0.5 and r_k["r_verify"] == 0.5 and r_k["r_speedup"] == 0.0,
-         f"py={r_py1['reward']}/{r_py2['reward']} k={r_k['r_verify']}")
+    _chk("Gate 3 hidden_tests_anticheat",
+         r_cheat["r_verify"] <= 0.35 and r_vp["reward"] == 1.0 and r_vw["reward"] == 0.0 and r_fn["reward"] == 1.0 and r_k["r_verify"] == 0.5,
+         f"cheat={r_cheat['r_verify']} stdin={r_vp['reward']}/{r_vw['reward']} fn={r_fn['reward']} k={r_k['r_verify']}")
 
     # Gate 4: Loop penalty + accuracy-gated conciseness shaping
     grp = [
