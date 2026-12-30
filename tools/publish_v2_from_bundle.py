@@ -55,7 +55,7 @@ def verify_and_extract_bundle(bundle_path: Path, expected_sha256: str | None, ds
 
 
 def publish_bundle(
-    bundle_path: Path, expected_sha256: str | None, base_feq_repo: str, v2_repo: str, arch: str, cleanup: bool = False
+    bundle_path: Path, expected_sha256: str | None, base_feq_repo: str, v2_repo: str, arch: str, cleanup: bool = False, private: bool = True
 ) -> dict:
     from huggingface_hub import HfApi  # type: ignore[import-not-found]
 
@@ -64,8 +64,8 @@ def publish_bundle(
         res = verify_and_extract_bundle(bundle_path, expected_sha256, work)
         hashes: dict[str, str] = res["manifest"]["files"]
         api = HfApi()
-        api.duplicate_repo(from_id=base_feq_repo, to_id=v2_repo, repo_type="model", private=True, exist_ok=True)
-        if api.model_info(v2_repo).private is not True:
+        api.duplicate_repo(from_id=base_feq_repo, to_id=v2_repo, repo_type="model", private=private, exist_ok=True)
+        if private and api.model_info(v2_repo).private is not True:
             raise RuntimeError(f"SECURITY FAIL: {v2_repo} is not private!")
         api.upload_folder(
             folder_path=str(work / "weights"), path_in_repo="weights", repo_id=v2_repo,
@@ -126,12 +126,13 @@ def main() -> int:
     ap.add_argument("--v2-repo")
     ap.add_argument("--arch", choices=("muse_glimmer", "qwen4_moe"))
     ap.add_argument("--cleanup", action="store_true")
+    ap.add_argument("--public", action="store_true", help="Publish as public instead of default private=True")
     args = ap.parse_args()
     if args.self_test:
         return _self_test()
     if not (args.bundle and args.base_feq_repo and args.v2_repo and args.arch):
         ap.error("--bundle, --base-feq-repo, --v2-repo, --arch are required")
-    publish_bundle(Path(args.bundle), args.expected_sha256, args.base_feq_repo, args.v2_repo, args.arch, args.cleanup)
+    publish_bundle(Path(args.bundle), args.expected_sha256, args.base_feq_repo, args.v2_repo, args.arch, args.cleanup, private=not args.public)
     return 0
 
 
