@@ -177,6 +177,41 @@ def _format_prompt(tok, prompt: str) -> str:
     return f"User: {prompt}\nAssistant: "
 
 
+def _build_qwen4_device_map(model_cls, cfg, gpu_layers: int = 37) -> dict[str, int | str]:
+    """Place PLE (37.3 GiB), visual, mtp & tail layers on CPU RAM; L0..36 + head in BF16 on GPU 0."""
+    from accelerate import init_empty_weights  # type: ignore[import-not-found]
+
+    with init_empty_weights():
+        empty = model_cls(cfg)
+    dmap: dict[str, int | str] = {}
+    for top_name, top_mod in empty.named_children():
+        if top_name == "mtp":
+            dmap["mtp"] = "cpu"
+        elif top_name == "lm_head":
+            dmap["lm_head"] = 0
+        elif top_name == "model":
+            for m_name, m_mod in top_mod.named_children():
+                if m_name == "language_model":
+                    for lm_name, lm_mod in m_mod.named_children():
+                        if lm_name == "layers":
+                            for idx, layer_mod in enumerate(lm_mod):
+                                pfx = f"model.language_model.layers.{idx}"
+                                if idx == 1 and hasattr(layer_mod, "ple"):
+                                    for c_name, _ in layer_mod.named_children():
+                                        dmap[f"{pfx}.{c_name}"] = "cpu" if c_name == "ple" else 0
+                                elif idx < gpu_layers:
+                                    dmap[pfx] = 0
+                                else:
+                                    dmap[pfx] = "cpu"
+                        else:
+                            dmap[f"model.language_model.{lm_name}"] = 0
+                else:
+                    dmap[f"model.{m_name}"] = "cpu"
+        else:
+            dmap[top_name] = 0
+    return dmap
+
+
 def _load_model_and_peft(args: argparse.Namespace, vram_gb: float):
     import torch  # type: ignore[import-not-found]
     import transformers  # type: ignore[import-not-found]
@@ -189,32 +224,43 @@ def _load_model_and_peft(args: argparse.Namespace, vram_gb: float):
     tok = AutoTokenizer.from_pretrained(args.model_id, trust_remote_code=True)
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    kwargs: dict = {
-        "torch_dtype": torch.bfloat16,
-        "device_map": "auto",
-        "max_memory": {0: f"{max(8, int(vram_gb * 0.85))}GiB", "cpu": "120GiB"},
-        "trust_remote_code": True,
-        "low_cpu_mem_usage": True,
-    }
-    if args.load_in_4bit:
-        kwargs["quantization_config"] = BitsAndBytesConfig(
-            load_in_4bit=True,
-            bnb_4bit_quant_type="nf4",
-            bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch.bfloat16,
-            llm_int8_skip_modules=["lm_head", "vision_tower", "visual", "mtp"],
-        )
     cls_name = spec["cls"] if spec else None
     model_cls = getattr(transformers, cls_name, None) if cls_name else None
     if model_cls is None:
         model_cls = getattr(transformers, "AutoModelForImageTextToText", AutoModelForCausalLM) if spec else AutoModelForCausalLM
-    print(f"[LOAD] arch={arch} cls={model_cls.__name__} 4bit={args.load_in_4bit} vram={vram_gb:.1f} GiB", flush=True)
+    use_4bit = bool(args.load_in_4bit)
+    kwargs: dict = {
+        "torch_dtype": torch.bfloat16,
+        "trust_remote_code": True,
+        "low_cpu_mem_usage": True,
+    }
+    if arch == "qwen4_moe" and vram_gb >= 70.0:
+        use_4bit = False
+        kwargs["device_map"] = _build_qwen4_device_map(model_cls, cfg, gpu_layers=37)
+        print("[LOAD] arch=qwen4_moe pure_bf16 hybrid_cpu_ple (37/40 layers on GPU 0, PLE+visual+mtp+L37..39 on CPU)", flush=True)
+    else:
+        kwargs["device_map"] = "auto"
+        kwargs["max_memory"] = {0: f"{max(8, int(vram_gb * 0.85))}GiB", "cpu": "120GiB"}
+        if use_4bit:
+            kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_quant_type="nf4",
+                bnb_4bit_use_double_quant=True,
+                bnb_4bit_compute_dtype=torch.bfloat16,
+                llm_int8_skip_modules=["lm_head", "vision_tower", "visual", "mtp"],
+            )
+        print(f"[LOAD] arch={arch} cls={model_cls.__name__} 4bit={use_4bit} vram={vram_gb:.1f} GiB", flush=True)
     model = model_cls.from_pretrained(args.model_id, **kwargs)
     model.config.use_cache = False
-    if args.load_in_4bit:
+    if hasattr(model.config, "text_config") and hasattr(model.config.text_config, "use_cache"):
+        model.config.text_config.use_cache = False
+    if use_4bit:
         model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
     else:
-        model.gradient_checkpointing_enable()
+        if hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
+        if hasattr(model, "enable_input_require_grads"):
+            model.enable_input_require_grads()
     target = spec["regex"] if spec else "all-linear"
     peft_cfg = LoraConfig(r=args.lora_r, lora_alpha=args.lora_alpha, lora_dropout=0.05, target_modules=target, task_type="CAUSAL_LM")
     model = get_peft_model(model, peft_cfg)
@@ -272,7 +318,7 @@ def _seq_logprob(model, input_ids_list: list[int], prompt_len: int):
     ids = torch.tensor([input_ids_list], dtype=torch.long, device=dev)
     out = model(input_ids=ids, use_cache=False)
     logits = out.logits[:, :-1, :].float()
-    targets = ids[:, 1:]
+    targets = ids[:, 1:].to(logits.device)
     logp_all = F.log_softmax(logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
     start = max(0, prompt_len - 1)
     comp_logp = logp_all[0, start:]
