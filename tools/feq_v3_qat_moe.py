@@ -89,12 +89,21 @@ def make_int8_qwen4_experts_cls():
             tk_wt = top_k_weights.reshape(-1, top_k_weights.shape[-1])
             final_h = torch.zeros_like(h2)
             with torch.no_grad():
-                expert_mask = F.one_hot(tk_idx, num_classes=self.num_experts).permute(2, 1, 0)
-                active_ids = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero(as_tuple=False).view(-1).tolist()
-            if not active_ids:
-                return final_h.reshape(orig_shape)
-            for exp_t in active_ids:
-                top_x, token_idx = torch.where(expert_mask[exp_t])
+                flat_exp = tk_idx.reshape(-1)
+                flat_wt = tk_wt.reshape(-1)
+                flat_tok = torch.arange(h2.shape[0], device=h2.device).repeat_interleave(tk_idx.shape[1])
+                order = torch.argsort(flat_exp, stable=False)
+                s_exp = flat_exp[order]
+                s_tok = flat_tok[order]
+                s_wt = flat_wt[order]
+                counts = torch.bincount(s_exp, minlength=self.num_experts).tolist()
+            offset = 0
+            for exp_t, cnt in enumerate(counts):
+                if cnt == 0:
+                    continue
+                token_idx = s_tok[offset : offset + cnt]
+                wt = s_wt[offset : offset + cnt].unsqueeze(-1).to(orig_dtype)
+                offset += cnt
                 cur_state = h2[token_idx]
                 gu_w = dequantize_rowwise_int8(self.gate_up_q[exp_t], self.gate_up_s[exp_t], orig_dtype)
                 dn_w = dequantize_rowwise_int8(self.down_q[exp_t], self.down_s[exp_t], orig_dtype)
@@ -108,7 +117,6 @@ def make_int8_qwen4_experts_cls():
                     gate, up = gu_out.chunk(2, dim=-1)
                     mid = self.act_fn(gate) * up
                     out = mid @ dn_w
-                wt = tk_wt[token_idx, top_x, None].to(orig_dtype)
                 final_h.index_add_(0, token_idx, (out * wt).to(orig_dtype))
             return final_h.reshape(orig_shape)
 

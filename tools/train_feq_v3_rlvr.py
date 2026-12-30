@@ -471,25 +471,30 @@ def _set_eval_cache(model, enable: bool) -> None:
 
 
 def _seq_logprob_chunked(model, input_ids_list: list[int], prompt_len: int, chunk: int = 256):
-    """Exact completion-only sum & token count log-prob with 256-token chunked CE."""
+    """Exact completion-only sum & token count log-prob with logits_to_keep + 256-tok chunked CE."""
     import torch  # type: ignore[import-not-found]
     import torch.nn.functional as F  # type: ignore[import-not-found]
 
     emb = model.get_input_embeddings()
     dev = emb.weight.device
     ids = torch.tensor([input_ids_list], dtype=torch.long, device=dev)
-    logits = model(input_ids=ids, use_cache=False).logits
     start = max(0, prompt_len - 1)
     n_tok = max(0, len(input_ids_list) - 1 - start)
+    if n_tok == 0:
+        return torch.zeros((), dtype=torch.float32, device=dev), 0
+    keep = n_tok + 1
+    try:
+        logits = model(input_ids=ids, use_cache=False, logits_to_keep=keep).logits
+    except TypeError:
+        logits = model(input_ids=ids, use_cache=False).logits
+    l_off = 0 if logits.shape[1] == keep else start
     total_lp = None
     for s in range(0, n_tok, chunk):
         e = min(s + chunk, n_tok)
-        l_ch = logits[0, start + s : start + e, :].float()
+        l_ch = logits[0, l_off + s : l_off + e, :].float()
         t_ch = ids[0, start + 1 + s : start + 1 + e].to(l_ch.device)
         ch_lp = -F.cross_entropy(l_ch, t_ch, reduction="sum")
         total_lp = ch_lp if total_lp is None else (total_lp + ch_lp)
-    if total_lp is None:
-        return logits[0, 0, 0].float() * 0.0, 0
     return total_lp, n_tok
 
 
@@ -573,23 +578,39 @@ def generate_batched_rollouts(
     top_p: float = 0.95,
     max_prompt_len: int = 4096,
     long_prompt_len: int = 32768,
+    max_batch_tokens: int = 4096,
     round_idx: int = 1,
     seed: int = 2026,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Left-padded batched GPU rollouts; runs 16k-28k long_context at batch=1, 32K ctx."""
+    """Length-sorted dynamic token-budget GPU rollouts with logits_to_keep=1."""
     import torch  # type: ignore[import-not-found]
 
     dev = model.get_input_embeddings().weight.device
+    sys_keep = rsi_system_keep_prob(round_idx)
     short_jobs, long_jobs = [], []
-    for pr in prompts:
+    for p_idx, pr in enumerate(prompts):
         is_long = (pr.get("domain") == "long_context") or (len(pr.get("prompt", "")) > 12000)
+        plen_cap = long_prompt_len if is_long else max_prompt_len
         for gi in range(group_size):
-            (long_jobs if is_long else short_jobs).append((pr, gi))
-    batches: list[tuple[list[tuple[dict[str, Any], int]], int]] = []
-    for off in range(0, len(short_jobs), batch_size):
-        batches.append((short_jobs[off : off + batch_size], max_prompt_len))
-    for job in long_jobs:
-        batches.append(([job], long_prompt_len))
+            rng_s = random.Random(seed + round_idx * 17 + p_idx * 31 + gi)
+            fmt = _format_prompt(tok, pr["prompt"], RSI_SYSTEM_PROMPT if rng_s.random() < sys_keep else None)
+            tok_len = len(tok(fmt, truncation=True, max_length=plen_cap)["input_ids"])
+            entry = (pr, gi, fmt, tok_len)
+            (long_jobs if is_long else short_jobs).append(entry)
+
+    short_jobs.sort(key=lambda x: x[3])
+    batches: list[tuple[list[tuple[Any, ...]], int, bool]] = []
+    cur: list[tuple[Any, ...]] = []
+    for entry in short_jobs:
+        cand_max = max(cur[-1][3], entry[3]) if cur else entry[3]
+        if cur and (len(cur) >= batch_size or (len(cur) + 1) * cand_max > max_batch_tokens):
+            batches.append((cur, max_prompt_len, False))
+            cur = []
+        cur.append(entry)
+    if cur:
+        batches.append((cur, max_prompt_len, False))
+    for entry in long_jobs:
+        batches.append(([entry], long_prompt_len, True))
 
     t0 = time.time()
     total_new = 0
@@ -598,17 +619,16 @@ def generate_batched_rollouts(
     _set_eval_cache(model, True)
     try:
         with torch.no_grad():
-            for chunk, plen in batches:
-                sys_keep = rsi_system_keep_prob(round_idx)
-                rng_s = random.Random(seed + round_idx * 17 + len(results))
-                txts = [_format_prompt(tok, p["prompt"], RSI_SYSTEM_PROMPT if rng_s.random() < sys_keep else None) for p, _ in chunk]
+            for chunk, plen, is_l in batches:
+                txts = [e[2] for e in chunk]
                 enc = tok(txts, return_tensors="pt", padding=True, truncation=True, max_length=plen).to(dev)
                 in_len = int(enc["input_ids"].shape[1])
-                gen = model.generate(
-                    **enc, max_new_tokens=max_new, do_sample=True,
-                    temperature=temp, top_p=top_p, use_cache=True, pad_token_id=tok.pad_token_id,
-                )
-                for bi, (pr, gi) in enumerate(chunk):
+                gen_kw = dict(max_new_tokens=max_new, do_sample=True, temperature=temp, top_p=top_p, use_cache=True, pad_token_id=tok.pad_token_id)
+                try:
+                    gen = model.generate(**enc, logits_to_keep=1, **gen_kw)
+                except TypeError:
+                    gen = model.generate(**enc, **gen_kw)
+                for bi, (pr, gi, _fmt, _tl) in enumerate(chunk):
                     p_ids = enc["input_ids"][bi][enc["attention_mask"][bi] == 1].tolist()
                     c_ids = gen[bi, in_len:].tolist()
                     while c_ids and c_ids[-1] == tok.pad_token_id:
@@ -620,6 +640,9 @@ def generate_batched_rollouts(
                         "gold_ref": pr.get("gold_ref", ""), "test_cases": pr.get("test_cases"),
                         "group_idx": gi, "prompt_ids": p_ids, "comp_ids": c_ids, "completion": comp_txt,
                     })
+                del gen, enc
+                if is_l or (dev.type == "cuda" and torch.cuda.memory_allocated(dev) > 55 * 1024**3):
+                    torch.cuda.empty_cache()
     finally:
         _set_eval_cache(model, False)
     dt = max(1e-3, time.time() - t0)
@@ -875,19 +898,27 @@ def _run_phase1b_probe(model, tok, opt, qat_ctrl, train_pool, args, load_info: d
     opt.zero_grad(set_to_none=True)
     qat_ctrl.invalidate_cache()
     peak_bwd_gb = round(torch.cuda.max_memory_allocated() / (1024**3), 3)
+    del lp, enc
+    gc.collect()
+    torch.cuda.empty_cache()
+    alloc_post_gc = round(torch.cuda.memory_allocated() / (1024**3), 3)
     if bad_grads:
         raise RuntimeError(f"Phase 1B grad check failed ({len(bad_grads)} bad): {bad_grads[:5]}")
+    print(f"[PHASE1B] Step 1 QAT-STE bwd PASS | peak_bwd={peak_bwd_gb} GiB | alloc_after_gc={alloc_post_gc} GiB | bad_grads=0", flush=True)
 
-    # 2. Benchmark batched rollout tok/s at B=8 and B=16
-    bench_prompts = train_pool[:2]
-    _, s8 = generate_batched_rollouts(model, tok, bench_prompts, group_size=4, max_new=128, batch_size=8)
-    _, s16 = generate_batched_rollouts(model, tok, train_pool[:4], group_size=4, max_new=128, batch_size=16)
+    # 2. Benchmark batched rollout tok/s on short-to-medium prompts (dynamic token budget)
+    short_pool = [p for p in train_pool if p.get("domain") != "long_context" and len(p.get("prompt", "")) <= 1200] or train_pool
+    _, s8 = generate_batched_rollouts(model, tok, short_pool[:2], group_size=4, max_new=128, batch_size=8)
+    print(f"[PHASE1B] Step 2a rollout_b8: {s8}", flush=True)
+    _, s16 = generate_batched_rollouts(model, tok, short_pool[:4], group_size=4, max_new=128, batch_size=16)
+    print(f"[PHASE1B] Step 2b rollout_b16: {s16}", flush=True)
     torch.cuda.empty_cache()
 
     # 3. Live CUDA kernel verifier subprocess coexistence test
     ref_p = "```python\nimport torch, torch.nn as nn\nclass Model(nn.Module):\n    def forward(self, x): return x * 2.0\ndef get_inputs(): return [torch.randn(1024, 1024)]\n```"
     cand_c = "```python\n# cuda coexistence probe\nimport torch, torch.nn as nn\nclass ModelNew(nn.Module):\n    def forward(self, x): return torch.add(x, x)\n```"
     k_res = verify_kernel_live(ref_p, cand_c, timeout_s=30, allow_cuda=True)
+    print(f"[PHASE1B] Step 3 cuda_verifier_coexist: {k_res}", flush=True)
 
     # 4. Mini 2-prompt x G=4 smoke macro-round
     t_r0 = time.time()
@@ -898,7 +929,10 @@ def _run_phase1b_probe(model, tok, opt, qat_ctrl, train_pool, args, load_info: d
     smoke_args.policy_epochs = 1
     smoke_args.grad_accum = 2
     smoke_args.qat_start_round = 1
-    g_step, m_smoke = run_rlvr_round(model, tok, opt, qat_ctrl, 1, train_pool[:2], smoke_args, 0)
+    smoke_args.rsi_passes = 0
+    smoke_args.compiler_repair = False
+    g_step, m_smoke = run_rlvr_round(model, tok, opt, qat_ctrl, 1, short_pool[:2], smoke_args, 0)
+    print(f"[PHASE1B] Step 4 smoke_round PASS | steps={g_step} | wall_s={round(time.time() - t_r0, 2)}", flush=True)
     smoke_wall_s = round(time.time() - t_r0, 2)
     sec_per_step = round(smoke_wall_s / max(1, g_step), 2)
     from tools.feq_v3_polyglot import probe_installed_toolchains
@@ -982,6 +1016,28 @@ def _validate_pipeline(cache_dir: str | None = None) -> int:
     _ensure_language_model_first_for_device(mock_m, torch.device("cpu"))
     first_key = next(iter(mock_m._modules.keys()))
     _chk("Gate 5 curriculum", "kernel" not in curriculum_domains_for_round(1) and "kernel" in curriculum_domains_for_round(4) and "omniscience_cal" in curriculum_domains_for_round(8) and first_key == "language_model", f"first={first_key}")
+    # Verify logits_to_keep completion-only slice matches full logits logprob exactly
+    class _MockLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = torch.nn.Embedding(32, 8)
+            self.lm_head = torch.nn.Linear(8, 32, bias=False)
+        def get_input_embeddings(self): return self.emb
+        def forward(self, input_ids, use_cache=False, logits_to_keep=0):
+            h = self.emb(input_ids)
+            if logits_to_keep and logits_to_keep > 0:
+                h = h[:, -logits_to_keep:, :]
+            return argparse.Namespace(logits=self.lm_head(h))
+    class _MockLMFull(_MockLM):
+        def forward(self, input_ids, use_cache=False):
+            return argparse.Namespace(logits=self.lm_head(self.emb(input_ids)))
+    torch.manual_seed(7)
+    mlm_k = _MockLM()
+    mlm_f = _MockLMFull()
+    mlm_f.load_state_dict(mlm_k.state_dict())
+    lp_k, nt_k = _seq_logprob_chunked(mlm_k, [1, 3, 5, 7, 9, 11], prompt_len=3)
+    lp_f, nt_f = _seq_logprob_chunked(mlm_f, [1, 3, 5, 7, 9, 11], prompt_len=3)
+    assert nt_k == nt_f == 3 and abs(float((lp_k - lp_f).item())) < 1e-5, (lp_k, lp_f, nt_k, nt_f)
 
     # Gate 6: Decontaminated split loads cleanly (if cache exists)
     if cache_dir and (Path(cache_dir) / "data" / "default" / "train-00000-of-00001.parquet").exists():

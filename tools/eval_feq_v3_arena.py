@@ -125,7 +125,10 @@ def eval_backend_hf_gpu(
                 enc = tok(_format_prompt(tok, item["prompt"]), return_tensors="pt", truncation=True, max_length=plen).to(dev)
                 in_len = int(enc["input_ids"].shape[1])
                 t0 = time.time()
-                gen = model.generate(**enc, max_new_tokens=max_new, do_sample=False, use_cache=True, pad_token_id=tok.pad_token_id)
+                try:
+                    gen = model.generate(**enc, max_new_tokens=max_new, do_sample=False, use_cache=True, logits_to_keep=1, pad_token_id=tok.pad_token_id)
+                except TypeError:
+                    gen = model.generate(**enc, max_new_tokens=max_new, do_sample=False, use_cache=True, pad_token_id=tok.pad_token_id)
                 dt = max(1e-3, time.time() - t0)
                 c_ids = gen[0, in_len:].tolist()
                 txt = tok.decode(c_ids, skip_special_tokens=True)
