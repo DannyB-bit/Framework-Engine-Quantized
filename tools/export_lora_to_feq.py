@@ -231,6 +231,16 @@ def load_lora_deltas(adapter_dir: str | Path) -> tuple[dict[str, tuple], float]:
     return out, scale
 
 
+def load_stacked_lora_deltas(adapter_dirs: list[Path]) -> dict[str, list[tuple]]:
+    """Load one or more PEFT adapter dirs and return {wkey: [(A, B, scale), ...]}."""
+    stacked: dict[str, list[tuple]] = {}
+    for ad in adapter_dirs:
+        deltas, scale = load_lora_deltas(ad)
+        for wkey, (a, b) in deltas.items():
+            stacked.setdefault(wkey, []).append((a, b, scale))
+    return stacked
+
+
 def _merge_fp32(w_bf16, lora_pair, scale: float):
     """Merge W_bf16 + scale * (B @ A) strictly in FP32."""
     import torch  # type: ignore[import-not-found]
@@ -243,6 +253,22 @@ def _merge_fp32(w_bf16, lora_pair, scale: float):
         if dw.shape != w.shape:
             raise ValueError(f"LoRA delta shape {tuple(dw.shape)} != weight shape {tuple(w.shape)}")
         w = w.to(dev) + dw
+    return w
+
+
+def _merge_fp32_stacked(w_bf16, entries: list[tuple] | None):
+    """Merge W_bf16 + sum_k scale_k * (B_k @ A_k) strictly in FP32."""
+    import torch  # type: ignore[import-not-found]
+
+    w = w_bf16.to(torch.float32)
+    if entries:
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        w = w.to(dev)
+        for a, b, scale in entries:
+            dw = (b.to(dev, torch.float32) @ a.to(dev, torch.float32)) * float(scale)
+            if dw.shape != w.shape:
+                raise ValueError(f"LoRA delta shape {tuple(dw.shape)} != weight shape {tuple(w.shape)}")
+            w = w + dw
     return w
 
 
@@ -271,16 +297,16 @@ class _ShardStreamer:
 
 
 def export_muse_glimmer(
-    base_model: str, adapter_dir: Path, base_feq_manifest: Path, out_dir: Path, repo_id: str
+    base_model: str, adapter_dirs: list[Path], base_feq_manifest: Path, out_dir: Path, repo_id: str, version_tag: str = "V2"
 ) -> dict:
     """Export all 52 attn_q4_256/layer_XX.q4_256 files (43,264,000 B exact each)."""
-    deltas, scale = load_lora_deltas(adapter_dir)
+    stacked = load_stacked_lora_deltas(adapter_dirs)
     expected_keys = {
         f"model.language_model.layers.{l}.self_attn.{p}.weight"
         for l in range(MG_LAYERS)
         for p, _, _ in MG_ATTN_PROJS
     }
-    extra = set(deltas.keys()) - expected_keys
+    extra = set(stacked.keys()) - expected_keys
     if extra:
         raise RuntimeError(f"Unexpected non-attention LoRA keys in Muse-Glimmer adapter: {sorted(extra)[:5]}")
     streamer = _ShardStreamer(base_model)
@@ -298,7 +324,7 @@ def export_muse_glimmer(
             w_raw = streamer.get_tensor(wkey)
             if tuple(w_raw.shape) != (exp_r, exp_c):
                 raise ValueError(f"{wkey}: expected {(exp_r, exp_c)}, got {tuple(w_raw.shape)}")
-            w_merged = _merge_fp32(w_raw, deltas.get(wkey), scale)
+            w_merged = _merge_fp32_stacked(w_raw, stacked.get(wkey))
             blob, snr_db, cos = encode_q4_256_matrix(w_merged)
             chunks.append(blob)
             l_snrs.append(snr_db)
@@ -316,29 +342,29 @@ def export_muse_glimmer(
         layer_sha[lp.name] = dig
         layer_stats.append({"layer": l, "attn_q4_snr": avg_s, "attn_q4_cos": avg_c, "sha256": dig})
         if l in (0, 10, 25, 40, 51):
-            print(f"  [MG V2] layer_{l:02d}.q4_256: {len(layer_blob):,} B  SNR={avg_s:.3f} dB  cos={avg_c:.5f}", flush=True)
+            print(f"  [MG {version_tag}] layer_{l:02d}.q4_256: {len(layer_blob):,} B  SNR={avg_s:.3f} dB  cos={avg_c:.5f}", flush=True)
     manifest = json.loads(base_feq_manifest.read_text(encoding="utf-8"))
     manifest["repo_id"] = repo_id
-    manifest["version"] = "V2"
-    manifest["post_training"] = "OpenFrontier-10K Anti-Loop DPO (240 pure loop_detected:* pairs, self_attn QLoRA)"
+    manifest["version"] = version_tag
+    manifest["post_training"] = f"OpenFrontier-10K {version_tag} ({len(adapter_dirs)} stacked adapter(s))"
     manifest["avg_q4_256_snr_db"] = round(sum(snrs) / len(snrs), 3)
     manifest["attn_q4_sha256"] = layer_sha
-    manifest["layers_v2"] = layer_stats
+    manifest[f"layers_{version_tag.lower()}"] = layer_stats
     mp = out_dir / "weights" / "manifest.json"
     mp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    return {"arch": "muse_glimmer", "modified_tensors": len(deltas), "layers_exported": MG_LAYERS, "avg_snr_db": manifest["avg_q4_256_snr_db"], "manifest": str(mp)}
+    return {"arch": "muse_glimmer", "version": version_tag, "modified_tensors": len(stacked), "layers_exported": MG_LAYERS, "avg_snr_db": manifest["avg_q4_256_snr_db"], "manifest": str(mp)}
 
 
 def export_qwen4_moe(
-    base_model: str, adapter_dir: Path, base_feq_dir: Path, out_dir: Path
+    base_model: str, adapter_dirs: list[Path], base_feq_dir: Path, out_dir: Path, version_tag: str = "V2"
 ) -> dict:
     """Patch dense_q4_256.bin in place at exact manifest_dense_q4_256.json offsets."""
-    deltas, scale = load_lora_deltas(adapter_dir)
+    stacked = load_stacked_lora_deltas(adapter_dirs)
     man_in = base_feq_dir / "weights" / "q4_256" / "manifest_dense_q4_256.json"
     blob_in = base_feq_dir / "weights" / "q4_256" / "dense_q4_256.bin"
     manifest = json.loads(man_in.read_text(encoding="utf-8"))
     tmap: dict[str, dict] = manifest["tensors"]
-    missing = sorted(set(deltas.keys()) - set(tmap.keys()))
+    missing = sorted(set(stacked.keys()) - set(tmap.keys()))
     if missing:
         raise KeyError(f"LoRA keys missing from manifest_dense_q4_256.json: {missing[:5]}")
     q4_out_dir = out_dir / "weights" / "q4_256"
@@ -349,26 +375,27 @@ def export_qwen4_moe(
     streamer = _ShardStreamer(base_model)
     stats: list[dict] = []
     with blob_out.open("r+b") as wf:
-        for i, wkey in enumerate(sorted(deltas.keys())):
+        for i, wkey in enumerate(sorted(stacked.keys())):
             ent = tmap[wkey]
             off, nb = int(ent["offset"]), int(ent["nbytes"])
             w_raw = streamer.get_tensor(wkey)
-            w_merged = _merge_fp32(w_raw, deltas[wkey], scale)
+            w_merged = _merge_fp32_stacked(w_raw, stacked[wkey])
             blob, snr_db, cos = encode_q4_256_matrix(w_merged)
             if len(blob) != nb:
                 raise RuntimeError(f"{wkey}: encoded {len(blob)} B != manifest {nb} B")
             wf.seek(off)
             wf.write(blob)
             stats.append({"tensor": wkey, "offset": off, "nbytes": nb, "snr_db": round(snr_db, 3), "cos": round(cos, 5)})
-            if i % 50 == 0 or i == len(deltas) - 1:
-                print(f"  [QW4 V2] {i + 1}/{len(deltas)} {wkey}: {nb:,} B  SNR={snr_db:.3f} dB  cos={cos:.5f}", flush=True)
+            if i % 50 == 0 or i == len(stacked) - 1:
+                print(f"  [QW4 {version_tag}] {i + 1}/{len(stacked)} {wkey}: {nb:,} B  SNR={snr_db:.3f} dB  cos={cos:.5f}", flush=True)
             del w_raw, w_merged
     dig = sha256_file(blob_out)
     avg_s = round(sum(s["snr_db"] for s in stats) / len(stats), 3)
     avg_c = round(sum(s["cos"] for s in stats) / len(stats), 5)
     receipt = {
         "arch": "qwen4_moe",
-        "version": "V2",
+        "version": version_tag,
+        "stacked_adapters": [str(p) for p in adapter_dirs],
         "modified_tensors": len(stats),
         "dense_q4_256_bytes": blob_out.stat().st_size,
         "dense_q4_256_sha256": dig,
@@ -376,7 +403,7 @@ def export_qwen4_moe(
         "avg_modified_cos": avg_c,
         "sample_tensors": stats[:5] + stats[-5:],
     }
-    rp = q4_out_dir / "v2_export_receipt.json"
+    rp = q4_out_dir / f"{version_tag.lower()}_export_receipt.json"
     rp.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     shutil.copy2(man_in, q4_out_dir / "manifest_dense_q4_256.json")
     return receipt
@@ -412,13 +439,22 @@ def _self_test() -> int:
     # Gate 3: row distinctness
     row_bytes = [blob[r * 260 : (r + 1) * 260] for r in range(8)]
     assert len(set(row_bytes)) == 8, "Gate 3 fail: rows collapsed"
-    # Gate 4: LoRA FP64 merge check
+    # Gate 4: LoRA FP64 single + stacked 2-adapter merge check
     w = rng.normal(0.0, 0.02, size=(16, 256)).astype(np.float32)
-    a = rng.normal(0.0, 0.01, size=(4, 256)).astype(np.float32)
-    b = rng.normal(0.0, 0.01, size=(16, 4)).astype(np.float32)
-    ref_m = w.astype(np.float64) + 2.0 * (b.astype(np.float64) @ a.astype(np.float64))
-    got_m = (w + 2.0 * (b @ a)).astype(np.float64)
+    a1 = rng.normal(0.0, 0.01, size=(4, 256)).astype(np.float32)
+    b1 = rng.normal(0.0, 0.01, size=(16, 4)).astype(np.float32)
+    a2 = rng.normal(0.0, 0.01, size=(4, 256)).astype(np.float32)
+    b2 = rng.normal(0.0, 0.01, size=(16, 4)).astype(np.float32)
+    ref_m = w.astype(np.float64) + 2.0 * (b1.astype(np.float64) @ a1.astype(np.float64))
+    got_m = (w + 2.0 * (b1 @ a1)).astype(np.float64)
     assert float(np.max(np.abs(ref_m - got_m))) < 1e-5, "Gate 4 fail: LoRA merge err"
+    import torch  # type: ignore[import-not-found]
+    ref_s = ref_m + 1.5 * (b2.astype(np.float64) @ a2.astype(np.float64))
+    got_s = _merge_fp32_stacked(
+        torch.from_numpy(w),
+        [(torch.from_numpy(a1), torch.from_numpy(b1), 2.0), (torch.from_numpy(a2), torch.from_numpy(b2), 1.5)],
+    ).cpu().numpy().astype(np.float64)
+    assert float(np.max(np.abs(ref_s - got_s))) < 1e-5, "Gate 4 fail: stacked LoRA merge err"
     # Gate 5: offset patch + SHA-256 roundtrip
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "mini.bin"
@@ -440,20 +476,22 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--arch", choices=("muse_glimmer", "qwen4_moe"))
     ap.add_argument("--base-model")
-    ap.add_argument("--adapter-dir")
+    ap.add_argument("--adapter-dir", action="append", help="Repeatable for stacking V2+V3 adapters")
     ap.add_argument("--base-feq-dir")
     ap.add_argument("--base-feq-manifest")
     ap.add_argument("--out-dir")
     ap.add_argument("--repo-id", default="")
+    ap.add_argument("--version-tag", default="V2")
     args = ap.parse_args()
     if args.self_test:
         return _self_test()
     if not (args.arch and args.base_model and args.adapter_dir and args.out_dir):
         ap.error("--arch, --base-model, --adapter-dir, --out-dir are required")
+    ad_paths = [Path(p) for p in args.adapter_dir]
     if args.arch == "muse_glimmer":
-        res = export_muse_glimmer(args.base_model, Path(args.adapter_dir), Path(args.base_feq_manifest), Path(args.out_dir), args.repo_id)
+        res = export_muse_glimmer(args.base_model, ad_paths, Path(args.base_feq_manifest), Path(args.out_dir), args.repo_id, args.version_tag)
     else:
-        res = export_qwen4_moe(args.base_model, Path(args.adapter_dir), Path(args.base_feq_dir), Path(args.out_dir))
+        res = export_qwen4_moe(args.base_model, ad_paths, Path(args.base_feq_dir), Path(args.out_dir), args.version_tag)
     print(json.dumps(res, indent=2))
     return 0
 
