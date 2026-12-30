@@ -41,8 +41,8 @@ ARCH_SPECS = {
         "cls": "MuseGlimmerForConditionalGeneration",
     },
     "qwen4_moe": {
-        "regex": r".*language_model\.layers\.(?:[0-9]|[12][0-9]|3[0-6])\.(?:(?:self_attn\.(?:q_proj|k_proj|v_proj|o_proj))|(?:linear_attn\.(?:in_proj_qkv|in_proj_z|out_proj))|(?:mlp\.shared_expert\.(?:gate_proj|up_proj|down_proj)))$",
-        "expected_modules": 231,
+        "regex": r".*language_model\.layers\.(?:[0-9]|[12][0-9]|3[0-3])\.(?:(?:self_attn\.(?:q_proj|k_proj|v_proj|o_proj))|(?:linear_attn\.(?:in_proj_qkv|in_proj_z|out_proj))|(?:mlp\.shared_expert\.(?:gate_proj|up_proj|down_proj)))$",
+        "expected_modules": 212,
         "cls": "Qwen4MoeForConditionalGeneration",
     },
 }
@@ -292,8 +292,8 @@ def _load_model_and_peft(args: argparse.Namespace, vram_gb: float):
     }
     if arch == "qwen4_moe" and vram_gb >= 70.0:
         use_4bit = False
-        kwargs["device_map"] = _build_qwen4_device_map(model_cls, cfg, gpu_layers=37)
-        print("[LOAD] arch=qwen4_moe pure_bf16 hybrid_cpu_ple (37/40 layers on GPU 0, PLE+visual+mtp+L37..39 on CPU)", flush=True)
+        kwargs["device_map"] = _build_qwen4_device_map(model_cls, cfg, gpu_layers=34)
+        print("[LOAD] arch=qwen4_moe pure_bf16 hybrid_cpu_ple (34/40 layers on GPU 0, PLE+visual+mtp+L34..39 on CPU)", flush=True)
     else:
         kwargs["device_map"] = "auto"
         kwargs["max_memory"] = {0: f"{max(8, int(vram_gb * 0.85))}GiB", "cpu": "120GiB"}
@@ -374,19 +374,27 @@ def _set_eval_cache(model, enable: bool) -> None:
 
 
 def _seq_logprob(model, input_ids_list: list[int], prompt_len: int):
-    """Exact sum & mean completion log-probability from live forward pass."""
+    """Exact sum & mean completion log-probability using 256-token chunked cross_entropy."""
     import torch  # type: ignore[import-not-found]
     import torch.nn.functional as F  # type: ignore[import-not-found]
 
     dev = _input_device(model)
     ids = torch.tensor([input_ids_list], dtype=torch.long, device=dev)
     out = model(input_ids=ids, use_cache=False)
-    logits = out.logits[:, :-1, :].float()
-    targets = ids[:, 1:].to(logits.device)
-    logp_all = F.log_softmax(logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+    logits = out.logits
     start = max(0, prompt_len - 1)
-    comp_logp = logp_all[0, start:]
-    return comp_logp.sum(), comp_logp.mean()
+    n_tok = max(0, len(input_ids_list) - 1 - start)
+    total_logp = None
+    for s in range(0, n_tok, 256):
+        e = min(s + 256, n_tok)
+        l_ch = logits[0, start + s : start + e, :].float()
+        t_ch = ids[0, start + 1 + s : start + 1 + e].to(l_ch.device)
+        ch_lp = -F.cross_entropy(l_ch, t_ch, reduction="sum")
+        total_logp = ch_lp if total_logp is None else (total_logp + ch_lp)
+    if total_logp is None:
+        z = logits[0, 0, 0].float() * 0.0
+        return z, z
+    return total_logp, total_logp / float(max(1, n_tok))
 
 
 def _eval_dpo_pairs(model, pairs: list[dict], beta: float) -> dict:
@@ -575,6 +583,7 @@ def _run_anti_loop_dpo(args: argparse.Namespace, model, tok, arch: str) -> None:
                 opt.step()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
                 step += 1
                 rec = {
                     "step": step,
@@ -591,6 +600,11 @@ def _run_anti_loop_dpo(args: argparse.Namespace, model, tok, arch: str) -> None:
                 print(f"  [STEP {step:02d}/{total_steps}] ep={ep+1} loss={rec['loss']:.4f} dpo={rec['dpo_loss']:.4f} nll={rec['nll_loss']:.4f} margin={rec['margin']:+.4f} gn={rec['grad_norm']:.3f} t={rec['elapsed_s']}s", flush=True)
                 acc_loss = acc_dpo = acc_nll = acc_m = 0.0
                 acc_cnt = 0
+        if ep == 0 and args.epochs > 1:
+            ckpt_dir = out_p / "ckpt_ep1"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            model.save_pretrained(str(ckpt_dir))
+            print(f"  [CKPT] saved epoch-1 checkpoint -> {ckpt_dir}", flush=True)
     after_dpo = _eval_dpo_pairs(model, val_ex, args.beta)
     print(f"[EVAL AFTER  DPO] {after_dpo}", flush=True)
     after_gen = {} if args.skip_gen_eval else _eval_generate_gate(model, tok, loop_eval_p, ret_eval_p, args.eval_max_new)
@@ -661,8 +675,8 @@ def _validate_pipeline(cache_dir: str | None = None) -> int:
     assert qw_re.match("base_model.model.model.language_model.layers.0.linear_attn.in_proj_qkv")
     assert qw_re.match("base_model.model.model.language_model.layers.3.self_attn.o_proj")
     assert qw_re.match("base_model.model.model.language_model.layers.0.mlp.shared_expert.up_proj")
-    assert qw_re.match("base_model.model.model.language_model.layers.36.mlp.shared_expert.up_proj")
-    assert not qw_re.match("base_model.model.model.language_model.layers.37.mlp.shared_expert.up_proj")
+    assert qw_re.match("base_model.model.model.language_model.layers.33.mlp.shared_expert.up_proj")
+    assert not qw_re.match("base_model.model.model.language_model.layers.34.mlp.shared_expert.up_proj")
     assert not qw_re.match("base_model.model.model.language_model.layers.0.mlp.experts.0.gate_proj")
     grpo = build_on_policy_grpo_prompts(cache_dir, limit=200)
     sft = build_fast_mode_sft(cache_dir)
