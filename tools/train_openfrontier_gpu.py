@@ -212,6 +212,71 @@ def _build_qwen4_device_map(model_cls, cfg, gpu_layers: int = 37) -> dict[str, i
     return dmap
 
 
+def _move_tensors(obj, device):
+    import torch  # type: ignore[import-not-found]
+
+    if isinstance(obj, torch.Tensor):
+        return obj.to(device)
+    if isinstance(obj, tuple):
+        return tuple(_move_tensors(x, device) for x in obj)
+    if isinstance(obj, list):
+        return [_move_tensors(x, device) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _move_tensors(v, device) for k, v in obj.items()}
+    return obj
+
+
+def _pin_qwen4_ple_to_cpu(model) -> None:
+    """Keep Qwen4's 38.15 GiB Layer-1 PLE/ngram table strictly on CPU RAM (never GPU VRAM)."""
+    import torch  # type: ignore[import-not-found]
+    from accelerate.hooks import remove_hook_from_module  # type: ignore[import-not-found]
+
+    try:
+        ple = model.model.language_model.layers[1].ple
+    except Exception:
+        return
+    cpu = torch.device("cpu")
+    for m in [ple, *ple.modules()]:
+        hook = getattr(m, "_hf_hook", None)
+        if hook is not None:
+            if hasattr(hook, "execution_device"):
+                hook.execution_device = cpu
+            if getattr(hook, "offload", False):
+                hook.pre_forward(m)
+            remove_hook_from_module(m)
+        for p_name, p in list(m._parameters.items()):
+            if p is not None and p.device.type != "cpu" and p.device.type != "meta":
+                m._parameters[p_name] = torch.nn.Parameter(p.data.to(cpu), requires_grad=False)
+        for b_name, b in list(m._buffers.items()):
+            if b is not None and b.device.type != "cpu" and b.device.type != "meta":
+                m._buffers[b_name] = b.to(cpu)
+    bad = [n for n, p in ple.named_parameters() if p.device.type != "cpu"]
+    if bad:
+        raise RuntimeError(f"PLE params not pinned on CPU: {bad[:5]}")
+    orig_fwd = ple.forward
+    def _first_cuda_dev(obj):
+        if isinstance(obj, torch.Tensor) and obj.is_cuda:
+            return obj.device
+        if isinstance(obj, (tuple, list)):
+            for x in obj:
+                d = _first_cuda_dev(x)
+                if d is not None:
+                    return d
+        if isinstance(obj, dict):
+            for x in obj.values():
+                d = _first_cuda_dev(x)
+                if d is not None:
+                    return d
+        return None
+    def _cpu_ple_forward(*args, **kwargs):
+        orig_dev = _first_cuda_dev(args) or _first_cuda_dev(kwargs) or torch.device("cuda:0")
+        out = orig_fwd(*_move_tensors(args, cpu), **_move_tensors(kwargs, cpu))
+        return _move_tensors(out, orig_dev)
+    ple.forward = _cpu_ple_forward
+    n_params = sum(p.numel() for p in ple.parameters())
+    print(f"[PLE] pinned layers.1.ple strictly on CPU (params={n_params:,}, 0 B VRAM)", flush=True)
+
+
 def _load_model_and_peft(args: argparse.Namespace, vram_gb: float):
     import torch  # type: ignore[import-not-found]
     import transformers  # type: ignore[import-not-found]
@@ -251,6 +316,8 @@ def _load_model_and_peft(args: argparse.Namespace, vram_gb: float):
             )
         print(f"[LOAD] arch={arch} cls={model_cls.__name__} 4bit={use_4bit} vram={vram_gb:.1f} GiB", flush=True)
     model = model_cls.from_pretrained(args.model_id, **kwargs)
+    if arch == "qwen4_moe":
+        _pin_qwen4_ple_to_cpu(model)
     model.config.use_cache = False
     if hasattr(model.config, "text_config") and hasattr(model.config.text_config, "use_cache"):
         model.config.text_config.use_cache = False
