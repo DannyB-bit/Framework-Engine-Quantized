@@ -44,6 +44,7 @@ from openfrontier_verifiers import (
     verify_long_context_bfs,
     verify_low_refusal,
     verify_math_equivalence,
+    verify_mcq,
     verify_omniscience_3way,
 )
 
@@ -323,16 +324,24 @@ def compute_v3_reward(
         "verifiable_webgl",
         "verifiable_zig",
         "verifiable_go",
+        "verifiable_sql",
     ):
         from tools.feq_v3_polyglot import dispatch_polyglot_verifier
         res = dispatch_polyglot_verifier(domain, completion, test_cases=test_cases)
         r_verify = float(res.get("r_verify", 0.0))
         details["polyglot"] = res
         details["compiler_diag"] = res.get("compiler_diag", "")
+    elif domain == "roadmap_mcq":
+        r_verify = 1.0 if verify_mcq(completion, gold_ref) else 0.0
+        details["pred_boxed"] = extract_boxed(completion)
     elif domain == "trinity_grounding":
         pred = extract_boxed(completion)
-        if str(gold_ref).strip().upper() == "NULL":
-            r_verify = 1.0 if (pred and pred.strip().upper() == "NULL") else 0.0
+        g_norm = re.sub(r"\s+", " ", str(gold_ref or "").strip()).lower()
+        p_norm = re.sub(r"\s+", " ", str(pred or "").strip()).lower()
+        if g_norm == "null":
+            r_verify = 1.0 if p_norm == "null" else 0.0
+        elif p_norm and p_norm == g_norm:
+            r_verify = 1.0
         else:
             r_verify = 1.0 if (pred and verify_math_equivalence(pred, gold_ref)) else 0.0
         details["pred_boxed"] = pred
@@ -534,19 +543,26 @@ def load_frontier_rlvr_bank(
     max_code: int = 3000,
     max_math: int = 3000,
     seed: int = 2026,
+    roadmap_kb_db: str | None = None,
+    max_roadmap_prompts: int = 2000,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Unified V3.2 bank: OpenFrontier + Hidden-Test Polyglot (Rust/C++/Blood/JS/WebGL/Zig/Go) + DeepScaleR."""
+    """Unified V3.3 bank: OpenFrontier + Polyglot + SQL + DeepScaleR + 98-roadmap KB RLVR."""
     from tools.feq_v3_polyglot import build_polyglot_systems_tasks, port_stdin_problems_to_polyglot
 
     train_pool, arena = build_decontaminated_splits(cache_dir=cache_dir, arena_size=arena_size, seed=seed)
     poly_native = build_polyglot_systems_tasks()
+    rm_prompts: list[dict[str, Any]] = []
+    if roadmap_kb_db and Path(roadmap_kb_db).exists():
+        from tools.build_roadmap_kb import generate_roadmap_rlvr_prompts
+        rm_prompts = generate_roadmap_rlvr_prompts(roadmap_kb_db, max_prompts=max_roadmap_prompts, seed=seed)
+        print(f"[RLVR-BANK] loaded {len(rm_prompts)} grounded prompts from 98-roadmap KB ({roadmap_kb_db})", flush=True)
     if not include_external:
-        return train_pool + poly_native, arena
+        return train_pool + poly_native + rm_prompts, arena
     ext = _load_external_frontier_prompts(max_code=max_code, max_math=max_math, seed=seed)
     py_rows = [r for r in ext if r.get("domain") == "verifiable_code"]
     ported = port_stdin_problems_to_polyglot(py_rows, max_total=2400, seed=seed)
     arena_norm = {" ".join(_WORD_RE.findall(r["prompt"].lower())) for r in arena}
-    all_extra = [r for r in (ext + poly_native + ported) if " ".join(_WORD_RE.findall(r["prompt"].lower())) not in arena_norm]
+    all_extra = [r for r in (ext + poly_native + ported + rm_prompts) if " ".join(_WORD_RE.findall(r["prompt"].lower())) not in arena_norm]
     train_pool = train_pool + all_extra
     random.Random(seed + 1).shuffle(train_pool)
     return train_pool, arena

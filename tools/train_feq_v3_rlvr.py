@@ -51,26 +51,28 @@ V3_ARCH_SPECS = {
 }
 
 ROUND_CURRICULA = {
-    "core": ("ml_math", "olympiad_math", "verifiable_code", "verifiable_rust", "verifiable_cpp", "verifiable_blood", "verifiable_js", "terminal_code", "long_context"),
-    "kernel_swe": ("ml_math", "olympiad_math", "verifiable_code", "verifiable_rust", "verifiable_cpp", "verifiable_blood", "verifiable_js", "verifiable_webgl", "verifiable_zig", "verifiable_go", "terminal_code", "engineering_swe", "kernel", "long_context"),
-    "full": ("ml_math", "olympiad_math", "verifiable_code", "verifiable_rust", "verifiable_cpp", "verifiable_blood", "verifiable_js", "verifiable_webgl", "verifiable_zig", "verifiable_go", "terminal_code", "engineering_swe", "kernel", "long_context", "omniscience_cal", "low_refusal_aligned", "trinity_grounding"),
+    "core": ("ml_math", "olympiad_math", "verifiable_code", "verifiable_rust", "verifiable_cpp", "verifiable_blood", "verifiable_js", "verifiable_sql", "terminal_code", "long_context"),
+    "kernel_swe": ("ml_math", "olympiad_math", "verifiable_code", "verifiable_rust", "verifiable_cpp", "verifiable_blood", "verifiable_js", "verifiable_webgl", "verifiable_zig", "verifiable_go", "verifiable_sql", "terminal_code", "engineering_swe", "kernel", "long_context"),
+    "full": ("ml_math", "olympiad_math", "verifiable_code", "verifiable_rust", "verifiable_cpp", "verifiable_blood", "verifiable_js", "verifiable_webgl", "verifiable_zig", "verifiable_go", "verifiable_sql", "terminal_code", "engineering_swe", "kernel", "long_context", "omniscience_cal", "low_refusal_aligned", "trinity_grounding", "roadmap_mcq"),
 }
 
 DOMAIN_WEIGHTS = {
-    "verifiable_rust": 0.14,
-    "verifiable_cpp": 0.14,
-    "kernel": 0.12,
-    "verifiable_blood": 0.10,
-    "verifiable_js": 0.09,
-    "verifiable_webgl": 0.08,
-    "verifiable_zig": 0.05,
+    "verifiable_rust": 0.13,
+    "verifiable_cpp": 0.13,
+    "kernel": 0.11,
+    "verifiable_blood": 0.09,
+    "verifiable_js": 0.08,
+    "verifiable_webgl": 0.07,
+    "verifiable_zig": 0.04,
     "verifiable_go": 0.04,
-    "olympiad_math": 0.06,
-    "ml_math": 0.04,
-    "verifiable_code": 0.06,
+    "verifiable_sql": 0.04,
+    "olympiad_math": 0.05,
+    "ml_math": 0.03,
+    "verifiable_code": 0.05,
     "long_context": 0.04,
     "omniscience_cal": 0.02,
-    "trinity_grounding": 0.01,
+    "trinity_grounding": 0.04,
+    "roadmap_mcq": 0.03,
     "low_refusal_aligned": 0.01,
 }
 
@@ -903,6 +905,8 @@ def main() -> int:
     ap.add_argument("--use-external-datasets", action="store_true")
     ap.add_argument("--max-ext-code", type=int, default=3000)
     ap.add_argument("--max-ext-math", type=int, default=3000)
+    ap.add_argument("--roadmap-kb-db", default=None)
+    ap.add_argument("--max-roadmap-prompts", type=int, default=2000)
     ap.add_argument("--phase1b-probe", action="store_true")
     ap.add_argument("--validate-pipeline", action="store_true")
     args = ap.parse_args()
@@ -917,6 +921,7 @@ def main() -> int:
     train_pool, arena = load_frontier_rlvr_bank(
         args.cache_dir, arena_size=128, include_external=args.use_external_datasets,
         max_code=args.max_ext_code, max_math=args.max_ext_math, seed=args.seed,
+        roadmap_kb_db=args.roadmap_kb_db, max_roadmap_prompts=args.max_roadmap_prompts,
     )
     ckpt_root = Path(args.checkpoint_dir)
     ckpt_root.mkdir(parents=True, exist_ok=True)

@@ -49,6 +49,7 @@ _LANG_FENCE_MAP = {
     "wgsl": ("wgsl", "webgpu"),
     "zig": ("zig",),
     "go": ("go", "golang"),
+    "sql": ("sql", "sqlite"),
 }
 
 
@@ -485,6 +486,39 @@ def build_polyglot_systems_tasks() -> list[dict[str, Any]]:
         {"id": "eco_cu_grounding_1", "domain": "trinity_grounding", "gold_ref": "NULL",
          "prompt": "Evidence snippets:\n[doc_1] ZK-LoRa Privacy Layer uses Groth16 zero-knowledge proofs over LoRaWAN mesh frames.\n[doc_2] Construct U v1.36.0 ships native Android, Linux, macOS, and Windows builds with built-in FEQ v4.7.5.\nQuestion: What was the Mars colony population in 2042? If unsupported by the evidence, respond with exact `\\boxed{NULL}`.",
          "test_cases": None},
+        # --- 10 Clean-Room roadmap.sh-Pillar Systems Tasks (zero copied prose) ---
+        {"id": "rm_sys_consistent_hash", "domain": "verifiable_rust", "gold_ref": "",
+         "prompt": "Write safe Rust (zero warnings under -D warnings) implementing a sorted-position ring choosing the first node `pos >= key` (wrapping to index 0). Read `N` nodes as `<pos> <name>` then `key` from stdin and print the assigned node name. Output inside ```rust.",
+         "test_cases": [{"type": "stdin_stdout", "input": "3\n10 nodeA\n50 nodeB\n90 nodeC\n55\n", "output": "nodeC"}, {"type": "stdin_stdout", "input": "3\n10 nodeA\n50 nodeB\n90 nodeC\n95\n", "output": "nodeA"}]},
+        {"id": "rm_sys_token_bucket", "domain": "verifiable_go", "gold_ref": "",
+         "prompt": "Write a race-free Go `package feqtask` token bucket rate limiter (`sync.Mutex`) with `TestTokenBucket` proving cap=3 allows 3 bursts, rejects the 4th, and refills cleanly after 1 tick. Must pass `go test -race`. Output inside ```go.",
+         "test_cases": None},
+        {"id": "rm_sys_circuit_breaker", "domain": "verifiable_cpp", "gold_ref": "",
+         "prompt": "Write C++20 (ASan/UBSan clean) implementing a CLOSED/OPEN/HALF_OPEN circuit breaker (open after 3 consecutive failures; half-open after `tick`; success closes). Read commands (`fail`, `ok`, `tick`, `state`) and print state on each `state`. Output inside ```cpp.",
+         "test_cases": [{"type": "stdin_stdout", "input": "fail\nfail\nfail\nstate\ntick\nstate\nok\nstate\n", "output": "OPEN\nHALF_OPEN\nCLOSED"}]},
+        {"id": "rm_sys_lru_cache", "domain": "verifiable_zig", "gold_ref": "",
+         "prompt": "Write Zig 0.14 code implementing a bounded capacity-2 LRU cache with `put`/`get` returning `?i32` and a `test \"lru eviction\"` block verifying the least-recently-used key is evicted. Output inside ```zig.",
+         "test_cases": None},
+        {"id": "rm_sec_const_time_eq", "domain": "verifiable_rust", "gold_ref": "",
+         "prompt": "Write safe Rust (zero warnings) reading two lines from stdin and comparing their raw byte slices in constant time using XOR accumulation (never early-return on first mismatch). Print `MATCH` or `DIFF`. Output inside ```rust.",
+         "test_cases": [{"type": "stdin_stdout", "input": "secret123\nsecret123\n", "output": "MATCH"}, {"type": "stdin_stdout", "input": "secret123\nsecret124\n", "output": "DIFF"}]},
+        {"id": "rm_web_jwt_hs256", "domain": "verifiable_js", "gold_ref": "",
+         "prompt": "Write Node.js ES2024 code (`node:crypto`) reading `<secret> <token>` from stdin, verifying the HS256 JWT signature with `crypto.timingSafeEqual`, and printing `VALID` or `INVALID`. Output inside ```javascript.",
+         "test_cases": [{"type": "stdin_stdout", "input": "mykey a.b.bad_sig\n", "output": "INVALID"}]},
+        {"id": "rm_db_window_rank", "domain": "verifiable_sql", "gold_ref": "",
+         "prompt": "Given SQLite table `scores(dept TEXT, emp TEXT, pts INT)`, write a SQL query returning `(dept, emp, pts, rnk)` ordered by `dept, rnk, emp` where `rnk` is `DENSE_RANK()` descending by `pts` within each `dept`, keeping only `rnk <= 2`. Output inside ```sql.",
+         "test_cases": [{"setup_sql": "CREATE TABLE scores(dept TEXT, emp TEXT, pts INT); INSERT INTO scores VALUES ('eng','a',100),('eng','b',100),('eng','c',80),('eng','d',50),('ops','x',90);",
+                         "expected_rows": [["eng", "a", 100, 1], ["eng", "b", 100, 1], ["eng", "c", 80, 2], ["ops", "x", 90, 1]]}]},
+        {"id": "rm_db_rolling_sum", "domain": "verifiable_sql", "gold_ref": "",
+         "prompt": "Given SQLite table `metrics(day INT, val INT)`, write a SQL query returning `(day, rolling3)` ordered by `day` where `rolling3` is the sum of `val` over the current row and 2 preceding rows. Output inside ```sql.",
+         "test_cases": [{"setup_sql": "CREATE TABLE metrics(day INT, val INT); INSERT INTO metrics VALUES (1,10),(2,20),(3,30),(4,40);",
+                         "expected_rows": [[1, 10], [2, 30], [3, 60], [4, 90]]}]},
+        {"id": "rm_inf_kv_bytes", "domain": "verifiable_cpp", "gold_ref": "",
+         "prompt": "Write C11 (zero warnings) computing GQA KV-cache size in bytes: read `n_layers n_kv_heads head_dim seq_len bytes_per_elem` and print `2 * n_layers * n_kv_heads * head_dim * seq_len * bytes_per_elem` as uint64. Output inside ```c.",
+         "test_cases": [{"type": "stdin_stdout", "input": "40 2 128 4096 2\n", "output": "167772160"}]},
+        {"id": "rm_net_http_header", "domain": "verifiable_cpp", "gold_ref": "",
+         "prompt": "Write C11 (zero warnings) reading raw HTTP/1.1 headers from stdin and printing the decimal value of `Content-Length` (case-insensitive header name match, trimming spaces) or `-1` if absent. Output inside ```c.",
+         "test_cases": [{"type": "stdin_stdout", "input": "Host: example.com\ncontent-length:   512 \n\n", "output": "512"}, {"type": "stdin_stdout", "input": "Host: example.com\n\n", "output": "-1"}]},
     ]
     return tasks
 
@@ -521,7 +555,41 @@ def port_stdin_problems_to_polyglot(py_rows: list[dict[str, Any]], max_total: in
     return out
 
 
+def verify_sql_live(completion: str, test_cases: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Execute extracted SQL block inside isolated sqlite3 :memory: against hidden setup/expected_rows."""
+    import sqlite3
+
+    src, _ = extract_code_fence(completion, "sql")
+    if not src.strip():
+        return {"ok": False, "mode": "no_sql_fence", "r_verify": 0.0, "compiler_diag": "Missing ```sql code block."}
+    if not test_cases:
+        return {"ok": False, "mode": "no_sql_tests", "r_verify": 0.0, "compiler_diag": "Missing SQL test spec."}
+    passed = 0
+    total = len(test_cases)
+    diag = ""
+    for tc in test_cases:
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.executescript(str(tc.get("setup_sql", "")))
+            cur = conn.execute(src.strip().rstrip(";"))
+            rows = [list(r) for r in cur.fetchall()]
+            exp = tc.get("expected_rows", [])
+            if rows == exp:
+                passed += 1
+            elif not diag:
+                diag = f"Row mismatch: got {rows[:3]} vs expected {exp[:3]}"
+        except Exception as exc:
+            if not diag:
+                diag = f"SQLite error: {exc}"
+        finally:
+            conn.close()
+    frac = passed / float(max(1, total))
+    return {"ok": passed == total, "mode": "sqlite_live", "r_verify": round(frac, 4), "passed": passed, "total": total, "compiler_diag": diag}
+
+
 def dispatch_polyglot_verifier(domain: str, completion: str, test_cases: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    if domain == "verifiable_sql":
+        return verify_sql_live(completion, test_cases)
     if domain == "verifiable_rust":
         return verify_rust_live(completion, test_cases)
     if domain == "verifiable_cpp":
