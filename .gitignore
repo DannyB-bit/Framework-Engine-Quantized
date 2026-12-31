@@ -3,6 +3,9 @@ feq/qmxy_qwen4_256
 feq/qmxy_qwen4_256.exe
 feq/qmxy_tune
 feq/qmxy_tune.exe
+feq/feq_voice
+feq/feq_voice.exe
+feq/rust/feq_voice_rs/target/
 build/
 *.o
 *.obj
@@ -17,6 +20,8 @@ weights/
 *.vq4
 *.nvq2f68
 *.q4img
+*.feqv1
+*.wav
 *.safetensors
 *.tmp
 

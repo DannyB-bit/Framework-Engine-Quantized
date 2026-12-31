@@ -1,0 +1,10 @@
+[package]
+name = "feq-voice-rs"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Safe RAII Rust FFI bindings for FEQ-Voice-V1 C11 streaming TTS engine"
+
+[lib]
+name = "feq_voice_rs"
+path = "src/lib.rs"
