@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 BLOOD_V029_SPEC_PROMPT = (
-    "Blood v0.0.29-feq.1 Syntax Reference (MIT DannyB-bit/blood, hardened fork of anomalyco/blood):\n"
+    "Blood v0.0.29-feq.2 Syntax Reference (MIT DannyB-bit/blood — 67 merged PRs + #2585/#7804 fixes):\n"
     "- Visibility: `pub` exported, `priv` hidden (no bare new items); `@sealed` closes `trait`/`service`/`struct`.\n"
     "- Types: `@derive(Copy)` / `linear struct`; mutability: `let i: u64 = 0; i += 1` (NOT `let mut`).\n"
     "- Loops: `loop (i: u64 = 0) { ... continue(i + 1) }` (NOT `recur(..)`).\n"
