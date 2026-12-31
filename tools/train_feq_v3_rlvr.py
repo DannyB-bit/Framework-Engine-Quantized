@@ -723,9 +723,14 @@ def generate_batched_rollouts(
 
     dev = model.get_input_embeddings().weight.device
     eff_batch_tokens, eff_kv_tokens = int(max_batch_tokens), int(max_kv_tokens)
-    if dev.type == "cuda" and torch.cuda.get_device_properties(dev).total_memory >= 60 * 1024**3:
-        eff_batch_tokens = max(eff_batch_tokens, 32768)
-        eff_kv_tokens = max(eff_kv_tokens, 393216)
+    if dev.type == "cuda":
+        vram_gib = torch.cuda.get_device_properties(dev).total_memory / (1024**3)
+        if vram_gib >= 60.0:
+            eff_batch_tokens = max(eff_batch_tokens, 98304)
+            eff_kv_tokens = max(eff_kv_tokens, 655360)
+        elif vram_gib >= 36.0:
+            eff_batch_tokens = max(eff_batch_tokens, 49152)
+            eff_kv_tokens = max(eff_kv_tokens, 262144)
     pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0))
     eos_ids = _collect_eos_ids(tok, model)
     sys_keep = rsi_system_keep_prob(round_idx)
@@ -734,7 +739,7 @@ def generate_batched_rollouts(
     for p_idx, pr in enumerate(prompts):
         is_long = (pr.get("domain") == "long_context") or (len(pr.get("prompt", "")) > 12000)
         plen_cap = long_prompt_len if is_long else max_prompt_len
-        gen_cap = min(max_new, 2048) if pr.get("domain") in SHORT_GEN_DOMAINS else max_new
+        gen_cap = min(max_new, 2048) if (is_long or pr.get("domain") in SHORT_GEN_DOMAINS) else max_new
         for gi in range(group_size):
             rng_s = random.Random(seed + round_idx * 17 + p_idx * 31 + gi)
             fmt = _format_prompt(tok, pr["prompt"], RSI_SYSTEM_PROMPT if rng_s.random() < sys_keep else None)
@@ -946,8 +951,10 @@ def run_rlvr_round(
 
     # Cache π_old (current policy) & π_ref (disabled LoRA = V2 anchor) log-probs once
     model.eval()
+    t_ref0 = time.time()
+    n_act = len(active_items)
     with torch.no_grad():
-        for it in active_items:
+        for idx, it in enumerate(active_items, 1):
             seq = it["prompt_ids"] + it["comp_ids"]
             p_len = len(it["prompt_ids"])
             lp_old, n_tok = _seq_logprob_chunked(model, seq, p_len)
@@ -956,15 +963,19 @@ def run_rlvr_round(
             with model.disable_adapter():
                 lp_ref, _ = _seq_logprob_chunked(model, seq, p_len)
             it["lp_ref"] = lp_ref.detach()
+            if idx % 24 == 0 or idx == n_act:
+                print(f"[REF-CACHE r{round_idx} {idx}/{n_act} dt={time.time() - t_ref0:.1f}s]", flush=True)
 
     # Policy gradient + SSOPD + k3-KL optimization epochs
     model.train()
     losses, kls = [], []
     accum = max(1, args.grad_accum)
+    t_pol0 = time.time()
+    n_b = (len(active_items) + accum - 1) // accum
     for ep in range(args.policy_epochs):
         random.shuffle(active_items)
         opt.zero_grad(set_to_none=True)
-        for off in range(0, len(active_items), accum):
+        for bi, off in enumerate(range(0, len(active_items), accum), 1):
             batch = active_items[off : off + accum]
             if not batch:
                 continue
@@ -999,6 +1010,8 @@ def run_rlvr_round(
             global_step += 1
             losses.append(b_loss)
             kls.append(b_kl)
+            if bi % 8 == 0 or bi == n_b:
+                print(f"[POLICY r{round_idx} ep={ep + 1}/{args.policy_epochs} step={global_step} batch={bi}/{n_b} loss={b_loss:.4f} kl={b_kl:.5f} dt={time.time() - t_pol0:.1f}s]", flush=True)
 
     mean_r = sum(r["reward"] for r in rollouts) / max(1, len(rollouts))
     pass_rate = sum(1 for r in rollouts if r["r_verify"] >= 0.90) / max(1, len(rollouts))
