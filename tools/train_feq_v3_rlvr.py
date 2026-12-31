@@ -817,7 +817,7 @@ def generate_batched_rollouts(
                         break
                     _run_stage(rem, st_cap, False, si, len(stages))
             if long_jobs:
-                _run_stage(long_jobs, max_new, True, 0, 1)
+                _run_stage(long_jobs, min(max_new, 2048), True, 0, 1)
     finally:
         _set_eval_cache(model, False)
 
@@ -930,6 +930,45 @@ def run_rlvr_round(
                     next_fail.append(orig_r)
             frontier_fail = next_fail
 
+    # RSI Pass 3 — FEQ Knowledge Self-Quantization Loop (compress verified answers + Q4_256 capsule KB)
+    sq_capsules = 0
+    sq_ratios: list[float] = []
+    if getattr(args, "feq_self_quant_rsi", False):
+        from tools.feq_v3_self_quant_rsi import (
+            FEQSelfQuantKB, build_feq_self_quant_prompt, parse_feq_capsule, score_feq_self_quant_compression,
+        )
+        sq_cands = [r for r in rollouts if r["r_verify"] >= 0.90 and not r["loop_hit"] and not r["script_leak"] and r["char_len"] >= 320]
+        sq_cands = sq_cands[: max(1, int(getattr(args, "self_quant_max_items", 12)))]
+        if sq_cands:
+            sq_prompts = [{**rc, "prompt": build_feq_self_quant_prompt(rc)} for rc in sq_cands]
+            sq_out, _ = generate_batched_rollouts(
+                model, tok, sq_prompts, group_size=1, max_new=min(args.max_new_tokens, 2048),
+                batch_size=min(len(sq_prompts), args.rollout_batch_size), temp=0.35,
+                round_idx=round_idx, seed=args.seed + 3001,
+            )
+            sq_db = Path(args.checkpoint_dir) / "feq_self_quantized_kb.sqlite"
+            with FEQSelfQuantKB(sq_db) as skb:
+                for orig_r, sr in zip(sq_cands, sq_out):
+                    ev3 = compute_v3_reward(orig_r["prompt"], sr["completion"], orig_r["domain"], orig_r["gold_ref"], allow_cuda=not args.no_cuda_verifiers, test_cases=orig_r.get("test_cases"))
+                    ok_sq, cr, bn = score_feq_self_quant_compression(orig_r, sr["completion"], ev3)
+                    if not ok_sq:
+                        continue
+                    sr.update(ev3)
+                    sr["reward"] = round(float(sr["reward"]) + bn, 6)
+                    sr["prompt"] = orig_r["prompt"]
+                    sr["prompt_ids"] = orig_r["prompt_ids"]
+                    sr["group_idx"] = orig_r["group_idx"]
+                    by_pid.setdefault(str(orig_r["id"]), []).append(sr)
+                    cap = parse_feq_capsule(sr["completion"])
+                    uid = f"r{round_idx:02d}_{orig_r['id']}_{sq_capsules}"
+                    skb.upsert_capsule(uid, round_idx, orig_r["domain"], cap["l0"], cap["l1"], cap["l2"], cr)
+                    sq_capsules += 1
+                    sq_ratios.append(cr)
+                    if traces_jsonl is not None:
+                        with traces_jsonl.open("a", encoding="utf-8") as tf:
+                            tf.write(json.dumps({"round": round_idx, "rsi_pass": 3, "self_quant_ratio": cr, "id": sr["id"], "domain": sr["domain"], "prompt": sr["prompt"], "completion": sr["completion"], "r_verify": sr["r_verify"], "r_speedup": sr["r_speedup"]}, ensure_ascii=False) + "\n")
+            print(f"[RSI-PASS3-FEQ-SQ r{round_idx}] capsules={sq_capsules}/{len(sq_cands)} avg_comp={round(sum(sq_ratios)/max(1,len(sq_ratios)),4)}", flush=True)
+
     if prompt_stats is not None:
         update_prompt_stats(prompt_stats, by_pid, round_idx)
 
@@ -1001,6 +1040,10 @@ def run_rlvr_round(
                 if s7_l is not None:
                     s7_l.backward()
                     b_loss += float(s7_l.detach().item())
+            if use_qat and float(getattr(args, "feq_qerr_beta", 0.0)) > 0.0:
+                from tools.feq_v3_self_quant_rsi import backward_feq_fwht_quant_loss
+                qe_val = backward_feq_fwht_quant_loss(model, beta=float(args.feq_qerr_beta), sample_layers=8, step_seed=global_step)
+                b_loss += float(qe_val)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             if scheduler is not None:
@@ -1024,6 +1067,8 @@ def run_rlvr_round(
         "lr": round(cur_lr, 8),
         "harvested_traces": harvested,
         "repaired_rollouts": repaired_cnt,
+        "self_quant_capsules": sq_capsules,
+        "self_quant_avg_ratio": round(sum(sq_ratios) / max(1, len(sq_ratios)), 4) if sq_ratios else 0.0,
         "qat_ste_enabled": use_qat,
         "domains": list(curriculum_domains_for_round(round_idx)),
         "gen": gen_stats,
@@ -1321,6 +1366,9 @@ def main() -> int:
     ap.add_argument("--no-cuda-verifiers", action="store_true")
     ap.add_argument("--compiler-repair", action="store_true")
     ap.add_argument("--rsi-passes", type=int, default=2)
+    ap.add_argument("--feq-self-quant-rsi", action="store_true")
+    ap.add_argument("--self-quant-max-items", type=int, default=12)
+    ap.add_argument("--feq-qerr-beta", type=float, default=1e-3)
     ap.add_argument("--s7-reg-beta", type=float, default=0.0)
     ap.add_argument("--profile-cca-hot", default=None)
     ap.add_argument("--profile-cca-taylor", action="store_true")
