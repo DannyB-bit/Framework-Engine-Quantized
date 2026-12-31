@@ -77,7 +77,7 @@ Post-RLVR: (a) `cca_hot_v3.csv` top-64 super-outlier expert profiling (`97.5 MiB
 ## V3.4 Release Naming, Zero-Leak `FEQ-CanonFact/v1` Corpus & Multi-Pass RSI Addendum
 
 ### Official Release Handles
-1. **Model 1 (FIRST):** `TheAiCollectiveART/Qwen4-35b-a3b-TheAiCollective.art` (`--arch qwen4_moe`, `tools/FEQ_V3_Lab_Colab.ipynb`)
+1. **Model 1 (FIRST):** `TheAiCollectiveART/Qwen4-35B-A3B-TheAiCollective.art` (`--arch qwen4_moe`, `tools/FEQ_V3_Lab_Colab.ipynb`)
 2. **Model 2 (SECOND):** `TheAiCollectiveART/Muse-Glimmer-1.5-30B-TheAiCollective.art` (`--arch muse_glimmer`, `tools/FEQ_V3_MuseGlimmer_Colab.ipynb`)
 
 ### Full 21,646-URL Harvest -> Zero-Leak `FEQ-CanonFact/v1` Knowledge Base
