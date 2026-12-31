@@ -9,6 +9,7 @@ Exports byte-exact .feqv1 binaries matching feq/feq_voice.c & feq/rust/feq_voice
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 import os
@@ -161,7 +162,8 @@ class FEQVocosCausal(nn.Module):
         self.register_buffer("hann", 0.5 * (1.0 - torch.cos(2.0 * math.pi * n / float(cfg.n_fft))), persistent=False)
 
     def _cola_istft(self, stft_raw: torch.Tensor) -> torch.Tensor:
-        # stft_raw: [B, T, 2*bins] -> exact periodic Hann COLA matching feq_voice.c
+        # stft_raw: [B, T, 2*bins] -> exact FP32 periodic Hann COLA (safe on T4/P100 cuFFT)
+        stft_raw = stft_raw.float()
         bsz, t_len, _ = stft_raw.shape
         nf, hop = self.cfg.n_fft, self.cfg.hop_len
         bins = nf // 2 + 1
@@ -375,9 +377,35 @@ def s7_reg_loss(model: nn.Module, beta: float = 1e-4) -> torch.Tensor:
 
 def _load_speech_stream(dataset_name: str, subset: str, split: str, sample_rate: int = 24000):
     from datasets import Audio, load_dataset  # type: ignore[import-not-found]
+    print(f"[DATA] streaming {dataset_name}/{subset}:{split} -> {sample_rate} Hz (decode=False)", flush=True)
     ds = load_dataset(dataset_name, subset, split=split, streaming=True)
-    ds = ds.cast_column("audio", Audio(sampling_rate=sample_rate))
+    ds = ds.cast_column("audio", Audio(decode=False))
     return ds
+
+
+def _decode_audio_24k(audio_dict: dict[str, Any], sample_rate: int = 24000) -> np.ndarray | None:
+    import soundfile as sf  # type: ignore[import-not-found]
+    import librosa  # type: ignore[import-not-found]
+    raw = audio_dict.get("bytes")
+    path = audio_dict.get("path")
+    if raw:
+        arr, sr = sf.read(io.BytesIO(raw), dtype="float32")
+    elif path and Path(path).exists():
+        arr, sr = sf.read(path, dtype="float32")
+    else:
+        return None
+    if arr.ndim == 2:
+        arr = arr.mean(axis=1)
+    if int(sr) != int(sample_rate):
+        arr = librosa.resample(arr, orig_sr=int(sr), target_sr=int(sample_rate))
+    return np.asarray(arr, dtype=np.float32)
+
+
+def _make_amp_cfg(device: torch.device):
+    use_amp = device.type == "cuda"
+    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and amp_dtype == torch.float16))
+    return use_amp, amp_dtype, scaler
 
 
 def train_stage1_codec(args: argparse.Namespace) -> None:
@@ -397,6 +425,9 @@ def train_stage1_codec(args: argparse.Namespace) -> None:
         print(f"[STAGE1] resumed from step={start_step}", flush=True)
     ds = _load_speech_stream(args.dataset, args.subset, args.split, cfg.sample_rate)
     it = iter(ds)
+    use_amp, amp_dtype, scaler = _make_amp_cfg(device)
+    gname = torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu"
+    print(f"[STAGE1] device={gname} amp={use_amp}:{amp_dtype} scaler={scaler.is_enabled()}", flush=True)
     seg_len = cfg.hop_len * 100  # 2.0s segments (48,000 samples)
     step = start_step
     while step < args.steps:
@@ -406,21 +437,23 @@ def train_stage1_codec(args: argparse.Namespace) -> None:
                 row = next(it)
             except StopIteration:
                 it = iter(ds); row = next(it)
-            arr = np.asarray(row["audio"]["array"], dtype=np.float32)
-            if arr.shape[0] < seg_len:
+            arr = _decode_audio_24k(row["audio"], cfg.sample_rate)
+            if arr is None or arr.shape[0] < seg_len:
                 continue
             off = int(np.random.randint(0, arr.shape[0] - seg_len + 1))
             wavs.append(arr[off : off + seg_len])
         x = torch.from_numpy(np.stack(wavs)).to(device)
         opt.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             z_ste, _codes, spk = enc(x)
             pred = voc.forward_vec(z_ste, spk)
             n = min(pred.shape[-1], x.shape[-1])
             loss = multi_res_stft_loss(pred[..., :n].float(), x[..., :n].float())
-        loss.backward()
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(list(enc.parameters()) + list(voc.parameters()), 1.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         step += 1
         if step % 25 == 0 or step == args.steps:
             print(f"[STAGE1 step={step}/{args.steps}] mr_stft_loss={float(loss.item()):.4f}", flush=True)
@@ -449,6 +482,9 @@ def train_stage2_lm(args: argparse.Namespace) -> None:
         print(f"[STAGE2] resumed from step={start_step}", flush=True)
     ds = _load_speech_stream(args.dataset, args.subset, args.split, cfg.sample_rate)
     it = iter(ds)
+    use_amp, amp_dtype, scaler = _make_amp_cfg(device)
+    gname = torch.cuda.get_device_name(0) if device.type == "cuda" else "cpu"
+    print(f"[STAGE2] device={gname} amp={use_amp}:{amp_dtype} scaler={scaler.is_enabled()}", flush=True)
     eos_a = cfg.audio_vocab
     step = start_step
     while step < args.steps:
@@ -459,8 +495,8 @@ def train_stage2_lm(args: argparse.Namespace) -> None:
             except StopIteration:
                 it = iter(ds); row = next(it)
             txt = str(row.get("text") or row.get("normalized_text") or "").encode("utf-8")[:256]
-            arr = np.asarray(row["audio"]["array"], dtype=np.float32)
-            if len(txt) < 2 or arr.shape[0] < cfg.hop_len * 16:
+            arr = _decode_audio_24k(row["audio"], cfg.sample_rate)
+            if len(txt) < 2 or arr is None or arr.shape[0] < cfg.hop_len * 16:
                 continue
             arr = arr[: cfg.hop_len * 250]
             with torch.no_grad():
@@ -481,7 +517,7 @@ def train_stage2_lm(args: argparse.Namespace) -> None:
                 tgt[bi, p - 1] = s[p] - cfg.text_vocab
         spk_t = torch.stack(spks).to(device)
         opt.zero_grad(set_to_none=True)
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             logits, hidden = lm(inp, spk_t)
             loss = F.cross_entropy(logits.reshape(-1, cfg.audio_vocab + 1).float(), tgt.reshape(-1), ignore_index=-100)
             if cfg.has_mtp2 and max_l >= 3:
@@ -492,9 +528,11 @@ def train_stage2_lm(args: argparse.Namespace) -> None:
                     m_tgt = tgt[:, 1:].masked_fill(~valid, -100)
                     loss = loss + 0.5 * F.cross_entropy(l2.reshape(-1, cfg.audio_vocab + 1).float(), m_tgt.reshape(-1), ignore_index=-100)
             loss = loss + s7_reg_loss(lm, beta=1e-4)
-        loss.backward()
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(lm.parameters(), 1.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         step += 1
         if step % 25 == 0 or step == args.steps:
             print(f"[STAGE2 step={step}/{args.steps}] ce_mtp_s7_loss={float(loss.item()):.4f}", flush=True)
