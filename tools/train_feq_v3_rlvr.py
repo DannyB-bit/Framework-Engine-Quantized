@@ -722,6 +722,10 @@ def generate_batched_rollouts(
     import torch  # type: ignore[import-not-found]
 
     dev = model.get_input_embeddings().weight.device
+    eff_batch_tokens, eff_kv_tokens = int(max_batch_tokens), int(max_kv_tokens)
+    if dev.type == "cuda" and torch.cuda.get_device_properties(dev).total_memory >= 60 * 1024**3:
+        eff_batch_tokens = max(eff_batch_tokens, 32768)
+        eff_kv_tokens = max(eff_kv_tokens, 393216)
     pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0))
     eos_ids = _collect_eos_ids(tok, model)
     sys_keep = rsi_system_keep_prob(round_idx)
@@ -760,7 +764,7 @@ def generate_batched_rollouts(
                     for j in active_jobs:
                         j_len = len(j["prompt_ids"]) + len(j["comp_ids"])
                         cand_max = max(len(cur[-1]["prompt_ids"]) + len(cur[-1]["comp_ids"]), j_len) if cur else j_len
-                        if cur and (len(cur) >= batch_size or (len(cur) + 1) * cand_max > max_batch_tokens or (len(cur) + 1) * (cand_max + st_cap) > max_kv_tokens):
+                        if cur and (len(cur) >= batch_size or (len(cur) + 1) * cand_max > eff_batch_tokens or (len(cur) + 1) * (cand_max + st_cap) > eff_kv_tokens):
                             batches.append(cur)
                             cur = []
                         cur.append(j)

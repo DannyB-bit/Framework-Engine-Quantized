@@ -129,16 +129,10 @@ def make_int8_qwen4_experts_cls():
             tk_wt = top_k_weights.reshape(-1, top_k_weights.shape[-1])
             n_tok, k_top = int(h2.shape[0]), int(tk_idx.shape[1])
 
-            # Zero-sync decode: fused Triton INT4-g32 GEMV under no_grad CUDA, else vectorized bmm
-            if n_tok <= 64:
-                if (
-                    self.bits == 4
-                    and self.group_size == 32
-                    and self.layout == "e_out_in"
-                    and (not torch.is_grad_enabled())
-                    and h2.is_cuda
-                ):
-                    from tools.feq_v3_triton_moe import triton_int4_g32_moe_forward
+            # Zero-sync decode: fused Triton INT4-g32 / INT8-rowwise GEMV under no_grad CUDA, else bmm
+            if n_tok <= 96:
+                if self.layout == "e_out_in" and (not torch.is_grad_enabled()) and h2.is_cuda:
+                    from tools.feq_v3_triton_moe import triton_int4_g32_moe_forward, triton_int8_rowwise_moe_forward
 
                     def _ref_one(h_t, i_t, w_t):
                         fe = i_t.reshape(-1)
@@ -150,10 +144,17 @@ def make_int8_qwen4_experts_cls():
                         oc = torch.bmm(dw, (self.act_fn(gt) * up).unsqueeze(-1)).squeeze(-1)
                         return (oc.view(int(h_t.shape[0]), k_top, -1) * w_t.unsqueeze(-1).to(orig_dtype)).sum(dim=1)
 
-                    out_tri = triton_int4_g32_moe_forward(
-                        h2, tk_idx, tk_wt, self.gate_up_q, self.gate_up_s,
-                        self.down_q, self.down_s, self.act_fn, ref_fn=_ref_one,
-                    )
+                    out_tri = None
+                    if self.bits == 4 and self.group_size == 32:
+                        out_tri = triton_int4_g32_moe_forward(
+                            h2, tk_idx, tk_wt, self.gate_up_q, self.gate_up_s,
+                            self.down_q, self.down_s, self.act_fn, ref_fn=_ref_one,
+                        )
+                    elif self.bits == 8:
+                        out_tri = triton_int8_rowwise_moe_forward(
+                            h2, tk_idx, tk_wt, self.gate_up_q, self.gate_up_s,
+                            self.down_q, self.down_s, self.act_fn, ref_fn=_ref_one,
+                        )
                     if out_tri is not None:
                         return out_tri.reshape(orig_shape)
                 flat_exp = tk_idx.reshape(-1)
