@@ -130,6 +130,8 @@ def eval_backend_hf_gpu(
     if not todo_rows:
         return out_rows
 
+    if adapter_dir and not (Path(adapter_dir) / "adapter_config.json").exists():
+        raise FileNotFoundError(f"Missing V3 adapter_config.json in {adapter_dir}")
     ns = argparse.Namespace(
         arch=arch, model_id=model_id,
         init_adapter_repo=init_adapter_repo, init_adapter_subfolder=init_adapter_subfolder,
@@ -141,6 +143,10 @@ def eval_backend_hf_gpu(
     model.eval()
     _set_eval_cache(model, True)
     dev = model.get_input_embeddings().weight.device
+    eff_batch_tokens, eff_kv_tokens = int(max_batch_tokens), int(max_kv_tokens)
+    if dev.type == "cuda" and torch.cuda.get_device_properties(dev).total_memory >= 60 * 1024**3:
+        eff_batch_tokens = max(eff_batch_tokens, 32768)
+        eff_kv_tokens = max(eff_kv_tokens, 393216)
     pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0))
     eos_ids = _collect_eos_ids(tok, model)
 
@@ -170,7 +176,7 @@ def eval_backend_hf_gpu(
             for j in active:
                 jl = len(j["prompt_ids"]) + len(j["comp_ids"])
                 cand_max = max(len(cur[-1]["prompt_ids"]) + len(cur[-1]["comp_ids"]), jl) if cur else jl
-                if cur and (len(cur) >= max(1, batch_size) or (len(cur) + 1) * cand_max > max_batch_tokens or (len(cur) + 1) * (cand_max + st_cap) > max_kv_tokens):
+                if cur and (len(cur) >= max(1, batch_size) or (len(cur) + 1) * cand_max > eff_batch_tokens or (len(cur) + 1) * (cand_max + st_cap) > eff_kv_tokens):
                     batches.append(cur)
                     cur = []
                 cur.append(j)
