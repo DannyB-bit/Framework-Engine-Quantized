@@ -12,9 +12,11 @@ and mirrors feq/qmxy_dflash2.h exactly:
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import math
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -239,7 +241,7 @@ def extract_v3_tap_dataset(
     tok,
     texts: list[str],
     out_dir: Path,
-    max_seq: int = 512,
+    max_seq: int = 1536,
     shard_size: int = 32,
     top_k: int = 16,
 ) -> dict[str, Any]:
@@ -263,6 +265,8 @@ def extract_v3_tap_dataset(
     out_dir.mkdir(parents=True, exist_ok=True)
     dev = target_model.get_input_embeddings().weight.device
     target_model.eval()
+    if hasattr(target_model, "gradient_checkpointing_disable"):
+        target_model.gradient_checkpointing_disable()
     buf = []
     shard_idx = total_seqs = 0
     try:
@@ -294,6 +298,8 @@ def extract_v3_tap_dataset(
     finally:
         for h in hooks:
             h.remove()
+    if total_seqs == 0:
+        raise RuntimeError("extract_v3_tap_dataset captured 0 sequences (check traces_jsonl & tap hooks).")
     return {"out_dir": str(out_dir), "shards": shard_idx, "total_seqs": total_seqs, "tap_layers": list(DFLASH2_TAP_LAYERS)}
 
 
@@ -333,13 +339,16 @@ def train_dflash2_v3_on_shards(
 
     drafter = load_dflash2_strict(base_drafter_id, dtype=torch.bfloat16).cuda()
     drafter.train()
-    opt = torch.optim.AdamW(drafter.parameters(), lr=lr, weight_decay=0.01)
+    # Keep 248K predecessor/successor selector codebooks intact (81/81 tensors saved, avoids overfitting/VRAM waste)
+    drafter.candidate_selector.requires_grad_(False)
+    opt = torch.optim.AdamW([p for p in drafter.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
     emb_w = target_embed_weight.detach().to("cuda", dtype=torch.bfloat16)
     head_w = target_lm_head_weight.detach().to("cuda", dtype=torch.bfloat16)
 
     losses: list[float] = []
     step = 0
     while step < steps:
+        prev_step = step
         for sp in shard_paths:
             for ex in torch.load(sp, map_location="cpu"):
                 if step >= steps:
@@ -347,23 +356,25 @@ def train_dflash2_v3_on_shards(
                 ids = ex["ids"].cuda()
                 taps = ex["taps"].cuda().to(torch.bfloat16)
                 T = int(ids.shape[0])
-                if T <= block_size + 4:
+                if T < block_size + 2:
                     continue
-                pos = (step * 7) % max(1, T - block_size - 1)
-                ctx_taps = taps[: pos + 1].unsqueeze(0)
+                # Exact mirror of feq/qmxy_dflash2.h: ctx=taps[:pos] (0..pos-1), blk=[ids[pos], MASKx7] (pos..pos+bs-1),
+                # read res[1..bs-1] to predict ids[pos+1..pos+bs-1] (teacher logits[pos..pos+bs-2]).
+                pos = 1 + ((step * 7) % max(1, T - block_size))
+                ctx_taps = taps[:pos].unsqueeze(0)
                 noise_ids = torch.full((1, block_size), mask_token_id, dtype=torch.long, device="cuda")
                 noise_ids[0, 0] = ids[pos]
                 noise_emb = F.embedding(noise_ids, emb_w)
-                tgt = ids[pos + 1 : pos + 1 + block_size]
-                if tgt.shape[0] < block_size:
+                tgt = ids[pos + 1 : pos + block_size]
+                if tgt.shape[0] < block_size - 1:
                     continue
                 opt.zero_grad(set_to_none=True)
                 h_out = drafter(ctx_taps, noise_emb)
-                logits = F.linear(h_out[0].float(), head_w.float())
+                logits = F.linear(h_out[0, 1:].float(), head_w.float())
                 ce = F.cross_entropy(logits, tgt)
                 if "tk_vals" in ex and "tk_ids" in ex:
-                    tv = ex["tk_vals"][pos + 1 : pos + 1 + block_size].cuda().float()
-                    ti = ex["tk_ids"][pos + 1 : pos + 1 + block_size].cuda().long()
+                    tv = ex["tk_vals"][pos : pos + block_size - 1].cuda().float()
+                    ti = ex["tk_ids"][pos : pos + block_size - 1].cuda().long()
                     p_t = F.softmax(tv, dim=-1)
                     logp_s = F.log_softmax(logits, dim=-1).gather(-1, ti)
                     kl = (p_t * (F.log_softmax(tv, dim=-1) - logp_s)).sum(dim=-1).mean()
@@ -377,6 +388,8 @@ def train_dflash2_v3_on_shards(
                 step += 1
                 if step % 100 == 0 or step == steps:
                     print(f"[DFLASH2-V3] step={step}/{steps} loss={sum(losses[-50:])/len(losses[-50:]):.4f}", flush=True)
+        if step == prev_step:
+            raise RuntimeError("No valid training windows found in tap shards (all sequences shorter than block_size+2).")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     st_path = out_dir / "model.safetensors"
@@ -416,14 +429,29 @@ def _self_test() -> int:
     )
     _chk("Gate 2 native_81_tensors", ok_shapes, f"count={len(sd)}")
 
-    # Gate 3: Forward + backward gradient flow through all 5 layers & DynConvs
-    th = torch.randn(1, 12, 80)
-    ie = torch.randn(1, 8, 16)
-    ho = dm(th, ie)
-    ho.pow(2).sum().backward()
+    # Gate 3: Forward + backward gradient flow + exact qmxy_dflash2.h shift alignment
+    dm.candidate_selector.requires_grad_(False)
+    th = torch.randn(1, 14, 80)
+    ids_t = torch.arange(14)
+    tk_t = torch.arange(14)
+    pos, bs = 4, 8
+    ctx_t = th[:, :pos]
+    ie = torch.randn(1, bs, 16)
+    ho = dm(ctx_t, ie)
+    ho[:, 1:].pow(2).sum().backward()
     g_fc = dm.fc.weight.grad
     g_cv = dm.layers[0].attention_conv.base_kernel.grad
-    _chk("Gate 3 native_fwd_bwd", tuple(ho.shape) == (1, 8, 16) and g_fc is not None and g_cv is not None and float(g_cv.abs().sum()) > 0)
+    tgt_s = ids_t[pos + 1 : pos + bs]
+    tk_s = tk_t[pos : pos + bs - 1]
+    ok_shift = (
+        ctx_t.shape[1] == pos
+        and ho[0, 1:].shape == (bs - 1, 16)
+        and len(tgt_s) == 7
+        and len(tk_s) == 7
+        and int(tk_s[0]) + 1 == int(tgt_s[0])
+        and len(dm.state_dict()) == EXPECTED_TENSOR_COUNT
+    )
+    _chk("Gate 3 native_fwd_bwd", ok_shift and g_fc is not None and g_cv is not None and float(g_cv.abs().sum()) > 0)
 
     # Gate 4: strict=True state_dict roundtrip
     dm2 = cls(h=16, inter=32, nl=5, nq=4, nkv=2, hd=4, vocab=64, rank=8, n_groups=4, win=32)
@@ -466,12 +494,19 @@ def main() -> int:
     ap.add_argument("--steps", type=int, default=1200)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--max-traces", type=int, default=512)
+    ap.add_argument("--max-seq", type=int, default=1536)
     args = ap.parse_args()
     if args.self_test:
         return _self_test()
     if args.extract_and_train:
-        from tools.train_feq_v3_rlvr import _load_v3_model
-        from peft import PeftModel
+        import torch  # type: ignore[import-not-found]
+        from tools.train_feq_v3_rlvr import _format_prompt, _load_v3_model
+
+        os.environ.setdefault("USE_HUB_KERNELS", "0")
+        if args.v3_adapter_dir and not (Path(args.v3_adapter_dir) / "adapter_config.json").exists():
+            raise FileNotFoundError(f"Missing V3 adapter_config.json in {args.v3_adapter_dir}")
+        if not args.traces_jsonl or not Path(args.traces_jsonl).exists():
+            raise FileNotFoundError(f"Missing traces_jsonl: {args.traces_jsonl}")
         ns = argparse.Namespace(
             arch="qwen4_moe", model_id=args.model_id,
             init_adapter_repo=args.v2_adapter_repo, init_adapter_subfolder=args.v2_adapter_subfolder,
@@ -480,12 +515,22 @@ def main() -> int:
         )
         tok, model, _ = _load_v3_model(ns)
         model.eval()
-        texts = [json.loads(ln)["prompt"] + "\n" + json.loads(ln)["completion"] for ln in Path(args.traces_jsonl).read_text(encoding="utf-8").splitlines()[: args.max_traces] if ln.strip()]
+        raw_lines = [ln for ln in Path(args.traces_jsonl).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        texts = []
+        for ln in raw_lines[: args.max_traces]:
+            rec_t = json.loads(ln)
+            texts.append(_format_prompt(tok, rec_t["prompt"]) + rec_t["completion"])
+        if not texts:
+            raise RuntimeError(f"No traces loaded from {args.traces_jsonl}")
         out_dir = Path(args.out_dir)
         shards_dir = out_dir / "tap_shards"
-        extract_v3_tap_dataset(model, tok, texts, shards_dir)
-        emb_w = model.get_input_embeddings().weight
-        head_w = model.get_output_embeddings().weight if model.get_output_embeddings() is not None else emb_w
+        extract_v3_tap_dataset(model, tok, texts, shards_dir, max_seq=args.max_seq)
+        emb_w = model.get_input_embeddings().weight.detach().cpu().clone()
+        head_mod = model.get_output_embeddings()
+        head_w = (head_mod.weight if head_mod is not None else model.get_input_embeddings().weight).detach().cpu().clone()
+        del model
+        gc.collect()
+        torch.cuda.empty_cache()
         rec = train_dflash2_v3_on_shards(args.base_drafter, emb_w, head_w, shards_dir, out_dir, steps=args.steps, lr=args.lr)
         pack = pack_dflash2_feqdfl3(Path(rec["safetensors"]), out_dir / "dflash2_v3_feq.bin")
         print(json.dumps({"train": rec, "pack": pack}, indent=2))
