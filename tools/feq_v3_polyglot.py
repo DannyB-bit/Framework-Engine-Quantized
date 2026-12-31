@@ -26,18 +26,18 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-BLOOD_V028_SPEC_PROMPT = (
-    "Blood v0.0.28 Syntax Reference (MIT anomalyco/blood):\n"
-    "- Visibility: `pub` exported, `priv` hidden (no bare new items).\n"
+BLOOD_V029_SPEC_PROMPT = (
+    "Blood v0.0.29-feq.1 Syntax Reference (MIT DannyB-bit/blood, hardened fork of anomalyco/blood):\n"
+    "- Visibility: `pub` exported, `priv` hidden (no bare new items); `@sealed` closes `trait`/`service`/`struct`.\n"
     "- Types: `@derive(Copy)` / `linear struct`; mutability: `let i: u64 = 0; i += 1` (NOT `let mut`).\n"
     "- Loops: `loop (i: u64 = 0) { ... continue(i + 1) }` (NOT `recur(..)`).\n"
-    "- Arenas: `provide { std.mem.Arena } { .. }` (NOT `region`).\n"
-    "- Methods: `s.len()`, `v.len()`, `m.len()`, `get_view` / `get_cloned`.\n"
+    "- Arenas & Layers: `provide { std.mem.Arena } { .. }`; omit `?` inside `provide { Layer(...) }` (implicit propagation, #2585 fixed).\n"
+    "- Methods: `s.len()`, `v.len()`, `m.len()`, `get_view` / `get_cloned`; FFI: `Ffi.links`; Logs: `std.Log.Sim`.\n"
     "- Variants/Errors: `.Some(x)`, `.None`, `.Ok(x)`, `.Err(e)`; `f()?`, `f() catch { E { .. } => v }`, `f() ?? v`.\n"
-    "- Params: `f(mut x)`, `f(move x)`; Stdio: `std.sys.Stdio.write_out(s)?` (in `Host`).\n"
-    "- Entry: `pub fn main() -> u8` (exit code); args: `std.os.args()[0]`.\n"
-    "- Gates: `blood check`, `blood lint`, `blood test`, `blood build`.\n"
+    "- Safe P1 rules: bind `let c = v.clone(); c[f(mut v)]` (#12971); no `?`/`fail` inside `defer` (#9334); avoid `@inline` on `f(cb) ?? d` (#13023).\n"
+    "- Entry: `pub fn main() -> u8` (exit code); args: `std.os.args()[0]`; gates: `blood check`, `blood lint`, `blood test`, `blood build`.\n"
 )
+BLOOD_V028_SPEC_PROMPT = BLOOD_V029_SPEC_PROMPT
 
 _LANG_FENCE_MAP = {
     "rust": ("rust", "rs"),
@@ -533,7 +533,13 @@ def build_polyglot_systems_tasks() -> list[dict[str, Any]]:
          "prompt": "Write a Blood v0.0.28 module implementing iterative Euclidean GCD using `loop (a: u64 = x, b: u64 = y) { ... continue(...) }` and unit tests asserting `gcd(48, 18) == 6` and `gcd(17, 5) == 1`. Output inside ```blood.",
          "test_cases": None},
         {"id": "blood_slice_len", "domain": "verifiable_blood", "gold_ref": "",
-         "prompt": "Write a Blood v0.0.28 function summing elements using `.len()` indexing with bounds safety and returning `.Some(sum)` or `.None` on empty input, with zero lint warnings. Output inside ```blood.",
+         "prompt": "Write a Blood v0.0.29-feq.1 function summing elements using `.len()` indexing with bounds safety and returning `.Some(sum)` or `.None` on empty input, with zero lint warnings. Output inside ```blood.",
+         "test_cases": None},
+        {"id": "blood_sealed_token", "domain": "verifiable_blood", "gold_ref": "",
+         "prompt": "Write a Blood v0.0.29-feq.1 module declaring `@sealed pub struct Token { pub id: u64 }` with `pub fn mint(id: u64) -> Token` and `pub fn token_id(t: Token) -> u64`, plus a unit test verifying `token_id(mint(42)) == 42`. Output inside ```blood.",
+         "test_cases": None},
+        {"id": "blood_defer_safe", "domain": "verifiable_blood", "gold_ref": "",
+         "prompt": "Write a Blood v0.0.29-feq.1 function performing cleanup in `defer { .. }` using local `catch`/`??` (never `?` or `fail` inside `defer`, avoiding #9334) and a unit test proving all cleanup steps run even on error. Output inside ```blood.",
          "test_cases": None},
         {"id": "feq_sq_fwht_q4_snr", "domain": "verifiable_cpp", "gold_ref": "",
          "prompt": "Write C++20 (zero warnings) implementing normalized FWHT-256 + symmetric 4-bit block quantization (3-iteration optimal scale, 128 packed nibble bytes + FP16/float scale) over 256 deterministic floats from stdin; print `OK` if round-trip cosine >= 0.98. Output inside ```cpp.",

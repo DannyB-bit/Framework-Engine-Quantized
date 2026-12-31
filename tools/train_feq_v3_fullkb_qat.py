@@ -29,8 +29,34 @@ if str(FEQ_ROOT) not in sys.path:
     sys.path.insert(0, str(FEQ_ROOT))
 
 _SKIP_DIRS = {".git", "__pycache__", "target", "node_modules", "dist", "build"}
+_BLOOD_ALLOW_ROOT = frozenset({"AGENTS.md", "README.md"})
+_BLOOD_ALLOW_DIRS = frozenset({"skills", "docs", "std", "pkg", "examples", "compiler"})
+_BLOOD_SKIP_DIRS = _SKIP_DIRS | frozenset({"releases", "site", "bench", "editors", ".github"})
+_BLOOD_NEG_MARKERS = ("bvr_refusal", "compile_fail", "expect_err", "refusal_tests", "fail_tests")
 _BLOOD_EXTS = {".md", ".blood", ".toml"}
 _FEQ_EXTS = {".c", ".h", ".py", ".md"}
+
+
+def is_clean_blood_kb_path(rel_posix: str) -> bool:
+    """Allow only clean Blood v0.0.29-feq.1 sources (zero broken/refusal fixtures)."""
+    parts = Path(rel_posix).parts
+    if not parts or any(p in _BLOOD_SKIP_DIRS for p in parts):
+        return False
+    if Path(rel_posix).suffix.lower() not in _BLOOD_EXTS:
+        return False
+    if len(parts) == 1:
+        return parts[0] in _BLOOD_ALLOW_ROOT
+    top = parts[0]
+    if top not in _BLOOD_ALLOW_DIRS:
+        return False
+    if top == "skills" and (len(parts) < 2 or parts[1] != "blood"):
+        return False
+    name_l = parts[-1].lower()
+    if any(m in name_l for m in _BLOOD_NEG_MARKERS):
+        return False
+    if top == "compiler" and name_l.endswith("_tests.blood"):
+        return False
+    return True
 
 
 def _read_text_safe(p: Path, max_bytes: int = 120_000) -> str:
@@ -67,13 +93,13 @@ def load_fullkb_documents(
     if blood_repo_dir and Path(blood_repo_dir).is_dir():
         root = Path(blood_repo_dir)
         for p in sorted(root.rglob("*")):
-            if not p.is_file() or p.suffix.lower() not in _BLOOD_EXTS:
+            if not p.is_file():
                 continue
-            if any(part in _SKIP_DIRS for part in p.relative_to(root).parts):
+            rel = p.relative_to(root).as_posix()
+            if not is_clean_blood_kb_path(rel):
                 continue
             txt = _read_text_safe(p)
             if txt:
-                rel = p.relative_to(root).as_posix()
                 priority_docs.append(f"@BLOOD_SPEC path={rel}\n{txt}")
                 counts["blood"] += 1
     if feq_repo_dir and Path(feq_repo_dir).is_dir():
@@ -239,12 +265,19 @@ def _self_test() -> int:
         tp = Path(td)
         cj = tp / "canon.jsonl"
         cj.write_text(json.dumps({"text": "CONCEPT rust ownership borrow checker invariant rules " * 4}) + "\n", encoding="utf-8")
-        bd = tp / "blood"; (bd / "std").mkdir(parents=True)
+        bd = tp / "blood"
+        (bd / "std").mkdir(parents=True)
+        (bd / "compiler" / "check").mkdir(parents=True)
+        (bd / "compiler" / "own").mkdir(parents=True)
+        (bd / "releases").mkdir(parents=True)
         (bd / "std" / "arena.blood").write_text("pub fn demo() -> u64 { provide { std.mem.Arena } { 42 } }\n" * 3, encoding="utf-8")
+        (bd / "compiler" / "check" / "seal.blood").write_text("pub fn sealed_ok() -> bool { true } // clean compiler impl\n" * 3, encoding="utf-8")
+        (bd / "compiler" / "own" / "bvr_refusal_tests.blood").write_text("test \"broken\" { let x = bad }\n" * 3, encoding="utf-8")
+        (bd / "releases" / "v0.0.10.md").write_text("# Old deprecated syntax release notes " * 4, encoding="utf-8")
         fd = tp / "feq"; (fd / "feq").mkdir(parents=True)
         (fd / "feq" / "fwht.c").write_text("void fwht256(float *x) { /* normalized butterfly transform */ }\n" * 3, encoding="utf-8")
         docs, cnt = load_fullkb_documents(cj, bd, fd)
-        _chk("Gate 1 three_source_loader", cnt == {"canon": 1, "blood": 1, "feq": 1} and len(docs) == 3, str(cnt))
+        _chk("Gate 1 three_source_loader", cnt == {"canon": 1, "blood": 2, "feq": 1} and len(docs) == 4, str(cnt))
 
     class _MockTok:
         eos_token_id = 2
@@ -298,8 +331,16 @@ def _self_test() -> int:
         fc_ok = True
     _chk("Gate 5 fail_closed_resume", fc_ok)
 
-    # Gate 6: Skip-dir hygiene excludes .git & binary extensions
-    _chk("Gate 6 hygiene_filters", ".git" in _SKIP_DIRS and ".blood" in _BLOOD_EXTS and ".c" in _FEQ_EXTS)
+    # Gate 6: Skip-dir hygiene excludes .git, releases, negative Blood tests, and binary extensions
+    _chk(
+        "Gate 6 hygiene_filters",
+        ".git" in _SKIP_DIRS
+        and ".blood" in _BLOOD_EXTS
+        and ".c" in _FEQ_EXTS
+        and is_clean_blood_kb_path("compiler/check/seal.blood")
+        and (not is_clean_blood_kb_path("compiler/own/bvr_refusal_tests.blood"))
+        and (not is_clean_blood_kb_path("releases/v0.0.10.md")),
+    )
     print(f"TRAIN_FEQ_V3_FULLKB_QAT_SELF_TEST: {'PASS' if fails == 0 else 'FAIL'} ({6 - fails}/6)")
     return fails
 
