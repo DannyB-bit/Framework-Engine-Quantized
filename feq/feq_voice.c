@@ -1,8 +1,8 @@
+#include "qmxy_platform.h"
 #include "feq_voice.h"
 #include "qmxy_f16_compat.h"
 #include "qmxy_kernels.h"
 #include "qmxy_ops.h"
-#include "qmxy_platform.h"
 
 #include <math.h>
 #include <stdio.h>

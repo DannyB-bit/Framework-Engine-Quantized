@@ -31,7 +31,7 @@ fn main() {
     for src in ["feq_voice.c", "qmxy_kernels.c", "qmxy_ops.c"] {
         let obj = out_dir.join(src.replace(".c", ".o"));
         let status = Command::new(&cc)
-            .args(["-O3", "-std=c11", "-DFEQ_VOICE_NO_MAIN"])
+            .args(["-O3", "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-DFEQ_VOICE_NO_MAIN"])
             .args(&simd)
             .arg(format!("-I{}", feq_dir.display()))
             .arg("-c")

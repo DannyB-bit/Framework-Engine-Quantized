@@ -177,12 +177,9 @@ class FEQVocosCausal(nn.Module):
         frames = torch.fft.irfft(torch.complex(re, im), n=nf, dim=-1) * self.hann.to(stft_raw.dtype)
         w2 = self.hann.to(stft_raw.dtype).pow(2)
         out_len = (t_len - 1) * hop + nf
-        buf = stft_raw.new_zeros((bsz, out_len))
-        nrm = stft_raw.new_zeros((out_len,))
-        for t in range(t_len):
-            s = t * hop
-            buf[:, s : s + nf] = buf[:, s : s + nf] + frames[:, t]
-            nrm[s : s + nf] = nrm[s : s + nf] + w2
+        buf = F.fold(frames.transpose(1, 2).contiguous(), output_size=(1, out_len), kernel_size=(1, nf), stride=(1, hop)).view(bsz, out_len)
+        w2_in = w2.view(1, nf, 1).expand(1, nf, t_len).contiguous()
+        nrm = F.fold(w2_in, output_size=(1, out_len), kernel_size=(1, nf), stride=(1, hop)).view(out_len)
         emit = t_len * hop
         denom = torch.where(nrm[:emit] > 1e-4, nrm[:emit], torch.ones_like(nrm[:emit]))
         return buf[:, :emit] / denom.unsqueeze(0)
@@ -218,7 +215,7 @@ class FEQCodecEncoder(nn.Module):
     def forward(self, wav: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # wav: [B, N] (24 kHz; 480 samples/frame -> 50 Hz)
         z = self.net(wav.unsqueeze(1))  # [B, 5, T]
-        spk = F.normalize(self.spk_pool(z), dim=-1)
+        spk = F.normalize(self.spk_pool(z).float(), dim=-1).to(z.dtype)
         z_ste, codes = fsq_quantize_ste(z.transpose(1, 2))
         return z_ste, codes, spk
 
@@ -385,7 +382,6 @@ def _load_speech_stream(dataset_name: str, subset: str, split: str, sample_rate:
 
 def _decode_audio_24k(audio_dict: dict[str, Any], sample_rate: int = 24000) -> np.ndarray | None:
     import soundfile as sf  # type: ignore[import-not-found]
-    import librosa  # type: ignore[import-not-found]
     raw = audio_dict.get("bytes")
     path = audio_dict.get("path")
     if raw:
@@ -397,7 +393,13 @@ def _decode_audio_24k(audio_dict: dict[str, Any], sample_rate: int = 24000) -> n
     if arr.ndim == 2:
         arr = arr.mean(axis=1)
     if int(sr) != int(sample_rate):
-        arr = librosa.resample(arr, orig_sr=int(sr), target_sr=int(sample_rate))
+        try:
+            from scipy.signal import resample_poly  # type: ignore[import-not-found]
+            g = math.gcd(int(sr), int(sample_rate))
+            arr = resample_poly(arr, int(sample_rate) // g, int(sr) // g)
+        except ImportError:
+            import librosa  # type: ignore[import-not-found]
+            arr = librosa.resample(arr, orig_sr=int(sr), target_sr=int(sample_rate))
     return np.asarray(arr, dtype=np.float32)
 
 
