@@ -54,7 +54,7 @@ def is_clean_blood_kb_path(rel_posix: str) -> bool:
     name_l = parts[-1].lower()
     if any(m in name_l for m in _BLOOD_NEG_MARKERS):
         return False
-    if top == "compiler" and name_l.endswith("_tests.blood"):
+    if name_l.endswith("_tests.blood"):
         return False
     return True
 
@@ -69,16 +69,14 @@ def _read_text_safe(p: Path, max_bytes: int = 120_000) -> str:
         return ""
 
 
-def load_fullkb_documents(
+def load_fullkb_buckets(
     canon_corpus_jsonl: str | Path | None = None,
     blood_repo_dir: str | Path | None = None,
     feq_repo_dir: str | Path | None = None,
-    max_docs: int = 0,
-) -> tuple[list[str], dict[str, int]]:
-    """Collect clean documents from Canon JSONL, Blood repo, and FEQ repo."""
-    canon_docs: list[str] = []
-    priority_docs: list[str] = []
-    counts = {"canon": 0, "blood": 0, "feq": 0}
+) -> tuple[dict[str, list[str]], dict[str, int]]:
+    """Collect clean docs into stratified buckets so no source can starve another."""
+    buckets: dict[str, list[str]] = {"canon": [], "blood_core": [], "blood_ext": [], "feq": []}
+    counts = {"canon": 0, "blood": 0, "blood_core": 0, "blood_ext": 0, "feq": 0}
     if canon_corpus_jsonl and Path(canon_corpus_jsonl).is_file():
         with Path(canon_corpus_jsonl).open("r", encoding="utf-8", errors="ignore") as fh:
             for ln in fh:
@@ -88,7 +86,7 @@ def load_fullkb_documents(
                 rec = json.loads(ln)
                 txt = str(rec.get("text") or rec.get("content") or "").strip()
                 if len(txt) >= 24:
-                    canon_docs.append(txt)
+                    buckets["canon"].append(txt)
                     counts["canon"] += 1
     if blood_repo_dir and Path(blood_repo_dir).is_dir():
         root = Path(blood_repo_dir)
@@ -100,7 +98,10 @@ def load_fullkb_documents(
                 continue
             txt = _read_text_safe(p)
             if txt:
-                priority_docs.append(f"@BLOOD_SPEC path={rel}\n{txt}")
+                top = rel.split("/", 1)[0]
+                key = "blood_ext" if top in ("pkg", "compiler") else "blood_core"
+                buckets[key].append(f"@BLOOD_SPEC path={rel}\n{txt}")
+                counts[key] += 1
                 counts["blood"] += 1
     if feq_repo_dir and Path(feq_repo_dir).is_dir():
         root = Path(feq_repo_dir)
@@ -111,21 +112,27 @@ def load_fullkb_documents(
             for p in sorted(sd.rglob("*")):
                 if not p.is_file() or p.suffix.lower() not in _FEQ_EXTS:
                     continue
-                rel_parts = p.relative_to(root).parts
-                if any(part in _SKIP_DIRS for part in rel_parts):
+                if any(part in _SKIP_DIRS for part in p.relative_to(root).parts):
                     continue
                 txt = _read_text_safe(p)
                 if txt:
-                    priority_docs.append(f"@FEQ_ENGINE path={p.relative_to(root).as_posix()}\n{txt}")
+                    buckets["feq"].append(f"@FEQ_ENGINE path={p.relative_to(root).as_posix()}\n{txt}")
                     counts["feq"] += 1
-    if max_docs > 0 and (len(priority_docs) + len(canon_docs)) > max_docs:
-        rng = random.Random(2026)
-        if max_docs <= len(priority_docs):
-            rng.shuffle(priority_docs)
-            return priority_docs[:max_docs], counts
-        rng.shuffle(canon_docs)
-        canon_docs = canon_docs[: max_docs - len(priority_docs)]
-    return priority_docs + canon_docs, counts
+    return buckets, counts
+
+
+def load_fullkb_documents(
+    canon_corpus_jsonl: str | Path | None = None,
+    blood_repo_dir: str | Path | None = None,
+    feq_repo_dir: str | Path | None = None,
+    max_docs: int = 0,
+) -> tuple[list[str], dict[str, int]]:
+    """Backwards-compatible flat wrapper over load_fullkb_buckets."""
+    buckets, counts = load_fullkb_buckets(canon_corpus_jsonl, blood_repo_dir, feq_repo_dir)
+    docs = buckets["feq"] + buckets["blood_core"] + buckets["blood_ext"] + buckets["canon"]
+    if max_docs > 0 and len(docs) > max_docs:
+        docs = docs[:max_docs]
+    return docs, {"canon": counts["canon"], "blood": counts["blood"], "feq": counts["feq"]}
 
 
 def pack_token_blocks(
@@ -159,6 +166,52 @@ def pack_token_blocks(
     return blocks
 
 
+def pack_stratified_blocks(
+    buckets: dict[str, list[str]], tok, seq_len: int = 2048, max_blocks: int = 0, seed: int = 2026
+) -> tuple[list[list[int]], dict[str, int]]:
+    """Pack each corpus bucket separately, allocate fairly if capped, then shuffle all together."""
+    rng = random.Random(seed)
+    packed: dict[str, list[list[int]]] = {}
+    for k in ("feq", "blood_core", "blood_ext", "canon"):
+        docs = buckets.get(k, [])
+        packed[k] = pack_token_blocks(docs, tok, seq_len=seq_len, max_blocks=0, seed=seed + len(k)) if docs else []
+        rng.shuffle(packed[k])
+    chosen: dict[str, list[list[int]]] = {k: list(v) for k, v in packed.items()}
+    if max_blocks > 0:
+        cap = int(max_blocks)
+        take_feq = min(len(packed["feq"]), cap)
+        rem = cap - take_feq
+        take_core = min(len(packed["blood_core"]), int(round(cap * 0.20)), rem)
+        rem -= take_core
+        want_canon = int(round(rem * 0.55))
+        take_canon = min(len(packed["canon"]), want_canon)
+        rem_blood_ext = rem - take_canon
+        extra_core = max(0, len(packed["blood_core"]) - take_core)
+        add_core = min(extra_core, rem_blood_ext)
+        take_ext = min(len(packed["blood_ext"]), rem_blood_ext - add_core)
+        slack = rem - (take_canon + add_core + take_ext)
+        if slack > 0:
+            add_c = min(len(packed["canon"]) - take_canon, slack)
+            take_canon += add_c
+            slack -= add_c
+        if slack > 0:
+            add_e = min(len(packed["blood_ext"]) - take_ext, slack)
+            take_ext += add_e
+        chosen = {
+            "feq": packed["feq"][:take_feq],
+            "blood_core": packed["blood_core"][: take_core + add_core],
+            "blood_ext": packed["blood_ext"][:take_ext],
+            "canon": packed["canon"][:take_canon],
+        }
+    all_blocks: list[list[int]] = []
+    b_counts: dict[str, int] = {}
+    for k in ("feq", "blood_core", "blood_ext", "canon"):
+        b_counts[k] = len(chosen[k])
+        all_blocks.extend(chosen[k])
+    rng.shuffle(all_blocks)
+    return all_blocks, b_counts
+
+
 def train_fullkb_qat(args: argparse.Namespace) -> dict[str, Any]:
     """Run real parallel QAT-STE + S^7 + Q4-err + KL-anchored absorption pass."""
     import torch  # type: ignore[import-not-found]
@@ -171,48 +224,57 @@ def train_fullkb_qat(args: argparse.Namespace) -> dict[str, Any]:
         raise SystemExit("CUDA GPU required for Full-KB QAT absorption (Rule 13).")
     if not args.resume_from or not (Path(args.resume_from) / "adapter_config.json").is_file():
         raise FileNotFoundError(f"Fail-closed: missing adapter_config.json in --resume-from={args.resume_from}")
-    docs, counts = load_fullkb_documents(args.canon_corpus_jsonl, args.blood_repo_dir, args.feq_repo_dir, args.max_docs)
-    if not docs:
+    buckets, counts = load_fullkb_buckets(args.canon_corpus_jsonl, args.blood_repo_dir, args.feq_repo_dir)
+    if not any(buckets.values()):
         raise RuntimeError("No documents loaded (check --canon-corpus-jsonl / --blood-repo-dir / --feq-repo-dir).")
-    print(f"[FULLKB] loaded {len(docs)} docs: {counts}", flush=True)
+    print(f"[FULLKB] loaded docs: {counts}", flush=True)
 
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    state_p = out_dir / "fullkb_state.json"
+    start_step = 0
+    load_adapter_dir = args.resume_from
+    if (out_dir / "adapter_config.json").is_file() and state_p.is_file():
+        st_prev = json.loads(state_p.read_text(encoding="utf-8"))
+        start_step = int(st_prev.get("step", 0))
+        load_adapter_dir = str(out_dir)
+        print(f"[FULLKB-RESUME] continuing {out_dir} from step={start_step}", flush=True)
     ns = argparse.Namespace(
         arch=args.arch, expert_bits=args.expert_bits, model_id=args.model_id,
         init_adapter_repo=args.init_adapter_repo, init_adapter_subfolder=args.init_adapter_subfolder,
-        resume_from=args.resume_from, lora_r=args.lora_r, lora_alpha=args.lora_alpha, phase1b_probe=False,
+        resume_from=load_adapter_dir, lora_r=args.lora_r, lora_alpha=args.lora_alpha, phase1b_probe=False,
     )
     tok, model, load_info = _load_v3_model(ns)
-    priority_n = counts["blood"] + counts["feq"]
-    blocks = pack_token_blocks(docs, tok, seq_len=args.seq_len, max_blocks=args.max_blocks, seed=args.seed, priority_prefix=priority_n)
+    blocks, blocks_by_source = pack_stratified_blocks(buckets, tok, seq_len=args.seq_len, max_blocks=args.max_blocks, seed=args.seed)
     if not blocks:
-        raise RuntimeError("pack_token_blocks produced 0 blocks.")
+        raise RuntimeError("pack_stratified_blocks produced 0 blocks.")
     qat_ctrl = FEQQATSTEController(model, enabled=True)
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, weight_decay=0.01)
     accum = max(1, int(args.grad_accum))
     total_opt_steps = (len(blocks) + accum - 1) // accum
     sched = make_cosine_warmup_scheduler(opt, total_steps=total_opt_steps)
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    for _ in range(min(start_step, total_opt_steps)):
+        sched.step()
     for meta_fn in ("trainer_state.json", "prompt_stats.json"):
         src_m = Path(args.resume_from) / meta_fn
-        if src_m.is_file():
+        if src_m.is_file() and not (out_dir / meta_fn).is_file():
             shutil.copy2(src_m, out_dir / meta_fn)
-    print(f"[FULLKB] blocks={len(blocks)} seq_len={args.seq_len} opt_steps={total_opt_steps} qat_layers={qat_ctrl.attached_count}", flush=True)
-
+    print(f"[FULLKB] blocks_by_source={blocks_by_source} total={len(blocks)} seq_len={args.seq_len} opt_steps={total_opt_steps} resume_step={start_step} kl_every={args.kl_every}", flush=True)
 
     t0 = time.time()
-    step = 0
+    step = start_step
     losses: list[float] = []
+    kl_every = max(1, int(getattr(args, "kl_every", 2)))
     model.train()
-    for off in range(0, len(blocks), accum):
+    for off in range(start_step * accum, len(blocks), accum):
         batch = blocks[off : off + accum]
         opt.zero_grad(set_to_none=True)
         b_ce = b_kl = b_qerr = 0.0
-        for seq in batch:
+        for bi, seq in enumerate(batch):
             lp_new, n_tok = _seq_logprob_chunked(model, seq, prompt_len=1, chunk=256)
             ce_i = -lp_new / float(max(1, n_tok))
             loss_i = ce_i / float(len(batch))
-            if args.kl_beta > 0.0:
+            if args.kl_beta > 0.0 and (bi % kl_every) == 0:
                 qat_ctrl.enabled = False
                 try:
                     with torch.no_grad(), model.disable_adapter():
@@ -242,8 +304,8 @@ def train_fullkb_qat(args: argparse.Namespace) -> dict[str, Any]:
             print(f"[FULLKB step={step}/{total_opt_steps} ce={b_ce:.4f} kl={b_kl:.5f} qerr={b_qerr:.6f} lr={opt.param_groups[0]['lr']:.2e} dt={dt:.1f}s]", flush=True)
         if args.save_every > 0 and (step % args.save_every == 0 or step == total_opt_steps):
             model.save_pretrained(str(out_dir))
-            (out_dir / "fullkb_state.json").write_text(json.dumps({"step": step, "total_opt_steps": total_opt_steps, "mean_ce": round(sum(losses[-20:]) / len(losses[-20:]), 4), "docs": counts, "load_info": load_info}, indent=2), encoding="utf-8")
-    rec = {"steps": step, "blocks": len(blocks), "docs": counts, "final_ce": round(sum(losses[-20:]) / max(1, len(losses[-20:])), 4), "out_dir": str(out_dir)}
+            (out_dir / "fullkb_state.json").write_text(json.dumps({"step": step, "total_opt_steps": total_opt_steps, "mean_ce": round(sum(losses[-20:]) / max(1, len(losses[-20:])), 4), "docs": counts, "blocks_by_source": blocks_by_source, "load_info": load_info}, indent=2), encoding="utf-8")
+    rec = {"steps": step, "blocks": len(blocks), "blocks_by_source": blocks_by_source, "docs": counts, "final_ce": round(sum(losses[-20:]) / max(1, len(losses[-20:])), 4), "out_dir": str(out_dir)}
     (out_dir / "fullkb_receipt.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
     return rec
 
@@ -283,8 +345,15 @@ def _self_test() -> int:
         eos_token_id = 2
         def __call__(self, txt, add_special_tokens=False):
             return {"input_ids": [3 + (ord(c) % 20) for c in txt[:80]]}
-    blks = pack_token_blocks(["hello world " * 10] * 6, _MockTok(), seq_len=128)
-    _chk("Gate 2 block_packer", len(blks) >= 3 and all(len(b) == 128 for b in blks[:-1]), f"n_blk={len(blks)}")
+    b_demo = {
+        "feq": ["feq kernel " * 12] * 2,
+        "blood_core": ["blood std " * 12] * 6,
+        "blood_ext": ["blood pkg " * 12] * 10,
+        "canon": ["roadmap concept " * 12] * 10,
+    }
+    b_all, c_all = pack_stratified_blocks(b_demo, _MockTok(), seq_len=128, max_blocks=0)
+    b_cap, c_cap = pack_stratified_blocks(b_demo, _MockTok(), seq_len=128, max_blocks=4)
+    _chk("Gate 2 stratified_packer", len(b_all) == sum(c_all.values()) and c_all["canon"] >= 4 and len(b_cap) == 4 and c_cap["canon"] >= 1 and c_cap["feq"] >= 1, f"all={c_all} cap={c_cap}")
 
     class _MockLM(nn.Module):
         def __init__(self):
@@ -338,6 +407,10 @@ def _self_test() -> int:
         and ".blood" in _BLOOD_EXTS
         and ".c" in _FEQ_EXTS
         and is_clean_blood_kb_path("compiler/check/seal.blood")
+        and is_clean_blood_kb_path("std/arena.blood")
+        and is_clean_blood_kb_path("docs/feq-blood-robust-guide.md")
+        and (not is_clean_blood_kb_path("std/vec_tests.blood"))
+        and (not is_clean_blood_kb_path("pkg/foo/bar_tests.blood"))
         and (not is_clean_blood_kb_path("compiler/own/bvr_refusal_tests.blood"))
         and (not is_clean_blood_kb_path("releases/v0.0.10.md")),
     )
@@ -358,17 +431,18 @@ def main() -> int:
     ap.add_argument("--blood-repo-dir", default=None)
     ap.add_argument("--feq-repo-dir", default=None)
     ap.add_argument("--out-dir", default="./round_08_fullkb")
-    ap.add_argument("--seq-len", type=int, default=1536)
+    ap.add_argument("--seq-len", type=int, default=2048)
     ap.add_argument("--max-docs", type=int, default=0)
-    ap.add_argument("--max-blocks", type=int, default=3500)
+    ap.add_argument("--max-blocks", type=int, default=0)
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--lr", type=float, default=5e-6)
     ap.add_argument("--kl-beta", type=float, default=0.02)
+    ap.add_argument("--kl-every", type=int, default=2)
     ap.add_argument("--s7-reg-beta", type=float, default=1e-4)
     ap.add_argument("--feq-qerr-beta", type=float, default=1e-3)
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--lora-alpha", type=int, default=64)
-    ap.add_argument("--save-every", type=int, default=200)
+    ap.add_argument("--save-every", type=int, default=100)
     ap.add_argument("--seed", type=int, default=2026)
     args = ap.parse_args()
     if args.self_test:
