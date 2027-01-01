@@ -475,6 +475,63 @@ def _set_eval_cache(model, enable: bool) -> None:
         model.gradient_checkpointing_enable()
 
 
+def _apply_selective_grad_ckpt(model, keep_ratio: float) -> tuple[int, int]:
+    """Enable grad checkpointing selectively on a fraction of layers (disabling GQA first)."""
+    if hasattr(model, "gradient_checkpointing_enable"):
+        model.gradient_checkpointing_enable()
+    try:
+        layers = _find_qwen4_layers(model)
+    except RuntimeError:
+        return (0, 0)
+    n_tot = len(layers)
+    if keep_ratio >= 0.999:
+        for lyr in layers:
+            if hasattr(lyr, "gradient_checkpointing"):
+                lyr.gradient_checkpointing = True
+        return (n_tot, n_tot)
+    target_on = max(0, min(n_tot, int(round(n_tot * keep_ratio))))
+    target_off = n_tot - target_on
+    order = [i for i in range(n_tot) if (i + 1) % 4 == 0] + [i for i in range(n_tot - 1, -1, -1) if (i + 1) % 4 != 0]
+    for lyr in layers:
+        if hasattr(lyr, "gradient_checkpointing"):
+            lyr.gradient_checkpointing = True
+    n_off = 0
+    for idx in order:
+        if n_off >= target_off:
+            break
+        if hasattr(layers[idx], "gradient_checkpointing"):
+            layers[idx].gradient_checkpointing = False
+            n_off += 1
+    n_on = sum(1 for lyr in layers if bool(getattr(lyr, "gradient_checkpointing", False)))
+    return (n_on, n_tot)
+
+
+def _score_rollouts_parallel(items: list[tuple[str, str, str, str, Any]], allow_cuda: bool) -> list[dict[str, Any]]:
+    """Score non-CUDA verifiers concurrently across CPU cores; keep kernel verifiers serial."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not items:
+        return []
+    out: list[dict[str, Any] | None] = [None] * len(items)
+    cpu_idxs = [i for i, x in enumerate(items) if x[2] != "kernel"]
+    gpu_idxs = [i for i, x in enumerate(items) if x[2] == "kernel"]
+    workers = max(1, min(8, os.cpu_count() or 4, len(cpu_idxs))) if cpu_idxs else 1
+    if len(cpu_idxs) > 1:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {
+                i: ex.submit(compute_v3_reward, items[i][0], items[i][1], items[i][2], items[i][3], allow_cuda=allow_cuda, test_cases=items[i][4])
+                for i in cpu_idxs
+            }
+            for i, fut in futs.items():
+                out[i] = fut.result()
+    elif cpu_idxs:
+        i = cpu_idxs[0]
+        out[i] = compute_v3_reward(items[i][0], items[i][1], items[i][2], items[i][3], allow_cuda=allow_cuda, test_cases=items[i][4])
+    for i in gpu_idxs:
+        out[i] = compute_v3_reward(items[i][0], items[i][1], items[i][2], items[i][3], allow_cuda=allow_cuda, test_cases=items[i][4])
+    return [x for x in out if x is not None]
+
+
 def _unwrap_backbone_and_lm_head(model):
     """Return (backbone, lm_head, softcap) while preserving active PEFT adapters."""
     cur = model
@@ -820,8 +877,8 @@ def generate_batched_rollouts(
     if dev.type == "cuda":
         vram_gib = torch.cuda.get_device_properties(dev).total_memory / (1024**3)
         if vram_gib >= 72.0:
-            eff_batch_tokens = max(eff_batch_tokens, 98304)
-            eff_kv_tokens = max(eff_kv_tokens, 1048576)
+            eff_batch_tokens = max(eff_batch_tokens, 196608)
+            eff_kv_tokens = max(eff_kv_tokens, 1572864)
         elif vram_gib >= 60.0:
             eff_batch_tokens = max(eff_batch_tokens, 98304)
             eff_kv_tokens = max(eff_kv_tokens, 655360)
@@ -831,7 +888,7 @@ def generate_batched_rollouts(
     pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0))
     eos_ids = _collect_eos_ids(tok, model)
     sys_keep = rsi_system_keep_prob(round_idx)
-    short_buckets: dict[int, list[dict[str, Any]]] = {}
+    short_jobs: list[dict[str, Any]] = []
     long_jobs: list[dict[str, Any]] = []
     for p_idx, pr in enumerate(prompts):
         is_long = (pr.get("domain") == "long_context") or (len(pr.get("prompt", "")) > 12000)
@@ -845,9 +902,9 @@ def generate_batched_rollouts(
             if is_long:
                 long_jobs.append(job)
             else:
-                short_buckets.setdefault(gen_cap, []).append(job)
+                short_jobs.append(job)
 
-    all_jobs = [j for b in short_buckets.values() for j in b] + long_jobs
+    all_jobs = short_jobs + long_jobs
     tot_jobs = len(all_jobs)
     t0 = time.time()
     total_new = 0
@@ -906,10 +963,13 @@ def generate_batched_rollouts(
                         new_ids = list(raw_new)
                         while new_ids and new_ids[-1] == pad_id:
                             new_ids.pop()
+                        rem_cap = max(0, j["cap"] - len(j["comp_ids"]))
+                        if len(new_ids) > rem_cap:
+                            new_ids = new_ids[:rem_cap]
                         j["comp_ids"].extend(new_ids)
                         b_new += len(new_ids)
                         full_txt = tok.decode(j["comp_ids"], skip_special_tokens=True)
-                        if hit_eos or len(new_ids) < st_cap or len(j["comp_ids"]) >= j["cap"] or (detect_repetition_loop(full_txt) is not None):
+                        if hit_eos or len(new_ids) < min(st_cap, rem_cap) or len(j["comp_ids"]) >= j["cap"] or (detect_repetition_loop(full_txt) is not None):
                             j["done"] = True
                     total_new += b_new
                     b_dt = max(1e-3, time.time() - tb0)
@@ -917,17 +977,17 @@ def generate_batched_rollouts(
                     rem_cnt = tot_jobs - done_cnt
                     print(f"[ROLLOUT r{round_idx} st{si + 1}/{n_st} {done_cnt}/{tot_jobs}] batch={len(chunk)} st_cap={st_cap} active_left={rem_cnt} dt={b_dt:.1f}s tok/s={b_new / b_dt:.2f}", flush=True)
                     del gen, enc
-                    ec_thr = 68 * 1024**3 if (dev.type == "cuda" and torch.cuda.get_device_properties(dev).total_memory >= 72 * 1024**3) else 55 * 1024**3
+                    ec_thr = 74 * 1024**3 if (dev.type == "cuda" and torch.cuda.get_device_properties(dev).total_memory >= 72 * 1024**3) else 55 * 1024**3
                     if is_long_pass or (dev.type == "cuda" and torch.cuda.memory_allocated(dev) > ec_thr):
                         torch.cuda.empty_cache()
 
                 for chunk in batches:
                     _run_chunk(chunk)
 
-            for cap in sorted(short_buckets.keys()):
-                stages = _stage_caps(cap)
+            if short_jobs:
+                stages = _stage_caps(max(j["cap"] for j in short_jobs))
                 for si, st_cap in enumerate(stages):
-                    rem = [j for j in short_buckets[cap] if not j["done"]]
+                    rem = [j for j in short_jobs if not j["done"]]
                     if not rem:
                         break
                     _run_stage(rem, st_cap, False, si, len(stages))
@@ -958,9 +1018,9 @@ def _resolve_vram_batch_cfg(dev, args: argparse.Namespace) -> tuple[int, int, in
     ref_arg = int(getattr(args, "ref_batch_tokens", 0) or 0)
     pol_arg = int(getattr(args, "policy_batch_tokens", 0) or 0)
     lm_arg = int(getattr(args, "lm_head_chunk", 0) or 0)
-    ref_toks = ref_arg if ref_arg > 0 else (24576 if vram_gib >= 72.0 else (12288 if vram_gib >= 60.0 else 0))
-    pol_toks = pol_arg if pol_arg > 0 else (16384 if vram_gib >= 72.0 else (8192 if vram_gib >= 60.0 else 0))
-    lm_chunk = lm_arg if lm_arg > 0 else (512 if vram_gib >= 60.0 else 256)
+    ref_toks = ref_arg if ref_arg > 0 else (65536 if vram_gib >= 72.0 else (16384 if vram_gib >= 60.0 else 0))
+    pol_toks = pol_arg if pol_arg > 0 else (32768 if vram_gib >= 72.0 else (8192 if vram_gib >= 60.0 else 0))
+    lm_chunk = lm_arg if lm_arg > 0 else (1024 if vram_gib >= 72.0 else (512 if vram_gib >= 60.0 else 256))
     return ref_toks, pol_toks, lm_chunk
 
 
@@ -1009,14 +1069,14 @@ def run_rlvr_round(
     )
     torch.cuda.empty_cache()
 
-    # Score with real un-gamable execution verifiers (GPU subprocess safe after empty_cache)
+    # Score with real un-gamable execution verifiers (8x CPU parallel; kernel serial)
     by_pid: dict[str, list[dict[str, Any]]] = {}
     harvested = 0
-    for r in rollouts:
-        ev = compute_v3_reward(
-            r["prompt"], r["completion"], r["domain"], r["gold_ref"],
-            allow_cuda=not args.no_cuda_verifiers, test_cases=r.get("test_cases"),
-        )
+    evs = _score_rollouts_parallel(
+        [(r["prompt"], r["completion"], r["domain"], r["gold_ref"], r.get("test_cases")) for r in rollouts],
+        allow_cuda=not args.no_cuda_verifiers,
+    )
+    for r, ev in zip(rollouts, evs):
         r.update(ev)
         by_pid.setdefault(str(r["id"]), []).append(r)
         if traces_jsonl is not None and r["r_verify"] >= 0.90 and not r["loop_hit"] and not r["script_leak"]:
@@ -1056,8 +1116,11 @@ def run_rlvr_round(
                 round_idx=round_idx, seed=args.seed + rpass * 1009,
             )
             next_fail = []
-            for orig_r, rr in zip(frontier_fail, rep_out):
-                ev2 = compute_v3_reward(orig_r["prompt"], rr["completion"], orig_r["domain"], orig_r["gold_ref"], allow_cuda=not args.no_cuda_verifiers, test_cases=orig_r.get("test_cases"))
+            ev2_list = _score_rollouts_parallel(
+                [(orig_r["prompt"], rr["completion"], orig_r["domain"], orig_r["gold_ref"], orig_r.get("test_cases")) for orig_r, rr in zip(frontier_fail, rep_out)],
+                allow_cuda=not args.no_cuda_verifiers,
+            )
+            for orig_r, rr, ev2 in zip(frontier_fail, rep_out, ev2_list):
                 if ev2["r_verify"] > orig_r["r_verify"]:
                     rr.update(ev2)
                     if ev2["r_verify"] >= 0.90:
@@ -1169,14 +1232,19 @@ def run_rlvr_round(
             it["lp_ref"] = lp_r.detach()
 
     with torch.no_grad():
-        for chunk_items in _pack_len_batches(active_items, ref_toks, max_items=8):
+        ref_max_items = 24 if ref_toks >= 49152 else 8
+        for chunk_items in _pack_len_batches(active_items, ref_toks, max_items=ref_max_items):
             _run_ref_batch(chunk_items)
             done_ref += len(chunk_items)
             if done_ref >= next_log or done_ref == n_act:
                 print(f"[REF-CACHE r{round_idx} {done_ref}/{n_act} dt={time.time() - t_ref0:.1f}s]", flush=True)
                 next_log = done_ref + 24
 
-    # Policy gradient + SSOPD + k3-KL optimization epochs (length-bucketed microbatches + OOM auto-halve)
+    # Policy gradient + SSOPD + k3-KL optimization epochs (selective grad-ckpt + length-bucketed microbatches + OOM escalate)
+    ckpt_arg = float(getattr(args, "grad_ckpt_ratio", -1.0))
+    cur_ckpt_ratio = ckpt_arg if ckpt_arg >= 0.0 else (0.5 if (dev.type == "cuda" and torch.cuda.get_device_properties(dev).total_memory >= 72 * 1024**3) else 1.0)
+    n_on, n_tot = _apply_selective_grad_ckpt(model, cur_ckpt_ratio)
+    print(f"[V3-GRAD-CKPT r{round_idx}] checkpointed={n_on}/{n_tot} layers (ratio={cur_ckpt_ratio})", flush=True)
     model.train()
     losses, kls = [], []
     accum = max(1, args.grad_accum)
@@ -1221,11 +1289,16 @@ def run_rlvr_round(
                 except torch.cuda.OutOfMemoryError:
                     opt.zero_grad(set_to_none=True)
                     torch.cuda.empty_cache()
-                    if cur_pol_toks <= 0:
+                    if cur_pol_toks > 0:
+                        next_cap = 0 if cur_pol_toks <= 2048 else (cur_pol_toks // 2)
+                        print(f"[POLICY r{round_idx}] OOM at pol_toks={cur_pol_toks}; retrying whole batch at {next_cap}", flush=True)
+                        cur_pol_toks = next_cap
+                    elif cur_ckpt_ratio < 1.0:
+                        cur_ckpt_ratio = 1.0
+                        n_on, n_tot = _apply_selective_grad_ckpt(model, 1.0)
+                        print(f"[POLICY r{round_idx}] OOM at B=1; escalating grad-ckpt -> {n_on}/{n_tot}", flush=True)
+                    else:
                         raise
-                    next_cap = 0 if cur_pol_toks <= 2048 else (cur_pol_toks // 2)
-                    print(f"[POLICY r{round_idx}] OOM at pol_toks={cur_pol_toks}; retrying whole batch at {next_cap}", flush=True)
-                    cur_pol_toks = next_cap
             if use_qat and float(getattr(args, "s7_reg_beta", 0.0)) > 0.0:
                 from tools.feq_v3_inventions import compute_s7_block_reg_loss
                 s7_l = compute_s7_block_reg_loss(model, beta=float(args.s7_reg_beta))
@@ -1530,6 +1603,19 @@ def _validate_pipeline(cache_dir: str | None = None) -> int:
     assert _stage_caps(2048) == [1024, 1024] and _stage_caps(128) == [128]
     lp_b = _left_pad_id_batch([[1, 2], [3, 4, 5, 6]], pad_id=0, dev=torch.device("cpu"))
     assert tuple(lp_b["input_ids"].shape) == (2, 4) and lp_b["attention_mask"].tolist() == [[0, 0, 1, 1], [1, 1, 1, 1]], lp_b
+    # Verify selective grad-checkpointing disables GQA layers first, then reverse remaining
+    class _FakeCkptLyr(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gradient_checkpointing = False
+    class _FakeCkptM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([_FakeCkptLyr() for _ in range(8)])
+    cm = _FakeCkptM()
+    on_c, tot_c = _apply_selective_grad_ckpt(cm, 0.5)
+    off_idxs = [i for i, l in enumerate(cm.layers) if not l.gradient_checkpointing]
+    assert on_c == 4 and tot_c == 8 and off_idxs == [3, 5, 6, 7], (on_c, tot_c, off_idxs)
 
     # Gate 6: Decontaminated split loads cleanly (if cache exists)
     if cache_dir and (Path(cache_dir) / "data" / "default" / "train-00000-of-00001.parquet").exists():
@@ -1563,6 +1649,7 @@ def main() -> int:
     ap.add_argument("--ref-batch-tokens", type=int, default=0)
     ap.add_argument("--policy-batch-tokens", type=int, default=0)
     ap.add_argument("--lm-head-chunk", type=int, default=0)
+    ap.add_argument("--grad-ckpt-ratio", type=float, default=-1.0)
     ap.add_argument("--lr", type=float, default=1e-5)
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--lora-alpha", type=int, default=64)

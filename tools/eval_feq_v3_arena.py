@@ -147,8 +147,8 @@ def eval_backend_hf_gpu(
     if dev.type == "cuda":
         _vram_b = torch.cuda.get_device_properties(dev).total_memory
         if _vram_b >= 72 * 1024**3:
-            eff_batch_tokens = max(eff_batch_tokens, 98304)
-            eff_kv_tokens = max(eff_kv_tokens, 1048576)
+            eff_batch_tokens = max(eff_batch_tokens, 196608)
+            eff_kv_tokens = max(eff_kv_tokens, 1572864)
         elif _vram_b >= 60 * 1024**3:
             eff_batch_tokens = max(eff_batch_tokens, 65536)
             eff_kv_tokens = max(eff_kv_tokens, 524288)

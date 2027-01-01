@@ -264,7 +264,7 @@ def train_fullkb_qat(args: argparse.Namespace) -> dict[str, Any]:
     from tools.feq_v3_inventions import compute_s7_block_reg_loss
     from tools.feq_v3_qat_moe import FEQQATSTEController
     from tools.feq_v3_self_quant_rsi import backward_feq_fwht_quant_loss
-    from tools.train_feq_v3_rlvr import _load_v3_model, _seq_logprob_chunked_batch, make_cosine_warmup_scheduler
+    from tools.train_feq_v3_rlvr import _apply_selective_grad_ckpt, _load_v3_model, _seq_logprob_chunked_batch, make_cosine_warmup_scheduler
 
     if not torch.cuda.is_available():
         raise SystemExit("CUDA GPU required for Full-KB QAT absorption (Rule 13).")
@@ -312,9 +312,12 @@ def train_fullkb_qat(args: argparse.Namespace) -> dict[str, Any]:
     mb_sz = mb_arg if mb_arg > 0 else ((8 if args.seq_len <= 2048 else 4) if vram_gib >= 72.0 else (4 if vram_gib >= 60.0 else 1))
     mb_sz = max(1, min(mb_sz, accum))
     lm_arg = int(getattr(args, "lm_head_chunk", 0) or 0)
-    lm_chunk = lm_arg if lm_arg > 0 else (512 if vram_gib >= 60.0 else 256)
+    lm_chunk = lm_arg if lm_arg > 0 else (1024 if vram_gib >= 72.0 else (512 if vram_gib >= 60.0 else 256))
+    ckpt_arg = float(getattr(args, "grad_ckpt_ratio", -1.0))
+    cur_ckpt_ratio = ckpt_arg if ckpt_arg >= 0.0 else (0.5 if vram_gib >= 72.0 else 1.0)
+    n_on, n_tot = _apply_selective_grad_ckpt(model, cur_ckpt_ratio)
     pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0))
-    print(f"[FULLKB] blocks_by_source={blocks_by_source} total={len(blocks)} seq_len={args.seq_len} micro_batch_size={mb_sz} lm_chunk={lm_chunk} opt_steps={total_opt_steps} resume_step={start_step} kl_every={args.kl_every}", flush=True)
+    print(f"[FULLKB] blocks_by_source={blocks_by_source} total={len(blocks)} seq_len={args.seq_len} micro_batch_size={mb_sz} lm_chunk={lm_chunk} grad_ckpt={n_on}/{n_tot} opt_steps={total_opt_steps} resume_step={start_step} kl_every={args.kl_every}", flush=True)
 
     t0 = time.time()
     step = start_step
@@ -366,10 +369,15 @@ def train_fullkb_qat(args: argparse.Namespace) -> dict[str, Any]:
             except torch.cuda.OutOfMemoryError:
                 opt.zero_grad(set_to_none=True)
                 torch.cuda.empty_cache()
-                if mb_sz <= 1:
+                if mb_sz > 1:
+                    mb_sz = max(1, mb_sz // 2)
+                    print(f"[FULLKB] OOM; auto-halving micro_batch_size -> {mb_sz}", flush=True)
+                elif cur_ckpt_ratio < 1.0:
+                    cur_ckpt_ratio = 1.0
+                    n_on, n_tot = _apply_selective_grad_ckpt(model, 1.0)
+                    print(f"[FULLKB] OOM at mb=1; escalating grad-ckpt -> {n_on}/{n_tot}", flush=True)
+                else:
                     raise
-                mb_sz = max(1, mb_sz // 2)
-                print(f"[FULLKB] OOM; auto-halving micro_batch_size -> {mb_sz}", flush=True)
         if args.s7_reg_beta > 0.0:
             s7_l = compute_s7_block_reg_loss(model, beta=float(args.s7_reg_beta))
             if s7_l is not None:
@@ -496,7 +504,7 @@ def _self_test() -> int:
     # Gate 5: Fail-closed guard when --resume-from is missing
     fc_ok = False
     try:
-        ns = argparse.Namespace(arch="qwen4_moe", expert_bits="auto", model_id="x", init_adapter_repo="", init_adapter_subfolder="", resume_from="/nonexistent_feq_dir", lora_r=32, lora_alpha=64, canon_corpus_jsonl=None, blood_repo_dir=None, feq_repo_dir=None, max_docs=0, seq_len=128, max_blocks=1, lr=1e-5, grad_accum=1, micro_batch_size=0, lm_head_chunk=0, kl_beta=0.0, s7_reg_beta=0.0, feq_qerr_beta=0.0, save_every=1, seed=1, out_dir="/tmp/feq_x")
+        ns = argparse.Namespace(arch="qwen4_moe", expert_bits="auto", model_id="x", init_adapter_repo="", init_adapter_subfolder="", resume_from="/nonexistent_feq_dir", lora_r=32, lora_alpha=64, canon_corpus_jsonl=None, blood_repo_dir=None, feq_repo_dir=None, max_docs=0, seq_len=128, max_blocks=1, lr=1e-5, grad_accum=1, micro_batch_size=0, lm_head_chunk=0, grad_ckpt_ratio=-1.0, kl_beta=0.0, s7_reg_beta=0.0, feq_qerr_beta=0.0, save_every=1, seed=1, out_dir="/tmp/feq_x")
         if torch.cuda.is_available():
             train_fullkb_qat(ns)
         else:
@@ -542,6 +550,7 @@ def main() -> int:
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--micro-batch-size", type=int, default=0)
     ap.add_argument("--lm-head-chunk", type=int, default=0)
+    ap.add_argument("--grad-ckpt-ratio", type=float, default=-1.0)
     ap.add_argument("--lr", type=float, default=5e-6)
     ap.add_argument("--kl-beta", type=float, default=0.02)
     ap.add_argument("--kl-every", type=int, default=2)

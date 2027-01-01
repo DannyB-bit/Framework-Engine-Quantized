@@ -130,7 +130,7 @@ def make_int8_qwen4_experts_cls():
             n_tok, k_top = int(h2.shape[0]), int(tk_idx.shape[1])
 
             # Zero-sync decode: fused Triton INT4-g32 / INT8-rowwise GEMV under no_grad CUDA, else bmm
-            if n_tok <= 256:
+            if n_tok <= 384:
                 if self.layout == "e_out_in" and (not torch.is_grad_enabled()) and h2.is_cuda:
                     from tools.feq_v3_triton_moe import triton_int4_g32_moe_forward, triton_int8_rowwise_moe_forward
 
