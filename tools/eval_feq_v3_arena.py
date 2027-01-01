@@ -147,7 +147,7 @@ def eval_backend_hf_gpu(
     if dev.type == "cuda":
         _vram_b = torch.cuda.get_device_properties(dev).total_memory
         if _vram_b >= 72 * 1024**3:
-            eff_batch_tokens = max(eff_batch_tokens, 131072)
+            eff_batch_tokens = max(eff_batch_tokens, 98304)
             eff_kv_tokens = max(eff_kv_tokens, 1048576)
         elif _vram_b >= 60 * 1024**3:
             eff_batch_tokens = max(eff_batch_tokens, 65536)
@@ -187,19 +187,32 @@ def eval_backend_hf_gpu(
                 cur.append(j)
             if cur:
                 batches.append(cur)
-        for chunk in batches:
-            enc = _left_pad_id_batch([j["prompt_ids"] + j["comp_ids"] for j in chunk], pad_id, dev)
-            in_len = int(enc["input_ids"].shape[1])
-            t0 = time.time()
-            gen_kw = dict(max_new_tokens=st_cap, do_sample=False, use_cache=True, pad_token_id=pad_id)
-            if st_cap >= 512:
-                sc = _make_loop_stopper(tok, in_len, model, max_new=st_cap, tag=f"ARENA-S{si + 1}-{len(out_rows)}")
-                if sc is not None:
-                    gen_kw["stopping_criteria"] = sc
+        def _run_chunk(chunk: list[dict[str, Any]]) -> None:
+            enc = None
+            gen = None
             try:
-                gen = model.generate(**enc, logits_to_keep=1, **gen_kw)
-            except TypeError:
-                gen = model.generate(**enc, **gen_kw)
+                enc = _left_pad_id_batch([j["prompt_ids"] + j["comp_ids"] for j in chunk], pad_id, dev)
+                in_len = int(enc["input_ids"].shape[1])
+                t0 = time.time()
+                gen_kw = dict(max_new_tokens=st_cap, do_sample=False, use_cache=True, pad_token_id=pad_id)
+                if st_cap >= 512:
+                    sc = _make_loop_stopper(tok, in_len, model, max_new=st_cap, tag=f"ARENA-S{si + 1}-{len(out_rows)}")
+                    if sc is not None:
+                        gen_kw["stopping_criteria"] = sc
+                try:
+                    gen = model.generate(**enc, logits_to_keep=1, **gen_kw)
+                except TypeError:
+                    gen = model.generate(**enc, **gen_kw)
+            except torch.cuda.OutOfMemoryError:
+                del gen, enc
+                if len(chunk) <= 1:
+                    raise
+                torch.cuda.empty_cache()
+                mid = len(chunk) // 2
+                print(f"[ARENA st{si + 1}/{n_st}] OOM on B={len(chunk)}; halving -> {mid}+{len(chunk) - mid}", flush=True)
+                _run_chunk(chunk[:mid])
+                _run_chunk(chunk[mid:])
+                return
             dt = max(1e-3, time.time() - t0)
             per_dt = dt / max(1, len(chunk))
             for bi, j in enumerate(chunk):
@@ -220,6 +233,9 @@ def eval_backend_hf_gpu(
                 Path(partial_path).write_text(json.dumps({"completed": len(out_rows), "total": len(arena_rows), "rows": out_rows}, indent=2), encoding="utf-8")
             left = sum(1 for x in (short_jobs + long_jobs) if not x["done"])
             print(f"[ARENA st{si + 1}/{n_st} done={len(out_rows)}/{len(arena_rows)}] batch={len(chunk)} active_left={left} dt={dt:.1f}s", flush=True)
+
+        for chunk in batches:
+            _run_chunk(chunk)
 
     try:
         with torch.no_grad():

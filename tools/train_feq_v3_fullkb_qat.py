@@ -331,7 +331,6 @@ def train_fullkb_qat(args: argparse.Namespace) -> dict[str, Any]:
             for m0 in range(0, len(batch), cur_mb):
                 mb = batch[m0 : m0 + cur_mb]
                 p_lens = [1] * len(mb)
-                lps_new, nts_new = _seq_logprob_chunked_batch(model, mb, p_lens, pad_id, chunk=lm_chunk)
                 kl_idx = [i for i in range(len(mb)) if args.kl_beta > 0.0 and ((m0 + i) % kl_every) == 0]
                 lps_ref_map: dict[int, Any] = {}
                 if kl_idx:
@@ -339,9 +338,10 @@ def train_fullkb_qat(args: argparse.Namespace) -> dict[str, Any]:
                     try:
                         with torch.no_grad(), model.disable_adapter():
                             r_lps, _ = _seq_logprob_chunked_batch(model, [mb[i] for i in kl_idx], [1] * len(kl_idx), pad_id, chunk=lm_chunk)
-                        lps_ref_map = dict(zip(kl_idx, r_lps))
+                        lps_ref_map = {k: v.detach() for k, v in zip(kl_idx, r_lps)}
                     finally:
                         qat_ctrl.enabled = True
+                lps_new, nts_new = _seq_logprob_chunked_batch(model, mb, p_lens, pad_id, chunk=lm_chunk)
                 mb_loss = None
                 for i, (lp_new, n_tok) in enumerate(zip(lps_new, nts_new)):
                     nt_f = float(max(1, n_tok))

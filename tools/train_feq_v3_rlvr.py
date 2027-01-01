@@ -619,8 +619,11 @@ def _check_batch_lp_parity(model, seqs, prompt_lens, lps, pad_id, chunk: int = 2
     dev = model.get_input_embeddings().weight.device
     if _BATCH_LP_STATE["checked"] or torch.is_grad_enabled() or dev.type != "cuda" or len(seqs) < 2:
         return None
+    cands = [i for i in range(len(seqs)) if len(seqs[i]) - 1 - max(0, prompt_lens[i] - 1) > 0]
+    if not cands:
+        return None
     _BATCH_LP_STATE["checked"] = True
-    chk_i = min(range(len(seqs)), key=lambda i: len(seqs[i]))
+    chk_i = min(cands, key=lambda i: len(seqs[i]))
     ref_lp, ref_nt = _seq_logprob_chunked(model, seqs[chk_i], prompt_lens[chk_i], chunk=chunk)
     diff_pt = abs(float((lps[chk_i].detach() - ref_lp.detach()).item())) / max(1, ref_nt)
     if not math.isfinite(diff_pt) or diff_pt >= 0.05:
@@ -817,7 +820,7 @@ def generate_batched_rollouts(
     if dev.type == "cuda":
         vram_gib = torch.cuda.get_device_properties(dev).total_memory / (1024**3)
         if vram_gib >= 72.0:
-            eff_batch_tokens = max(eff_batch_tokens, 131072)
+            eff_batch_tokens = max(eff_batch_tokens, 98304)
             eff_kv_tokens = max(eff_kv_tokens, 1048576)
         elif vram_gib >= 60.0:
             eff_batch_tokens = max(eff_batch_tokens, 98304)
@@ -869,19 +872,33 @@ def generate_batched_rollouts(
                         cur.append(j)
                     if cur:
                         batches.append(cur)
-                for chunk in batches:
-                    enc = _left_pad_id_batch([j["prompt_ids"] + j["comp_ids"] for j in chunk], pad_id, dev)
-                    in_len = int(enc["input_ids"].shape[1])
-                    tb0 = time.time()
-                    gen_kw = dict(max_new_tokens=st_cap, do_sample=True, temperature=temp, top_p=top_p, use_cache=True, pad_token_id=pad_id)
-                    if st_cap >= 512:
-                        sc = _make_loop_stopper(tok, in_len, model, max_new=st_cap, tag=f"R{round_idx}-S{si + 1}")
-                        if sc is not None:
-                            gen_kw["stopping_criteria"] = sc
+                def _run_chunk(chunk: list[dict[str, Any]]) -> None:
+                    nonlocal total_new
+                    enc = None
+                    gen = None
                     try:
-                        gen = model.generate(**enc, logits_to_keep=1, **gen_kw)
-                    except TypeError:
-                        gen = model.generate(**enc, **gen_kw)
+                        enc = _left_pad_id_batch([j["prompt_ids"] + j["comp_ids"] for j in chunk], pad_id, dev)
+                        in_len = int(enc["input_ids"].shape[1])
+                        tb0 = time.time()
+                        gen_kw = dict(max_new_tokens=st_cap, do_sample=True, temperature=temp, top_p=top_p, use_cache=True, pad_token_id=pad_id)
+                        if st_cap >= 512:
+                            sc = _make_loop_stopper(tok, in_len, model, max_new=st_cap, tag=f"R{round_idx}-S{si + 1}")
+                            if sc is not None:
+                                gen_kw["stopping_criteria"] = sc
+                        try:
+                            gen = model.generate(**enc, logits_to_keep=1, **gen_kw)
+                        except TypeError:
+                            gen = model.generate(**enc, **gen_kw)
+                    except torch.cuda.OutOfMemoryError:
+                        del gen, enc
+                        if len(chunk) <= 1:
+                            raise
+                        torch.cuda.empty_cache()
+                        mid = len(chunk) // 2
+                        print(f"[ROLLOUT r{round_idx} st{si + 1}/{n_st}] OOM on B={len(chunk)}; halving -> {mid}+{len(chunk) - mid}", flush=True)
+                        _run_chunk(chunk[:mid])
+                        _run_chunk(chunk[mid:])
+                        return
                     b_new = 0
                     for bi, j in enumerate(chunk):
                         raw_new = gen[bi, in_len:].tolist()
@@ -903,6 +920,9 @@ def generate_batched_rollouts(
                     ec_thr = 68 * 1024**3 if (dev.type == "cuda" and torch.cuda.get_device_properties(dev).total_memory >= 72 * 1024**3) else 55 * 1024**3
                     if is_long_pass or (dev.type == "cuda" and torch.cuda.memory_allocated(dev) > ec_thr):
                         torch.cuda.empty_cache()
+
+                for chunk in batches:
+                    _run_chunk(chunk)
 
             for cap in sorted(short_buckets.keys()):
                 stages = _stage_caps(cap)
