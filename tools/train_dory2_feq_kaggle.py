@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import numpy as np
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import torch
 import torch.nn.functional as F
 
@@ -114,7 +115,7 @@ def _run_fullkb_stage(args: argparse.Namespace) -> dict:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp, amp_dt, scaler = _amp_setup(dev)
     vram_gb = (torch.cuda.get_device_properties(dev).total_memory / 1024**3) if dev.type == "cuda" else 0.0
-    base_bits = 16 if (dev.type == "cuda" and vram_gb >= 40.0) else 8
+    base_bits = 16 if (dev.type == "cuda" and vram_gb >= 40.0) else (8 if (dev.type == "cuda" and vram_gb >= 20.0) else 4)
     cfg = json.loads((args.hf_dir / "config.json").read_text(encoding="utf-8"))
     tok = _load_dory_tok(args.hf_dir, cfg)
     buckets, counts = load_fullkb_buckets(args.canon_corpus_jsonl, args.blood_repo_dir, args.feq_repo_dir)
@@ -124,6 +125,9 @@ def _run_fullkb_stage(args: argparse.Namespace) -> dict:
 
     model = Dory2ForCausalLM.from_hf_dir(args.hf_dir, device=str(dev), base_bits=base_bits, compute_dtype=amp_dt if use_amp else torch.float32, lora_r=args.lora_r, lora_alpha=args.lora_alpha)
     model.set_qat_ste(True)
+    if dev.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(dev)
+        print(f"[DORY2-FULLKB] vram_alloc_gb={torch.cuda.memory_allocated(dev)/1024**3:.2f} vram_res_gb={torch.cuda.memory_reserved(dev)/1024**3:.2f}", flush=True)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_p = out_dir / "dory2_lora_latest.pt"
@@ -191,7 +195,8 @@ def _run_fullkb_stage(args: argparse.Namespace) -> dict:
         step += 1
         losses.append(tot_ce)
         if step == 1 or step % 10 == 0 or step == total_steps:
-            print(f"[DORY2-FULLKB step={step}/{total_steps}] K={K_step} ce={tot_ce:.4f} kl={tot_kl:.5f} lr={sched.get_last_lr()[0]:.2e} dt={time.time()-t0:.1f}s", flush=True)
+            v_str = f" vram_alloc_gb={torch.cuda.memory_allocated(dev)/1024**3:.2f} vram_peak_gb={torch.cuda.max_memory_allocated(dev)/1024**3:.2f}" if dev.type == "cuda" else ""
+            print(f"[DORY2-FULLKB step={step}/{total_steps}] K={K_step} ce={tot_ce:.4f} kl={tot_kl:.5f} lr={sched.get_last_lr()[0]:.2e}{v_str} dt={time.time()-t0:.1f}s", flush=True)
         if step % max(1, int(args.save_every)) == 0 or step == total_steps:
             model.save_lora(ckpt_p, extra={"stage": "fullkb", "step": step, "total_steps": total_steps})
             state_p.write_text(json.dumps({"step": step, "total_steps": total_steps, "last_ce": round(tot_ce, 5), "elapsed_s": round(time.time() - t0, 2)}, indent=2), encoding="utf-8")
@@ -215,7 +220,7 @@ def _run_rlvr_stage(args: argparse.Namespace) -> dict:
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp, amp_dt, scaler = _amp_setup(dev)
     vram_gb = (torch.cuda.get_device_properties(dev).total_memory / 1024**3) if dev.type == "cuda" else 0.0
-    base_bits = 16 if (dev.type == "cuda" and vram_gb >= 40.0) else 8
+    base_bits = 16 if (dev.type == "cuda" and vram_gb >= 40.0) else (8 if (dev.type == "cuda" and vram_gb >= 20.0) else 4)
     cfg = json.loads((args.hf_dir / "config.json").read_text(encoding="utf-8"))
     tok = _load_dory_tok(args.hf_dir, cfg)
     train_pool, arena = load_frontier_rlvr_bank(

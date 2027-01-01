@@ -33,8 +33,10 @@ from tools.export_dory2_to_feq import (
     export_dory2_feq,
 )
 from tools.feq_v3_qat_moe import (
+    dequantize_groupwise_int4,
     dequantize_rowwise_int8,
     q4_256_fwht_ste_weight,
+    quantize_groupwise_int4,
     quantize_rowwise_int8,
 )
 
@@ -46,7 +48,7 @@ def _rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
 
 
 class Dory2LoRALinear(nn.Module):
-    """Linear layer with frozen INT8/FP16/FP32 base, optional LoRA, and cached Q4_256 FEQ-QAT-STE."""
+    """Linear layer with frozen INT4/INT8/FP16/FP32 base, optional LoRA, and cached Q4_256 FEQ-QAT-STE."""
 
     def __init__(
         self,
@@ -64,13 +66,19 @@ class Dory2LoRALinear(nn.Module):
         self.out_features = out_f
         self.name = name
         self.base_bits = int(base_bits)
+        if self.base_bits == 4 and (in_f % 32 != 0):
+            self.base_bits = 8
         self.compute_dtype = compute_dtype
         self.use_adapter = False
         self.qat_ste = False
         self.cache_ste = False
         self._ste_step_id = 0
-        self._ste_cache: Tuple[int, torch.Tensor, torch.Tensor] | None = None
-        if self.base_bits == 8:
+        self._ste_cache: Tuple[int, int, torch.Tensor, torch.Tensor] | None = None
+        if self.base_bits == 4:
+            q, sc = quantize_groupwise_int4(weight.detach(), 32)
+            self.register_buffer("w_q4", q)
+            self.register_buffer("w_sc4", sc.to(compute_dtype))
+        elif self.base_bits == 8:
             q, sc = quantize_rowwise_int8(weight.detach())
             self.register_buffer("w_q8", q)
             self.register_buffer("w_sc", sc.to(compute_dtype))
@@ -94,6 +102,8 @@ class Dory2LoRALinear(nn.Module):
             self.lora_B = None
 
     def _base_weight(self, dtype: torch.dtype) -> torch.Tensor:
+        if self.base_bits == 4:
+            return dequantize_groupwise_int4(self.w_q4, self.w_sc4, dtype, 32)
         if self.base_bits == 8:
             return dequantize_rowwise_int8(self.w_q8, self.w_sc, dtype)
         return self.w_fp.to(dtype)
@@ -114,13 +124,18 @@ class Dory2LoRALinear(nn.Module):
             if self.qat_ste and (self.in_features % 256 == 0):
                 with torch.no_grad():
                     if self._ste_cache is not None and self._ste_cache[0] == self._ste_step_id:
-                        w_q_deq = dequantize_rowwise_int8(self._ste_cache[1], self._ste_cache[2], x.dtype)
+                        cbits, cq, csc = self._ste_cache[1], self._ste_cache[2], self._ste_cache[3]
+                        w_q_deq = dequantize_groupwise_int4(cq, csc, x.dtype, 32) if cbits == 4 else dequantize_rowwise_int8(cq, csc, x.dtype)
                     else:
                         w_m = w.float() + (self.lora_B.float() @ self.lora_A.float()) * self.scaling
                         w_q_deq = q4_256_fwht_ste_weight(w_m).to(x.dtype)
                         if self.cache_ste:
-                            cq, csc = quantize_rowwise_int8(w_q_deq)
-                            self._ste_cache = (self._ste_step_id, cq, csc.to(x.dtype))
+                            if self.base_bits == 4 and (self.in_features % 32 == 0):
+                                cq, csc = quantize_groupwise_int4(w_q_deq, 32)
+                                self._ste_cache = (self._ste_step_id, 4, cq, csc.to(x.dtype))
+                            else:
+                                cq, csc = quantize_rowwise_int8(w_q_deq)
+                                self._ste_cache = (self._ste_step_id, 8, cq, csc.to(x.dtype))
                 y_q = F.linear(x, w_q_deq, b)
                 y_ab = (F.linear(F.linear(x.detach().float(), self.lora_A), self.lora_B) * self.scaling).to(x.dtype)
                 return y_q + (y_ab - y_ab.detach())
@@ -475,6 +490,8 @@ class Dory2ForCausalLM(nn.Module):
         dev = self.embed_w.device
         dtype = self.compute_dtype
         cur = F.embedding(input_ids.to(dev), self.embed_w).to(dtype)
+        if grad_ckpt and self.training and not cur.requires_grad:
+            cur = cur.detach().requires_grad_(True)
         budget = min(K, self.max_loops) / self.max_loops
         conds = [self._build_cond((k + 1) / K, budget, dev, dtype) for k in range(K)]
         alpha = F.softplus(self.su_alpha_raw).to(dtype)
@@ -541,6 +558,11 @@ class Dory2ForCausalLM(nn.Module):
         for bi, s in enumerate(seqs):
             ids[bi, : len(s)] = torch.tensor(s, dtype=torch.long, device=dev)
         h = self.forward_hidden(ids, n_loops=n_loops, grad_ckpt=grad_ckpt)
+        w_lm = self.lm_head._base_weight(self.compute_dtype).detach()
+        b_lm = self.lm_head.bias.to(w_lm.dtype).detach() if self.lm_head.bias is not None else None
+        def _lm_lp_chunk(_h: torch.Tensor, _t: torch.Tensor) -> torch.Tensor:
+            lg = F.linear(_h.to(w_lm.dtype), w_lm, b_lm).float()
+            return F.log_softmax(lg, dim=-1).gather(-1, _t.unsqueeze(-1)).squeeze(-1).sum()
         lps: List[torch.Tensor] = []
         nts: List[int] = []
         for bi, s in enumerate(seqs):
@@ -555,9 +577,11 @@ class Dory2ForCausalLM(nn.Module):
             tot = torch.zeros((), device=dev, dtype=torch.float32)
             for s0 in range(0, n_tok, lm_chunk):
                 e0 = min(s0 + lm_chunk, n_tok)
-                lg = self.lm_head(hb[s0:e0]).float()
-                lp = F.log_softmax(lg, dim=-1).gather(-1, tb[s0:e0].unsqueeze(-1)).squeeze(-1)
-                tot = tot + lp.sum()
+                hc, tc = hb[s0:e0], tb[s0:e0]
+                if grad_ckpt and hb.requires_grad:
+                    tot = tot + checkpoint(_lm_lp_chunk, hc, tc, use_reentrant=False)
+                else:
+                    tot = tot + _lm_lp_chunk(hc, tc)
             lps.append(tot)
             nts.append(n_tok)
         return lps, nts
@@ -718,23 +742,25 @@ def _self_test() -> int:
             g2_ok = False
     _chk("Gate 2: Incremental KV+GDP+conv cache parity", g2_ok, " ".join(g2_det))
 
-    # Gate 3: INT8 frozen base + LoRA + FEQ-QAT-STE real backward & disable_adapter()
-    mq = Dory2ForCausalLM(cfg, sd, base_bits=8, compute_dtype=torch.float32, lora_r=8, lora_alpha=16).train()
+    # Gate 3: INT4-g32 frozen base + LoRA + FEQ-QAT-STE + checkpointed seq_logprob bwd & disable_adapter()
+    mq = Dory2ForCausalLM(cfg, sd, base_bits=4, compute_dtype=torch.float32, lora_r=8, lora_alpha=16).train()
     mq.set_qat_ste(True)
     with torch.no_grad(), mq.disable_adapter():
         l_base = mq.forward_logits(ids, n_loops=2, last_only=True).clone()
     opt = torch.optim.AdamW([p for p in mq.parameters() if p.requires_grad], lr=5e-3)
-    loss0 = F.cross_entropy(mq.forward_logits(ids[:, :-1], n_loops=2).reshape(-1, 256), ids[:, 1:].reshape(-1))
+    lps0, nts0 = mq.seq_logprob_chunked([toks], [1], pad_id=0, n_loops=2, lm_chunk=2, grad_ckpt=True)
+    loss0 = -lps0[0] / max(1, nts0[0])
     loss0.backward()
     grad_ok = all(p.grad is not None and bool(torch.isfinite(p.grad).all()) for p in mq.parameters() if p.requires_grad)
     opt.step()
     mq.bump_qat_step()
     opt.zero_grad(set_to_none=True)
-    loss1 = F.cross_entropy(mq.forward_logits(ids[:, :-1], n_loops=2).reshape(-1, 256), ids[:, 1:].reshape(-1))
+    lps1, nts1 = mq.seq_logprob_chunked([toks], [1], pad_id=0, n_loops=2, lm_chunk=2, grad_ckpt=True)
+    loss1 = -lps1[0] / max(1, nts1[0])
     with torch.no_grad(), mq.disable_adapter():
         l_anc = mq.forward_logits(ids, n_loops=2, last_only=True)
     anc_err = float((l_base - l_anc).abs().max().item())
-    _chk("Gate 3: INT8+LoRA+QAT-STE bwd & anchor", grad_ok and float(loss1) < float(loss0) and anc_err < 1e-6,
+    _chk("Gate 3: INT4+LoRA+QAT-STE ckpt bwd & anchor", grad_ok and float(loss1) < float(loss0) and anc_err < 1e-6,
          f"l0={float(loss0):.4f}->l1={float(loss1):.4f} anc_err={anc_err:.2e}")
 
     # Gate 4: Left-padded batched generate_batched(B=2, K=2) vs unbatched B=1
