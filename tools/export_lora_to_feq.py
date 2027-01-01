@@ -392,6 +392,7 @@ def export_qwen4_moe(
     dig = sha256_file(blob_out)
     avg_s = round(sum(s["snr_db"] for s in stats) / len(stats), 3)
     avg_c = round(sum(s["cos"] for s in stats) / len(stats), 5)
+    sorted_by_snr = sorted(stats, key=lambda x: x["snr_db"])
     receipt = {
         "arch": "qwen4_moe",
         "version": version_tag,
@@ -401,6 +402,15 @@ def export_qwen4_moe(
         "dense_q4_256_sha256": dig,
         "avg_modified_snr_db": avg_s,
         "avg_modified_cos": avg_c,
+        "min_modified_snr_db": sorted_by_snr[0]["snr_db"],
+        "min_modified_cos": min(s["cos"] for s in stats),
+        "worst_5_tensors": sorted_by_snr[:5],
+        "pinned_high_precision": [
+            "moe_experts",
+            "moe_routers",
+            "deltanet_a_proj_b_proj_A_log_dt_bias_conv1d",
+            "rms_norms",
+        ],
         "sample_tensors": stats[:5] + stats[-5:],
     }
     rp = q4_out_dir / f"{version_tag.lower()}_export_receipt.json"

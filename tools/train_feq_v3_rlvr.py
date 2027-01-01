@@ -1003,6 +1003,8 @@ def generate_batched_rollouts(
             "id": pr["id"], "domain": pr["domain"], "prompt": pr["prompt"],
             "gold_ref": pr.get("gold_ref", ""), "test_cases": pr.get("test_cases"),
             "group_idx": j["gi"], "prompt_ids": j["prompt_ids"], "comp_ids": j["comp_ids"],
+            "cap_tokens": int(j["cap"]),
+            "truncated": bool(len(j["comp_ids"]) >= int(j["cap"]) and not (eos_ids and any(t in eos_ids for t in j["comp_ids"]))),
             "completion": tok.decode(j["comp_ids"], skip_special_tokens=True),
         })
     dt = max(1e-3, time.time() - t0)
@@ -1187,7 +1189,11 @@ def run_rlvr_round(
     active_items: list[dict[str, Any]] = []
     dropped_groups = 0
     for pid, grp in by_pid.items():
-        shaped = shape_group_rewards(grp)
+        shaped = shape_group_rewards(
+            grp,
+            conciseness_alpha=float(getattr(args, "conciseness_alpha", 0.12)),
+            overlong_penalty=float(getattr(args, "overlong_penalty", 0.25)),
+        )
         keep, advs = filter_dynamic_group(shaped)
         if not keep:
             dropped_groups += 1
@@ -1343,10 +1349,38 @@ def run_rlvr_round(
         "pass_rate": round(pass_rate, 4),
         "loop_rate": round(loop_rate, 4),
         "leak_rate": round(leak_rate, 4),
+        "trunc_rate": round(sum(1 for r in rollouts if r.get("truncated")) / max(1, len(rollouts)), 4),
         "mean_loss": round(sum(losses) / max(1, len(losses)), 5),
         "mean_kl": round(sum(kls) / max(1, len(kls)), 5),
     }
     return global_step, metrics
+
+
+def _select_cca_calibration_prompts(train_pool: list[dict[str, Any]], n_total: int = 48, seed: int = 2026) -> list[str]:
+    """Stratified round-robin prompt sampling across all train_pool domains (zero held-out arena leak)."""
+    by_dom: dict[str, list[str]] = {}
+    for p in train_pool:
+        pr = str(p.get("prompt") or "").strip()
+        if pr:
+            by_dom.setdefault(str(p.get("domain") or "unknown"), []).append(pr)
+    rng = random.Random(seed)
+    doms = sorted(by_dom.keys())
+    for d in doms:
+        rng.shuffle(by_dom[d])
+    out: list[str] = []
+    idx = 0
+    while len(out) < n_total and doms:
+        added = False
+        for d in doms:
+            if idx < len(by_dom[d]):
+                out.append(by_dom[d][idx])
+                added = True
+                if len(out) >= n_total:
+                    break
+        if not added:
+            break
+        idx += 1
+    return out
 
 
 def _capture_layer0_bf16_ref(model):
@@ -1616,6 +1650,16 @@ def _validate_pipeline(cache_dir: str | None = None) -> int:
     on_c, tot_c = _apply_selective_grad_ckpt(cm, 0.5)
     off_idxs = [i for i, l in enumerate(cm.layers) if not l.gradient_checkpointing]
     assert on_c == 4 and tot_c == 8 and off_idxs == [3, 5, 6, 7], (on_c, tot_c, off_idxs)
+    # Verify decontaminated multi-domain CCA calibration sampler covers all domains
+    _cca_pool = [{"domain": f"d{i % 4}", "prompt": f"p{i}"} for i in range(20)]
+    _cca_sel = _select_cca_calibration_prompts(_cca_pool, n_total=8, seed=7)
+    assert len(_cca_sel) == 8 and len({int(s[1:]) % 4 for s in _cca_sel}) == 4, _cca_sel
+    _ov_sh = shape_group_rewards([
+        {"reward": 1.0, "r_verify": 1.0, "loop_hit": False, "script_leak": False, "char_len": 100, "truncated": True},
+        {"reward": 0.0, "r_verify": 0.0, "loop_hit": False, "script_leak": False, "char_len": 500, "truncated": False},
+        {"reward": 0.0, "r_verify": 0.0, "loop_hit": False, "script_leak": False, "char_len": 500, "truncated": True},
+    ])
+    assert _ov_sh[0] == 1.0 and _ov_sh[1] == 0.0 and _ov_sh[2] == -0.25, _ov_sh
 
     # Gate 6: Decontaminated split loads cleanly (if cache exists)
     if cache_dir and (Path(cache_dir) / "data" / "default" / "train-00000-of-00001.parquet").exists():
@@ -1665,6 +1709,8 @@ def main() -> int:
     ap.add_argument("--self-quant-max-items", type=int, default=12)
     ap.add_argument("--feq-qerr-beta", type=float, default=1e-3)
     ap.add_argument("--s7-reg-beta", type=float, default=0.0)
+    ap.add_argument("--conciseness-alpha", type=float, default=0.12)
+    ap.add_argument("--overlong-penalty", type=float, default=0.25)
     ap.add_argument("--profile-cca-hot", default=None)
     ap.add_argument("--profile-cca-taylor", action="store_true")
     ap.add_argument("--seed", type=int, default=2026)
@@ -1750,7 +1796,7 @@ def main() -> int:
 
     (ckpt_root / "v3_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
     if args.profile_cca_hot:
-        p_txts = [p["prompt"] for p in arena[:32]]
+        p_txts = _select_cca_calibration_prompts(train_pool, n_total=48, seed=args.seed)
         if args.profile_cca_taylor:
             from tools.feq_v3_inventions import profile_taylor_cca_experts
             rep = profile_taylor_cca_experts(model, tok, p_txts, Path(args.profile_cca_hot), top_k=64)

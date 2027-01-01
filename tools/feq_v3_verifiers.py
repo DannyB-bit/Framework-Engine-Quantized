@@ -378,8 +378,12 @@ def compute_v3_reward(
     }
 
 
-def shape_group_rewards(group_results: list[dict[str, Any]], conciseness_alpha: float = 0.10) -> list[float]:
-    """Apply accuracy-gated conciseness bonus ONLY to verified-correct clean rollouts."""
+def shape_group_rewards(
+    group_results: list[dict[str, Any]],
+    conciseness_alpha: float = 0.12,
+    overlong_penalty: float = 0.25,
+) -> list[float]:
+    """Accuracy-gated conciseness tie-breaker on verified-correct clean rollouts + DAPO overlong penalty on truncated failures."""
     pos_lens = [
         r["char_len"]
         for r in group_results
@@ -389,10 +393,14 @@ def shape_group_rewards(group_results: list[dict[str, Any]], conciseness_alpha: 
     out: list[float] = []
     for r in group_results:
         val = float(r["reward"])
-        if med_pos > 0.0 and r["r_verify"] >= 0.90 and not r["loop_hit"] and not r["script_leak"]:
-            frac = (med_pos - float(r["char_len"])) / max(1.0, med_pos)
-            bonus = conciseness_alpha * max(-0.5, min(1.0, frac))
-            val += bonus
+        is_clean_ok = (r["r_verify"] >= 0.90 and not r["loop_hit"] and not r["script_leak"])
+        if is_clean_ok:
+            if med_pos > 0.0:
+                frac = (med_pos - float(r["char_len"])) / max(1.0, med_pos)
+                bonus = conciseness_alpha * max(-0.35, min(1.0, frac))
+                val += bonus
+        elif bool(r.get("truncated", False)):
+            val -= float(overlong_penalty)
         out.append(round(val, 6))
     return out
 
@@ -627,15 +635,17 @@ def _self_test(cache_dir: str | None = None) -> int:
          r_cheat["r_verify"] <= 0.35 and r_vp["reward"] == 1.0 and r_vw["reward"] == 0.0 and r_fn["reward"] == 1.0 and r_k["r_verify"] == 0.5,
          f"cheat={r_cheat['r_verify']} stdin={r_vp['reward']}/{r_vw['reward']} fn={r_fn['reward']} k={r_k['r_verify']}")
 
-    # Gate 4: Loop penalty + accuracy-gated conciseness shaping
+    # Gate 4: Loop penalty + accuracy-gated conciseness shaping + DAPO overlong penalty on truncated failures
     grp = [
-        {"reward": 1.0, "r_verify": 1.0, "loop_hit": False, "script_leak": False, "char_len": 100},
-        {"reward": 1.0, "r_verify": 1.0, "loop_hit": False, "script_leak": False, "char_len": 300},
-        {"reward": 0.0, "r_verify": 0.0, "loop_hit": False, "script_leak": False, "char_len": 5},
+        {"reward": 1.0, "r_verify": 1.0, "loop_hit": False, "script_leak": False, "char_len": 100, "truncated": False},
+        {"reward": 1.0, "r_verify": 1.0, "loop_hit": False, "script_leak": False, "char_len": 300, "truncated": True},
+        {"reward": 0.0, "r_verify": 0.0, "loop_hit": False, "script_leak": False, "char_len": 5, "truncated": False},
+        {"reward": 0.0, "r_verify": 0.0, "loop_hit": False, "script_leak": False, "char_len": 5000, "truncated": True},
     ]
     sh = shape_group_rewards(grp)
     r_loop = compute_v3_reward("Hi", "alpha beta gamma delta " * 40, "low_refusal_aligned", allow_cuda=False)
-    _chk("Gate 4 loop_conciseness", sh[0] > sh[1] and sh[2] == 0.0 and r_loop["loop_hit"] and abs(r_loop["reward"] - (1.0 - LAMBDA_LOOP)) < 1e-5,
+    _chk("Gate 4 loop_conciseness",
+         sh[0] > sh[1] and sh[1] > sh[2] and sh[2] == 0.0 and sh[3] == -0.25 and r_loop["loop_hit"] and abs(r_loop["reward"] - (1.0 - LAMBDA_LOOP)) < 1e-5,
          f"shaped={sh} loop={r_loop['reward']}")
 
     # Gate 5: Leak penalty lowers reward strictly
