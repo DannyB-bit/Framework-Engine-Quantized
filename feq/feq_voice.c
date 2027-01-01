@@ -156,7 +156,7 @@ static int _fv_hdr_ok(const feq_voice_hdr_t *h) {
     if (h->n_heads % h->n_kv_heads != 0 || h->n_heads * h->head_dim != h->d_model) return 0;
     if (h->ffn_dim == 0 || h->text_vocab == 0 || h->audio_vocab == 0 || h->spk_dim == 0) return 0;
     if (h->voc_dim == 0 || h->voc_ffn == 0 || h->voc_kernel == 0 || h->max_seq == 0) return 0;
-    if (h->n_fft < 16 || (h->n_fft & (h->n_fft - 1u)) != 0 || h->hop_len == 0 || h->hop_len > h->n_fft) return 0;
+    if (h->n_fft < 16 || h->n_fft > 1024u || (h->n_fft & (h->n_fft - 1u)) != 0 || h->hop_len == 0 || h->hop_len > h->n_fft) return 0;
     if (h->flags & FEQ_VOICE_FLAG_Q4_256) {
         if ((h->d_model % 256u) || (h->ffn_dim % 256u) || (h->voc_dim % 256u) || (h->voc_ffn % 256u)) return 0;
     }
@@ -262,7 +262,7 @@ feq_voice_ctx_t *feq_voice_load(const char *path, int num_threads) {
     c->tmp_g = (float *)calloc(ff, 4u);
     c->tmp_u = (float *)calloc(ff, 4u);
     c->tmp_h = (float *)calloc(dm, 4u);
-    c->tmp_m = (float *)calloc(2u * dm, 4u);
+    c->tmp_m = (float *)calloc(max_in, 4u);
     c->tmp_vx = (float *)calloc(vd, 4u);
     c->tmp_vy = (float *)calloc(vd, 4u);
     c->tmp_vg = (float *)calloc(vf, 4u);
@@ -270,7 +270,7 @@ feq_voice_ctx_t *feq_voice_load(const char *path, int num_threads) {
     c->tmp_re = (float *)calloc(h->n_fft, 4u);
     c->tmp_im = (float *)calloc(h->n_fft, 4u);
     c->tmp_wav = (float *)calloc(h->n_fft, 4u);
-    if (!c->spk_lm || !c->k_cache || !c->v_cache || !c->ola_buf || !c->ola_norm || !c->hann || !c->tmp_wav) {
+    if (!c->spk_lm || !c->k_cache || !c->v_cache || !c->ola_buf || !c->ola_norm || !c->hann || !c->tmp_n || !c->tmp_m || !c->tmp_wav) {
         feq_voice_free(c); return NULL;
     }
     for (uint32_t i = 0; i < h->n_fft; i++) {

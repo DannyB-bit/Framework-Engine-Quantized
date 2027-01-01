@@ -553,9 +553,9 @@ def _self_test() -> int:
 
     torch.manual_seed(2026)
     cfg = FEQVoiceConfig(
-        d_model=256, n_layers=2, n_heads=4, n_kv_heads=2, head_dim=64, ffn_dim=512,
+        d_model=256, n_layers=2, n_heads=4, n_kv_heads=2, head_dim=64, ffn_dim=768,
         text_vocab=256, audio_vocab=256, spk_dim=256, voc_layers=2, voc_dim=256,
-        voc_ffn=512, voc_kernel=7, n_fft=512, hop_len=480, max_seq=256,
+        voc_ffn=768, voc_kernel=7, n_fft=512, hop_len=480, max_seq=256,
     )
     enc = FEQCodecEncoder(cfg)
     voc = FEQVocosCausal(cfg)
