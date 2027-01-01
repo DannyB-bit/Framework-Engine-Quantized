@@ -16,6 +16,7 @@ import math
 import os
 import random
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -1045,6 +1046,69 @@ def _pack_len_batches(items: list[dict[str, Any]], max_toks: int, max_items: int
     return batches
 
 
+def _save_mid_rollout_cache(
+    path: Path, round_idx: int, active_items: list[dict[str, Any]],
+    summary: dict[str, Any], prompt_stats: dict[str, dict[str, Any]] | None,
+) -> None:
+    import torch  # type: ignore[import-not-found]
+    slim = [
+        {
+            "prompt_ids": list(it["prompt_ids"]),
+            "comp_ids": list(it["comp_ids"]),
+            "advantage": float(it["advantage"]),
+            "is_ssopd_teacher": bool(it["is_ssopd_teacher"]),
+            "n_tok": int(it["n_tok"]),
+            "lp_old": it["lp_old"].detach().cpu(),
+            "lp_ref": it["lp_ref"].detach().cpu(),
+        }
+        for it in active_items
+    ]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    torch.save({"round": int(round_idx), "active_items": slim, "summary": summary, "prompt_stats": prompt_stats}, tmp)
+    os.replace(tmp, path)
+
+
+def _load_mid_rollout_cache(
+    path: Path, round_idx: int, dev,
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]] | None] | None:
+    import torch  # type: ignore[import-not-found]
+    if not path.is_file():
+        return None
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    if int(payload.get("round", -1)) != int(round_idx) or not payload.get("active_items"):
+        return None
+    items = []
+    for it in payload["active_items"]:
+        d = dict(it)
+        d["lp_old"] = d["lp_old"].to(dev)
+        d["lp_ref"] = d["lp_ref"].to(dev)
+        items.append(d)
+    return items, dict(payload.get("summary") or {}), payload.get("prompt_stats")
+
+
+def _save_mid_epoch_ckpt(
+    mid_dir: Path, round_idx: int, completed_ep: int, global_step: int,
+    model, opt, scheduler, prompt_stats, losses: list[float], kls: list[float],
+) -> None:
+    import torch  # type: ignore[import-not-found]
+    mid_dir.mkdir(parents=True, exist_ok=True)
+    model.save_pretrained(str(mid_dir))
+    torch.save(opt.state_dict(), mid_dir / "optimizer.pt")
+    if scheduler is not None:
+        torch.save(scheduler.state_dict(), mid_dir / "scheduler.pt")
+    if prompt_stats is not None:
+        (mid_dir / "prompt_stats.json").write_text(json.dumps(prompt_stats), encoding="utf-8")
+    (mid_dir / "trainer_state.json").write_text(
+        json.dumps({"round": int(round_idx), "global_step": int(global_step), "mid_ep": int(completed_ep)}, indent=2),
+        encoding="utf-8",
+    )
+    (mid_dir / "mid_state.json").write_text(
+        json.dumps({"round": int(round_idx), "completed_ep": int(completed_ep), "global_step": int(global_step), "losses": losses, "kls": kls}, indent=2),
+        encoding="utf-8",
+    )
+
+
 def run_rlvr_round(
     model,
     tok,
@@ -1063,188 +1127,225 @@ def run_rlvr_round(
 
     use_qat = round_idx >= args.qat_start_round
     qat_ctrl.set_enabled(use_qat)
-    rollouts, gen_stats = generate_batched_rollouts(
-        model, tok, round_prompts, group_size=args.group_size,
-        max_new=args.max_new_tokens, batch_size=args.rollout_batch_size,
-        temp=args.temperature, top_p=args.top_p,
-        round_idx=round_idx, seed=args.seed,
-    )
-    torch.cuda.empty_cache()
-
-    # Score with real un-gamable execution verifiers (8x CPU parallel; kernel serial)
-    by_pid: dict[str, list[dict[str, Any]]] = {}
-    harvested = 0
-    evs = _score_rollouts_parallel(
-        [(r["prompt"], r["completion"], r["domain"], r["gold_ref"], r.get("test_cases")) for r in rollouts],
-        allow_cuda=not args.no_cuda_verifiers,
-    )
-    for r, ev in zip(rollouts, evs):
-        r.update(ev)
-        by_pid.setdefault(str(r["id"]), []).append(r)
-        if traces_jsonl is not None and r["r_verify"] >= 0.90 and not r["loop_hit"] and not r["script_leak"]:
-            traces_jsonl.parent.mkdir(parents=True, exist_ok=True)
-            with traces_jsonl.open("a", encoding="utf-8") as tf:
-                tf.write(json.dumps({
-                    "round": round_idx, "id": r["id"], "domain": r["domain"],
-                    "prompt": r["prompt"], "completion": r["completion"],
-                    "r_verify": r["r_verify"], "r_speedup": r["r_speedup"],
-                }, ensure_ascii=False) + "\n")
-            harvested += 1
-
-    # Universal Multi-Pass RSI Recursive Self-Optimization loop (all domains!)
-    repaired_cnt = 0
-    rsi_passes = max(0, int(getattr(args, "rsi_passes", 2)))
-    if rsi_passes > 0 or getattr(args, "compiler_repair", False):
-        n_passes = max(1, rsi_passes)
-        frontier_fail = [r for r in rollouts if r["r_verify"] < 0.90][: max(6, min(args.rollout_batch_size, 64))]
-        for rpass in range(1, n_passes + 1):
-            if not frontier_fail:
-                break
-            rep_prompts = [
-                {
-                    **rj,
-                    "prompt": (
-                        f"{rj['prompt']}\n\nPrevious attempt excerpt:\n```\n{str(rj.get('completion', ''))[:600]}\n```\n"
-                        f"RSI Recursive Self-Optimization Pass {rpass}: Verification failed ({_build_rsi_diagnostic(rj)}). "
-                        "Identify the exact gap between what you assumed and what is true, restructure your internal "
-                        "reasoning from first principles, and output ONLY the improved provable solution."
-                    ),
-                }
-                for rj in frontier_fail
-            ]
-            rep_out, _ = generate_batched_rollouts(
-                model, tok, rep_prompts, group_size=1, max_new=args.max_new_tokens,
-                batch_size=min(len(rep_prompts), args.rollout_batch_size), temp=0.45,
-                round_idx=round_idx, seed=args.seed + rpass * 1009,
-            )
-            next_fail = []
-            ev2_list = _score_rollouts_parallel(
-                [(orig_r["prompt"], rr["completion"], orig_r["domain"], orig_r["gold_ref"], orig_r.get("test_cases")) for orig_r, rr in zip(frontier_fail, rep_out)],
-                allow_cuda=not args.no_cuda_verifiers,
-            )
-            for orig_r, rr, ev2 in zip(frontier_fail, rep_out, ev2_list):
-                if ev2["r_verify"] > orig_r["r_verify"]:
-                    rr.update(ev2)
-                    if ev2["r_verify"] >= 0.90:
-                        rr["reward"] = round(float(rr["reward"]) + 0.15, 6)
-                    rr["prompt"] = orig_r["prompt"]
-                    rr["prompt_ids"] = orig_r["prompt_ids"]
-                    rr["group_idx"] = orig_r["group_idx"]
-                    by_pid.setdefault(str(orig_r["id"]), []).append(rr)
-                    repaired_cnt += 1
-                    if traces_jsonl is not None and rr["r_verify"] >= 0.90 and not rr["loop_hit"] and not rr["script_leak"]:
-                        with traces_jsonl.open("a", encoding="utf-8") as tf:
-                            tf.write(json.dumps({
-                                "round": round_idx, "rsi_pass": rpass, "id": rr["id"], "domain": rr["domain"],
-                                "prompt": rr["prompt"], "completion": rr["completion"],
-                                "r_verify": rr["r_verify"], "r_speedup": rr["r_speedup"],
-                            }, ensure_ascii=False) + "\n")
-                else:
-                    next_fail.append(orig_r)
-            frontier_fail = next_fail
-
-    # RSI Pass 3 — FEQ Knowledge Self-Quantization Loop (compress verified answers + Q4_256 capsule KB)
-    sq_capsules = 0
-    sq_ratios: list[float] = []
-    if getattr(args, "feq_self_quant_rsi", False):
-        from tools.feq_v3_self_quant_rsi import (
-            FEQSelfQuantKB, build_feq_self_quant_prompt, parse_feq_capsule, score_feq_self_quant_compression,
-        )
-        sq_cands = [r for r in rollouts if r["r_verify"] >= 0.90 and not r["loop_hit"] and not r["script_leak"] and r["char_len"] >= 320]
-        sq_cands = sq_cands[: max(1, int(getattr(args, "self_quant_max_items", 12)))]
-        if sq_cands:
-            sq_prompts = [{**rc, "prompt": build_feq_self_quant_prompt(rc)} for rc in sq_cands]
-            sq_out, _ = generate_batched_rollouts(
-                model, tok, sq_prompts, group_size=1, max_new=min(args.max_new_tokens, 2048),
-                batch_size=min(len(sq_prompts), args.rollout_batch_size), temp=0.35,
-                round_idx=round_idx, seed=args.seed + 3001,
-            )
-            sq_db = Path(args.checkpoint_dir) / "feq_self_quantized_kb.sqlite"
-            with FEQSelfQuantKB(sq_db) as skb:
-                for orig_r, sr in zip(sq_cands, sq_out):
-                    ev3 = compute_v3_reward(orig_r["prompt"], sr["completion"], orig_r["domain"], orig_r["gold_ref"], allow_cuda=not args.no_cuda_verifiers, test_cases=orig_r.get("test_cases"))
-                    ok_sq, cr, bn = score_feq_self_quant_compression(orig_r, sr["completion"], ev3)
-                    if not ok_sq:
-                        continue
-                    sr.update(ev3)
-                    sr["reward"] = round(float(sr["reward"]) + bn, 6)
-                    sr["prompt"] = orig_r["prompt"]
-                    sr["prompt_ids"] = orig_r["prompt_ids"]
-                    sr["group_idx"] = orig_r["group_idx"]
-                    by_pid.setdefault(str(orig_r["id"]), []).append(sr)
-                    cap = parse_feq_capsule(sr["completion"])
-                    uid = f"r{round_idx:02d}_{orig_r['id']}_{sq_capsules}"
-                    skb.upsert_capsule(uid, round_idx, orig_r["domain"], cap["l0"], cap["l1"], cap["l2"], cr)
-                    sq_capsules += 1
-                    sq_ratios.append(cr)
-                    if traces_jsonl is not None:
-                        with traces_jsonl.open("a", encoding="utf-8") as tf:
-                            tf.write(json.dumps({"round": round_idx, "rsi_pass": 3, "self_quant_ratio": cr, "id": sr["id"], "domain": sr["domain"], "prompt": sr["prompt"], "completion": sr["completion"], "r_verify": sr["r_verify"], "r_speedup": sr["r_speedup"]}, ensure_ascii=False) + "\n")
-            print(f"[RSI-PASS3-FEQ-SQ r{round_idx}] capsules={sq_capsules}/{len(sq_cands)} avg_comp={round(sum(sq_ratios)/max(1,len(sq_ratios)),4)}", flush=True)
-
-    if prompt_stats is not None:
-        update_prompt_stats(prompt_stats, by_pid, round_idx)
-
-    # Apply DAPO dynamic sampling + conciseness shaping + SSOPD teacher tag
-    active_items: list[dict[str, Any]] = []
-    dropped_groups = 0
-    for pid, grp in by_pid.items():
-        shaped = shape_group_rewards(
-            grp,
-            conciseness_alpha=float(getattr(args, "conciseness_alpha", 0.12)),
-            overlong_penalty=float(getattr(args, "overlong_penalty", 0.25)),
-        )
-        keep, advs = filter_dynamic_group(shaped)
-        if not keep:
-            dropped_groups += 1
-            continue
-        t_idx = pick_ssopd_teacher(grp)
-        for i, item in enumerate(grp):
-            item["shaped_reward"] = shaped[i]
-            item["advantage"] = advs[i]
-            item["is_ssopd_teacher"] = (t_idx is not None and i == t_idx)
-            active_items.append(item)
-
-    # Cache π_old (current policy) & π_ref (disabled LoRA = V2 anchor) log-probs once (batched + OOM auto-halve)
-    model.eval()
     dev = model.get_input_embeddings().weight.device
     pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0))
     ref_toks, pol_toks, lm_chunk = _resolve_vram_batch_cfg(dev, args)
-    print(f"[V3-BATCH-CFG r{round_idx}] ref_toks={ref_toks} pol_toks={pol_toks} lm_chunk={lm_chunk}", flush=True)
-    t_ref0 = time.time()
-    n_act = len(active_items)
-    done_ref = 0
-    next_log = 24
+    use_mid = bool(getattr(args, "checkpoint_dir", None)) and not bool(getattr(args, "no_mid_round_ckpt", False))
+    roll_cache_p = Path(args.checkpoint_dir) / f"round_{round_idx:02d}_rollout_cache.pt" if use_mid else None
+    mid_dir = Path(args.checkpoint_dir) / f"round_{round_idx:02d}_mid" if use_mid else None
+    _cached = _load_mid_rollout_cache(roll_cache_p, round_idx, dev) if (use_mid and roll_cache_p is not None) else None
+    start_ep, losses, kls = 0, [], []
+    if _cached is not None:
+        active_items, summary, _c_ps = _cached
+        if prompt_stats is not None and isinstance(_c_ps, dict):
+            prompt_stats.clear()
+            prompt_stats.update(_c_ps)
+        if mid_dir is not None and (mid_dir / "mid_state.json").is_file():
+            ms = json.loads((mid_dir / "mid_state.json").read_text(encoding="utf-8"))
+            if int(ms.get("round", -1)) == int(round_idx):
+                start_ep = max(0, min(int(ms.get("completed_ep", 0)), args.policy_epochs))
+                losses = list(ms.get("losses", []))
+                kls = list(ms.get("kls", []))
+        print(f"[V3-MID-RESUME r{round_idx}] skipped rollouts+ref | active={len(active_items)} start_ep={start_ep}/{args.policy_epochs} step={global_step}", flush=True)
+    else:
+        rollouts, gen_stats = generate_batched_rollouts(
+            model, tok, round_prompts, group_size=args.group_size,
+            max_new=args.max_new_tokens, batch_size=args.rollout_batch_size,
+            temp=args.temperature, top_p=args.top_p,
+            round_idx=round_idx, seed=args.seed,
+        )
+        torch.cuda.empty_cache()
 
-    def _run_ref_batch(chunk_items: list[dict[str, Any]]) -> None:
-        seqs = [it["prompt_ids"] + it["comp_ids"] for it in chunk_items]
-        p_lens = [len(it["prompt_ids"]) for it in chunk_items]
-        try:
-            lps_old, nts_old = _seq_logprob_chunked_batch(model, seqs, p_lens, pad_id, chunk=lm_chunk)
-            with model.disable_adapter():
-                lps_ref, _ = _seq_logprob_chunked_batch(model, seqs, p_lens, pad_id, chunk=lm_chunk)
-        except torch.cuda.OutOfMemoryError:
-            if len(chunk_items) <= 1:
-                raise
-            torch.cuda.empty_cache()
-            mid = len(chunk_items) // 2
-            print(f"[REF-CACHE r{round_idx}] OOM on B={len(chunk_items)}; halving -> {mid}+{len(chunk_items) - mid}", flush=True)
-            _run_ref_batch(chunk_items[:mid])
-            _run_ref_batch(chunk_items[mid:])
-            return
-        for it, lp_o, nt_o, lp_r in zip(chunk_items, lps_old, nts_old, lps_ref):
-            it["lp_old"] = lp_o.detach()
-            it["n_tok"] = max(1, nt_o)
-            it["lp_ref"] = lp_r.detach()
+        # Score with real un-gamable execution verifiers (8x CPU parallel; kernel serial)
+        by_pid: dict[str, list[dict[str, Any]]] = {}
+        harvested = 0
+        evs = _score_rollouts_parallel(
+            [(r["prompt"], r["completion"], r["domain"], r["gold_ref"], r.get("test_cases")) for r in rollouts],
+            allow_cuda=not args.no_cuda_verifiers,
+        )
+        for r, ev in zip(rollouts, evs):
+            r.update(ev)
+            by_pid.setdefault(str(r["id"]), []).append(r)
+            if traces_jsonl is not None and r["r_verify"] >= 0.90 and not r["loop_hit"] and not r["script_leak"]:
+                traces_jsonl.parent.mkdir(parents=True, exist_ok=True)
+                with traces_jsonl.open("a", encoding="utf-8") as tf:
+                    tf.write(json.dumps({
+                        "round": round_idx, "id": r["id"], "domain": r["domain"],
+                        "prompt": r["prompt"], "completion": r["completion"],
+                        "r_verify": r["r_verify"], "r_speedup": r["r_speedup"],
+                    }, ensure_ascii=False) + "\n")
+                harvested += 1
 
-    with torch.no_grad():
-        ref_max_items = 24 if ref_toks >= 49152 else 8
-        for chunk_items in _pack_len_batches(active_items, ref_toks, max_items=ref_max_items):
-            _run_ref_batch(chunk_items)
-            done_ref += len(chunk_items)
-            if done_ref >= next_log or done_ref == n_act:
-                print(f"[REF-CACHE r{round_idx} {done_ref}/{n_act} dt={time.time() - t_ref0:.1f}s]", flush=True)
-                next_log = done_ref + 24
+        # Universal Multi-Pass RSI Recursive Self-Optimization loop (all domains!)
+        repaired_cnt = 0
+        rsi_passes = max(0, int(getattr(args, "rsi_passes", 2)))
+        if rsi_passes > 0 or getattr(args, "compiler_repair", False):
+            n_passes = max(1, rsi_passes)
+            frontier_fail = [r for r in rollouts if r["r_verify"] < 0.90][: max(6, min(args.rollout_batch_size, 64))]
+            for rpass in range(1, n_passes + 1):
+                if not frontier_fail:
+                    break
+                rep_prompts = [
+                    {
+                        **rj,
+                        "prompt": (
+                            f"{rj['prompt']}\n\nPrevious attempt excerpt:\n```\n{str(rj.get('completion', ''))[:600]}\n```\n"
+                            f"RSI Recursive Self-Optimization Pass {rpass}: Verification failed ({_build_rsi_diagnostic(rj)}). "
+                            "Identify the exact gap between what you assumed and what is true, restructure your internal "
+                            "reasoning from first principles, and output ONLY the improved provable solution."
+                        ),
+                    }
+                    for rj in frontier_fail
+                ]
+                rep_out, _ = generate_batched_rollouts(
+                    model, tok, rep_prompts, group_size=1, max_new=args.max_new_tokens,
+                    batch_size=min(len(rep_prompts), args.rollout_batch_size), temp=0.45,
+                    round_idx=round_idx, seed=args.seed + rpass * 1009,
+                )
+                next_fail = []
+                ev2_list = _score_rollouts_parallel(
+                    [(orig_r["prompt"], rr["completion"], orig_r["domain"], orig_r["gold_ref"], orig_r.get("test_cases")) for orig_r, rr in zip(frontier_fail, rep_out)],
+                    allow_cuda=not args.no_cuda_verifiers,
+                )
+                for orig_r, rr, ev2 in zip(frontier_fail, rep_out, ev2_list):
+                    if ev2["r_verify"] > orig_r["r_verify"]:
+                        rr.update(ev2)
+                        if ev2["r_verify"] >= 0.90:
+                            rr["reward"] = round(float(rr["reward"]) + 0.15, 6)
+                        rr["prompt"] = orig_r["prompt"]
+                        rr["prompt_ids"] = orig_r["prompt_ids"]
+                        rr["group_idx"] = orig_r["group_idx"]
+                        by_pid.setdefault(str(orig_r["id"]), []).append(rr)
+                        repaired_cnt += 1
+                        if traces_jsonl is not None and rr["r_verify"] >= 0.90 and not rr["loop_hit"] and not rr["script_leak"]:
+                            with traces_jsonl.open("a", encoding="utf-8") as tf:
+                                tf.write(json.dumps({
+                                    "round": round_idx, "rsi_pass": rpass, "id": rr["id"], "domain": rr["domain"],
+                                    "prompt": rr["prompt"], "completion": rr["completion"],
+                                    "r_verify": rr["r_verify"], "r_speedup": rr["r_speedup"],
+                                }, ensure_ascii=False) + "\n")
+                    else:
+                        next_fail.append(orig_r)
+                frontier_fail = next_fail
+
+        # RSI Pass 3 — FEQ Knowledge Self-Quantization Loop (compress verified answers + Q4_256 capsule KB)
+        sq_capsules = 0
+        sq_ratios: list[float] = []
+        if getattr(args, "feq_self_quant_rsi", False):
+            from tools.feq_v3_self_quant_rsi import (
+                FEQSelfQuantKB, build_feq_self_quant_prompt, parse_feq_capsule, score_feq_self_quant_compression,
+            )
+            sq_cands = [r for r in rollouts if r["r_verify"] >= 0.90 and not r["loop_hit"] and not r["script_leak"] and r["char_len"] >= 320]
+            sq_cands = sq_cands[: max(1, int(getattr(args, "self_quant_max_items", 12)))]
+            if sq_cands:
+                sq_prompts = [{**rc, "prompt": build_feq_self_quant_prompt(rc)} for rc in sq_cands]
+                sq_out, _ = generate_batched_rollouts(
+                    model, tok, sq_prompts, group_size=1, max_new=min(args.max_new_tokens, 2048),
+                    batch_size=min(len(sq_prompts), args.rollout_batch_size), temp=0.35,
+                    round_idx=round_idx, seed=args.seed + 3001,
+                )
+                sq_db = Path(args.checkpoint_dir) / "feq_self_quantized_kb.sqlite"
+                with FEQSelfQuantKB(sq_db) as skb:
+                    for orig_r, sr in zip(sq_cands, sq_out):
+                        ev3 = compute_v3_reward(orig_r["prompt"], sr["completion"], orig_r["domain"], orig_r["gold_ref"], allow_cuda=not args.no_cuda_verifiers, test_cases=orig_r.get("test_cases"))
+                        ok_sq, cr, bn = score_feq_self_quant_compression(orig_r, sr["completion"], ev3)
+                        if not ok_sq:
+                            continue
+                        sr.update(ev3)
+                        sr["reward"] = round(float(sr["reward"]) + bn, 6)
+                        sr["prompt"] = orig_r["prompt"]
+                        sr["prompt_ids"] = orig_r["prompt_ids"]
+                        sr["group_idx"] = orig_r["group_idx"]
+                        by_pid.setdefault(str(orig_r["id"]), []).append(sr)
+                        cap = parse_feq_capsule(sr["completion"])
+                        uid = f"r{round_idx:02d}_{orig_r['id']}_{sq_capsules}"
+                        skb.upsert_capsule(uid, round_idx, orig_r["domain"], cap["l0"], cap["l1"], cap["l2"], cr)
+                        sq_capsules += 1
+                        sq_ratios.append(cr)
+                        if traces_jsonl is not None:
+                            with traces_jsonl.open("a", encoding="utf-8") as tf:
+                                tf.write(json.dumps({"round": round_idx, "rsi_pass": 3, "self_quant_ratio": cr, "id": sr["id"], "domain": sr["domain"], "prompt": sr["prompt"], "completion": sr["completion"], "r_verify": sr["r_verify"], "r_speedup": sr["r_speedup"]}, ensure_ascii=False) + "\n")
+                print(f"[RSI-PASS3-FEQ-SQ r{round_idx}] capsules={sq_capsules}/{len(sq_cands)} avg_comp={round(sum(sq_ratios)/max(1,len(sq_ratios)),4)}", flush=True)
+
+        if prompt_stats is not None:
+            update_prompt_stats(prompt_stats, by_pid, round_idx)
+
+        # Apply DAPO dynamic sampling + conciseness shaping + SSOPD teacher tag
+        active_items: list[dict[str, Any]] = []
+        dropped_groups = 0
+        for pid, grp in by_pid.items():
+            shaped = shape_group_rewards(
+                grp,
+                conciseness_alpha=float(getattr(args, "conciseness_alpha", 0.12)),
+                overlong_penalty=float(getattr(args, "overlong_penalty", 0.25)),
+            )
+            keep, advs = filter_dynamic_group(shaped)
+            if not keep:
+                dropped_groups += 1
+                continue
+            t_idx = pick_ssopd_teacher(grp)
+            for i, item in enumerate(grp):
+                item["shaped_reward"] = shaped[i]
+                item["advantage"] = advs[i]
+                item["is_ssopd_teacher"] = (t_idx is not None and i == t_idx)
+                active_items.append(item)
+
+        # Cache π_old (current policy) & π_ref (disabled LoRA = V2 anchor) log-probs once (batched + OOM auto-halve)
+        model.eval()
+        dev = model.get_input_embeddings().weight.device
+        pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0))
+        ref_toks, pol_toks, lm_chunk = _resolve_vram_batch_cfg(dev, args)
+        print(f"[V3-BATCH-CFG r{round_idx}] ref_toks={ref_toks} pol_toks={pol_toks} lm_chunk={lm_chunk}", flush=True)
+        t_ref0 = time.time()
+        n_act = len(active_items)
+        done_ref = 0
+        next_log = 24
+
+        def _run_ref_batch(chunk_items: list[dict[str, Any]]) -> None:
+            seqs = [it["prompt_ids"] + it["comp_ids"] for it in chunk_items]
+            p_lens = [len(it["prompt_ids"]) for it in chunk_items]
+            try:
+                lps_old, nts_old = _seq_logprob_chunked_batch(model, seqs, p_lens, pad_id, chunk=lm_chunk)
+                with model.disable_adapter():
+                    lps_ref, _ = _seq_logprob_chunked_batch(model, seqs, p_lens, pad_id, chunk=lm_chunk)
+            except torch.cuda.OutOfMemoryError:
+                if len(chunk_items) <= 1:
+                    raise
+                torch.cuda.empty_cache()
+                mid = len(chunk_items) // 2
+                print(f"[REF-CACHE r{round_idx}] OOM on B={len(chunk_items)}; halving -> {mid}+{len(chunk_items) - mid}", flush=True)
+                _run_ref_batch(chunk_items[:mid])
+                _run_ref_batch(chunk_items[mid:])
+                return
+            for it, lp_o, nt_o, lp_r in zip(chunk_items, lps_old, nts_old, lps_ref):
+                it["lp_old"] = lp_o.detach()
+                it["n_tok"] = max(1, nt_o)
+                it["lp_ref"] = lp_r.detach()
+
+        with torch.no_grad():
+            ref_max_items = 24 if ref_toks >= 49152 else 8
+            for chunk_items in _pack_len_batches(active_items, ref_toks, max_items=ref_max_items):
+                _run_ref_batch(chunk_items)
+                done_ref += len(chunk_items)
+                if done_ref >= next_log or done_ref == n_act:
+                    print(f"[REF-CACHE r{round_idx} {done_ref}/{n_act} dt={time.time() - t_ref0:.1f}s]", flush=True)
+                    next_log = done_ref + 24
+        summary = {
+            "mean_r": round(sum(r["reward"] for r in rollouts) / max(1, len(rollouts)), 4),
+            "pass_rate": round(sum(1 for r in rollouts if r["r_verify"] >= 0.90) / max(1, len(rollouts)), 4),
+            "loop_rate": round(sum(1 for r in rollouts if r["loop_hit"]) / max(1, len(rollouts)), 4),
+            "leak_rate": round(sum(1 for r in rollouts if r["script_leak"]) / max(1, len(rollouts)), 4),
+            "trunc_rate": round(sum(1 for r in rollouts if r.get("truncated")) / max(1, len(rollouts)), 4),
+            "harvested": harvested,
+            "repaired_cnt": repaired_cnt,
+            "sq_capsules": sq_capsules,
+            "sq_ratios": list(sq_ratios),
+            "gen_stats": gen_stats,
+            "dropped_groups": dropped_groups,
+        }
+        if use_mid and roll_cache_p is not None and active_items:
+            _save_mid_rollout_cache(roll_cache_p, round_idx, active_items, summary, prompt_stats)
+            print(f"[V3-MID-SAVE r{round_idx}] saved rollout+ref cache ({len(active_items)} items) -> {roll_cache_p}", flush=True)
 
     # Policy gradient + SSOPD + k3-KL optimization epochs (selective grad-ckpt + length-bucketed microbatches + OOM escalate)
     ckpt_arg = float(getattr(args, "grad_ckpt_ratio", -1.0))
@@ -1252,12 +1353,11 @@ def run_rlvr_round(
     n_on, n_tot = _apply_selective_grad_ckpt(model, cur_ckpt_ratio)
     print(f"[V3-GRAD-CKPT r{round_idx}] checkpointed={n_on}/{n_tot} layers (ratio={cur_ckpt_ratio})", flush=True)
     model.train()
-    losses, kls = [], []
     accum = max(1, args.grad_accum)
     t_pol0 = time.time()
     n_b = (len(active_items) + accum - 1) // accum
     cur_pol_toks = pol_toks
-    for ep in range(args.policy_epochs):
+    for ep in range(start_ep, args.policy_epochs):
         sorted_items = sorted(active_items, key=lambda x: len(x["prompt_ids"]) + len(x["comp_ids"]))
         opt_batches = [sorted_items[off : off + accum] for off in range(0, len(sorted_items), accum) if sorted_items[off : off + accum]]
         random.shuffle(opt_batches)
@@ -1326,30 +1426,30 @@ def run_rlvr_round(
             kls.append(b_kl)
             if bi % 8 == 0 or bi == n_b:
                 print(f"[POLICY r{round_idx} ep={ep + 1}/{args.policy_epochs} step={global_step} batch={bi}/{n_b} loss={b_loss:.4f} kl={b_kl:.5f} dt={time.time() - t_pol0:.1f}s]", flush=True)
+        if use_mid and mid_dir is not None and (ep + 1) < args.policy_epochs:
+            _save_mid_epoch_ckpt(mid_dir, round_idx, ep + 1, global_step, model, opt, scheduler, prompt_stats, losses, kls)
+            print(f"[V3-MID-SAVE r{round_idx}] saved mid-round checkpoint after ep={ep + 1}/{args.policy_epochs} step={global_step}", flush=True)
 
-    mean_r = sum(r["reward"] for r in rollouts) / max(1, len(rollouts))
-    pass_rate = sum(1 for r in rollouts if r["r_verify"] >= 0.90) / max(1, len(rollouts))
-    loop_rate = sum(1 for r in rollouts if r["loop_hit"]) / max(1, len(rollouts))
-    leak_rate = sum(1 for r in rollouts if r["script_leak"]) / max(1, len(rollouts))
     cur_lr = float(opt.param_groups[0]["lr"])
+    sq_ratios_s = list(summary.get("sq_ratios", []))
     metrics = {
         "round": round_idx,
         "global_step": global_step,
         "lr": round(cur_lr, 8),
-        "harvested_traces": harvested,
-        "repaired_rollouts": repaired_cnt,
-        "self_quant_capsules": sq_capsules,
-        "self_quant_avg_ratio": round(sum(sq_ratios) / max(1, len(sq_ratios)), 4) if sq_ratios else 0.0,
+        "harvested_traces": int(summary.get("harvested", 0)),
+        "repaired_rollouts": int(summary.get("repaired_cnt", 0)),
+        "self_quant_capsules": int(summary.get("sq_capsules", 0)),
+        "self_quant_avg_ratio": round(sum(sq_ratios_s) / max(1, len(sq_ratios_s)), 4) if sq_ratios_s else 0.0,
         "qat_ste_enabled": use_qat,
         "domains": list(curriculum_domains_for_round(round_idx)),
-        "gen": gen_stats,
+        "gen": summary.get("gen_stats", {}),
         "active_rollouts": len(active_items),
-        "dropped_groups": dropped_groups,
-        "mean_reward": round(mean_r, 4),
-        "pass_rate": round(pass_rate, 4),
-        "loop_rate": round(loop_rate, 4),
-        "leak_rate": round(leak_rate, 4),
-        "trunc_rate": round(sum(1 for r in rollouts if r.get("truncated")) / max(1, len(rollouts)), 4),
+        "dropped_groups": int(summary.get("dropped_groups", 0)),
+        "mean_reward": summary.get("mean_r", 0.0),
+        "pass_rate": summary.get("pass_rate", 0.0),
+        "loop_rate": summary.get("loop_rate", 0.0),
+        "leak_rate": summary.get("leak_rate", 0.0),
+        "trunc_rate": summary.get("trunc_rate", 0.0),
         "mean_loss": round(sum(losses) / max(1, len(losses)), 5),
         "mean_kl": round(sum(kls) / max(1, len(kls)), 5),
     }
@@ -1660,6 +1760,17 @@ def _validate_pipeline(cache_dir: str | None = None) -> int:
         {"reward": 0.0, "r_verify": 0.0, "loop_hit": False, "script_leak": False, "char_len": 500, "truncated": True},
     ])
     assert _ov_sh[0] == 1.0 and _ov_sh[1] == 0.0 and _ov_sh[2] == -0.25, _ov_sh
+    # Verify atomic mid-round rollout+ref cache save/load round-trip
+    import tempfile
+    with tempfile.TemporaryDirectory() as _td:
+        _cp = Path(_td) / "round_05_rollout_cache.pt"
+        _it = [{"prompt_ids": [1, 2], "comp_ids": [3, 4, 5], "advantage": 0.75, "is_ssopd_teacher": True, "n_tok": 3, "lp_old": torch.tensor(-1.25), "lp_ref": torch.tensor(-1.5)}]
+        _sm = {"mean_r": 0.8, "pass_rate": 0.75, "dropped_groups": 1}
+        _save_mid_rollout_cache(_cp, 5, _it, _sm, {"p1": {"tries": 2}})
+        _ld = _load_mid_rollout_cache(_cp, 5, torch.device("cpu"))
+        assert _ld is not None and len(_ld[0]) == 1 and _ld[1]["pass_rate"] == 0.75 and _ld[2] == {"p1": {"tries": 2}}
+        assert abs(float(_ld[0][0]["lp_old"].item()) + 1.25) < 1e-6 and abs(float(_ld[0][0]["lp_ref"].item()) + 1.5) < 1e-6
+        assert _load_mid_rollout_cache(_cp, 6, torch.device("cpu")) is None
 
     # Gate 6: Decontaminated split loads cleanly (if cache exists)
     if cache_dir and (Path(cache_dir) / "data" / "default" / "train-00000-of-00001.parquet").exists():
@@ -1724,6 +1835,7 @@ def main() -> int:
     ap.add_argument("--max-url-prompts", type=int, default=6000)
     ap.add_argument("--canon-kb-db", default=None)
     ap.add_argument("--max-canon-prompts", type=int, default=99000)
+    ap.add_argument("--no-mid-round-ckpt", action="store_true")
     ap.add_argument("--phase1b-probe", action="store_true")
     ap.add_argument("--validate-pipeline", action="store_true")
     args = ap.parse_args()
@@ -1745,6 +1857,13 @@ def main() -> int:
     ckpt_root = Path(args.checkpoint_dir)
     ckpt_root.mkdir(parents=True, exist_ok=True)
     (ckpt_root / "heldout_arena_128.json").write_text(json.dumps(arena, indent=2), encoding="utf-8")
+
+    if not args.no_mid_round_ckpt:
+        _mid0 = ckpt_root / f"round_{args.round_start:02d}_mid"
+        _rc0 = ckpt_root / f"round_{args.round_start:02d}_rollout_cache.pt"
+        if (_mid0 / "adapter_model.safetensors").is_file() and (_mid0 / "mid_state.json").is_file() and _rc0.is_file():
+            args.resume_from = str(_mid0)
+            print(f"[V3-MID-RESUME] detected mid-round adapter -> {_mid0}", flush=True)
 
     tok, model, load_info = _load_v3_model(args)
     qat_ctrl = FEQQATSTEController(model, enabled=False)
@@ -1792,6 +1911,12 @@ def main() -> int:
         (r_dir / "prompt_stats.json").write_text(json.dumps(prompt_stats), encoding="utf-8")
         (r_dir / "trainer_state.json").write_text(json.dumps({"round": r_idx, "global_step": global_step, "load_info": load_info}, indent=2), encoding="utf-8")
         (r_dir / f"round_{r_idx:02d}_metrics.json").write_text(json.dumps(m, indent=2), encoding="utf-8")
+        _rc_done = ckpt_root / f"round_{r_idx:02d}_rollout_cache.pt"
+        if _rc_done.exists():
+            _rc_done.unlink()
+        _mid_done = ckpt_root / f"round_{r_idx:02d}_mid"
+        if _mid_done.exists():
+            shutil.rmtree(_mid_done, ignore_errors=True)
         print(f"[ROUND {r_idx:02d}] {json.dumps(m)}", flush=True)
 
     (ckpt_root / "v3_history.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
