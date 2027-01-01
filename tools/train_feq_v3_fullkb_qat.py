@@ -264,10 +264,12 @@ def train_fullkb_qat(args: argparse.Namespace) -> dict[str, Any]:
     from tools.feq_v3_inventions import compute_s7_block_reg_loss
     from tools.feq_v3_qat_moe import FEQQATSTEController
     from tools.feq_v3_self_quant_rsi import backward_feq_fwht_quant_loss
-    from tools.train_feq_v3_rlvr import _load_v3_model, _seq_logprob_chunked, make_cosine_warmup_scheduler
+    from tools.train_feq_v3_rlvr import _load_v3_model, _seq_logprob_chunked_batch, make_cosine_warmup_scheduler
 
     if not torch.cuda.is_available():
         raise SystemExit("CUDA GPU required for Full-KB QAT absorption (Rule 13).")
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
     if not args.resume_from or not (Path(args.resume_from) / "adapter_config.json").is_file():
         raise FileNotFoundError(f"Fail-closed: missing adapter_config.json in --resume-from={args.resume_from}")
     buckets, counts = load_fullkb_buckets(args.canon_corpus_jsonl, args.blood_repo_dir, args.feq_repo_dir)
@@ -305,7 +307,14 @@ def train_fullkb_qat(args: argparse.Namespace) -> dict[str, Any]:
         src_m = Path(args.resume_from) / meta_fn
         if src_m.is_file() and not (out_dir / meta_fn).is_file():
             shutil.copy2(src_m, out_dir / meta_fn)
-    print(f"[FULLKB] blocks_by_source={blocks_by_source} total={len(blocks)} seq_len={args.seq_len} opt_steps={total_opt_steps} resume_step={start_step} kl_every={args.kl_every}", flush=True)
+    vram_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    mb_arg = int(getattr(args, "micro_batch_size", 0) or 0)
+    mb_sz = mb_arg if mb_arg > 0 else ((8 if args.seq_len <= 2048 else 4) if vram_gib >= 72.0 else (4 if vram_gib >= 60.0 else 1))
+    mb_sz = max(1, min(mb_sz, accum))
+    lm_arg = int(getattr(args, "lm_head_chunk", 0) or 0)
+    lm_chunk = lm_arg if lm_arg > 0 else (512 if vram_gib >= 60.0 else 256)
+    pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0))
+    print(f"[FULLKB] blocks_by_source={blocks_by_source} total={len(blocks)} seq_len={args.seq_len} micro_batch_size={mb_sz} lm_chunk={lm_chunk} opt_steps={total_opt_steps} resume_step={start_step} kl_every={args.kl_every}", flush=True)
 
     t0 = time.time()
     step = start_step
@@ -314,25 +323,53 @@ def train_fullkb_qat(args: argparse.Namespace) -> dict[str, Any]:
     model.train()
     for off in range(start_step * accum, len(blocks), accum):
         batch = blocks[off : off + accum]
-        opt.zero_grad(set_to_none=True)
-        b_ce = b_kl = b_qerr = 0.0
-        for bi, seq in enumerate(batch):
-            lp_new, n_tok = _seq_logprob_chunked(model, seq, prompt_len=1, chunk=256)
-            ce_i = -lp_new / float(max(1, n_tok))
-            loss_i = ce_i / float(len(batch))
-            if args.kl_beta > 0.0 and (bi % kl_every) == 0:
-                qat_ctrl.enabled = False
-                try:
-                    with torch.no_grad(), model.disable_adapter():
-                        lp_ref, _ = _seq_logprob_chunked(model, seq, prompt_len=1, chunk=256)
-                finally:
-                    qat_ctrl.enabled = True
-                ratio_k3 = ((lp_ref - lp_new) / float(max(1, n_tok))).clamp(-10.0, 10.0)
-                kl_i = (torch.exp(ratio_k3) - ratio_k3 - 1.0).clamp(min=0.0)
-                loss_i = loss_i + float(args.kl_beta) * kl_i / float(len(batch))
-                b_kl += float(kl_i.detach().item()) / float(len(batch))
-            loss_i.backward()
-            b_ce += float(ce_i.detach().item()) / float(len(batch))
+
+        def _run_fullkb_step(cur_mb: int) -> tuple[float, float]:
+            opt.zero_grad(set_to_none=True)
+            loc_ce = loc_kl = 0.0
+            n_b = float(len(batch))
+            for m0 in range(0, len(batch), cur_mb):
+                mb = batch[m0 : m0 + cur_mb]
+                p_lens = [1] * len(mb)
+                lps_new, nts_new = _seq_logprob_chunked_batch(model, mb, p_lens, pad_id, chunk=lm_chunk)
+                kl_idx = [i for i in range(len(mb)) if args.kl_beta > 0.0 and ((m0 + i) % kl_every) == 0]
+                lps_ref_map: dict[int, Any] = {}
+                if kl_idx:
+                    qat_ctrl.enabled = False
+                    try:
+                        with torch.no_grad(), model.disable_adapter():
+                            r_lps, _ = _seq_logprob_chunked_batch(model, [mb[i] for i in kl_idx], [1] * len(kl_idx), pad_id, chunk=lm_chunk)
+                        lps_ref_map = dict(zip(kl_idx, r_lps))
+                    finally:
+                        qat_ctrl.enabled = True
+                mb_loss = None
+                for i, (lp_new, n_tok) in enumerate(zip(lps_new, nts_new)):
+                    nt_f = float(max(1, n_tok))
+                    ce_i = -lp_new / nt_f
+                    loss_i = ce_i / n_b
+                    if i in lps_ref_map:
+                        ratio_k3 = ((lps_ref_map[i] - lp_new) / nt_f).clamp(-10.0, 10.0)
+                        kl_i = (torch.exp(ratio_k3) - ratio_k3 - 1.0).clamp(min=0.0)
+                        loss_i = loss_i + float(args.kl_beta) * kl_i / n_b
+                        loc_kl += float(kl_i.detach().item()) / n_b
+                    mb_loss = loss_i if mb_loss is None else (mb_loss + loss_i)
+                    loc_ce += float(ce_i.detach().item()) / n_b
+                if mb_loss is not None:
+                    mb_loss.backward()
+            return loc_ce, loc_kl
+
+        b_qerr = 0.0
+        while True:
+            try:
+                b_ce, b_kl = _run_fullkb_step(mb_sz)
+                break
+            except torch.cuda.OutOfMemoryError:
+                opt.zero_grad(set_to_none=True)
+                torch.cuda.empty_cache()
+                if mb_sz <= 1:
+                    raise
+                mb_sz = max(1, mb_sz // 2)
+                print(f"[FULLKB] OOM; auto-halving micro_batch_size -> {mb_sz}", flush=True)
         if args.s7_reg_beta > 0.0:
             s7_l = compute_s7_block_reg_loss(model, beta=float(args.s7_reg_beta))
             if s7_l is not None:
@@ -360,7 +397,7 @@ def _self_test() -> int:
     import torch  # type: ignore[import-not-found]
     import torch.nn as nn  # type: ignore[import-not-found]
     from tools.feq_v3_self_quant_rsi import backward_feq_fwht_quant_loss
-    from tools.train_feq_v3_rlvr import _seq_logprob_chunked
+    from tools.train_feq_v3_rlvr import _seq_logprob_chunked, _seq_logprob_chunked_batch
 
     fails = 0
     def _chk(name: str, ok: bool, detail: str = "") -> None:
@@ -438,7 +475,11 @@ def _self_test() -> int:
     loss.backward(); opt.step(); opt.zero_grad(set_to_none=True)
     lp2, nt2 = _seq_logprob_chunked(lm, [1, 4, 7, 10, 13, 16], prompt_len=1, chunk=2)
     l1 = float((-lp2 / float(nt2)).item())
-    _chk("Gate 3 real_ce_step_drops", l1 < l0 and math.isfinite(l1), f"{l0:.4f}->{l1:.4f}")
+    s_b = [[1, 4, 7, 10, 13, 16], [2, 5, 8, 11]]
+    lp_b, nt_b = _seq_logprob_chunked_batch(lm, s_b, [1, 1], pad_id=0, chunk=2)
+    lp_s1, nt_s1 = _seq_logprob_chunked(lm, s_b[1], prompt_len=1, chunk=2)
+    ok_b = nt_b == [nt2, nt_s1] and abs(float((lp_b[0] - lp2).item())) < 1e-5 and abs(float((lp_b[1] - lp_s1).item())) < 1e-5
+    _chk("Gate 3 real_ce_step_drops", l1 < l0 and math.isfinite(l1) and ok_b, f"{l0:.4f}->{l1:.4f} batch_ok={ok_b}")
 
     # Gate 4: Q4 self-quant loss composes cleanly with autograd
     class _ML(nn.Module):
@@ -455,7 +496,7 @@ def _self_test() -> int:
     # Gate 5: Fail-closed guard when --resume-from is missing
     fc_ok = False
     try:
-        ns = argparse.Namespace(arch="qwen4_moe", expert_bits="auto", model_id="x", init_adapter_repo="", init_adapter_subfolder="", resume_from="/nonexistent_feq_dir", lora_r=32, lora_alpha=64, canon_corpus_jsonl=None, blood_repo_dir=None, feq_repo_dir=None, max_docs=0, seq_len=128, max_blocks=1, lr=1e-5, grad_accum=1, kl_beta=0.0, s7_reg_beta=0.0, feq_qerr_beta=0.0, save_every=1, seed=1, out_dir="/tmp/feq_x")
+        ns = argparse.Namespace(arch="qwen4_moe", expert_bits="auto", model_id="x", init_adapter_repo="", init_adapter_subfolder="", resume_from="/nonexistent_feq_dir", lora_r=32, lora_alpha=64, canon_corpus_jsonl=None, blood_repo_dir=None, feq_repo_dir=None, max_docs=0, seq_len=128, max_blocks=1, lr=1e-5, grad_accum=1, micro_batch_size=0, lm_head_chunk=0, kl_beta=0.0, s7_reg_beta=0.0, feq_qerr_beta=0.0, save_every=1, seed=1, out_dir="/tmp/feq_x")
         if torch.cuda.is_available():
             train_fullkb_qat(ns)
         else:
@@ -499,6 +540,8 @@ def main() -> int:
     ap.add_argument("--max-docs", type=int, default=0)
     ap.add_argument("--max-blocks", type=int, default=0)
     ap.add_argument("--grad-accum", type=int, default=8)
+    ap.add_argument("--micro-batch-size", type=int, default=0)
+    ap.add_argument("--lm-head-chunk", type=int, default=0)
     ap.add_argument("--lr", type=float, default=5e-6)
     ap.add_argument("--kl-beta", type=float, default=0.02)
     ap.add_argument("--kl-every", type=int, default=2)

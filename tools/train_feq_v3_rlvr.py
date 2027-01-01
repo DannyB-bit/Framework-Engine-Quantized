@@ -546,11 +546,102 @@ def _seq_logprob_chunked(model, input_ids_list: list[int], prompt_len: int, chun
     return total_lp, n_tok
 
 
+_BATCH_LP_STATE: dict[str, Any] = {"checked": False, "ok": True}
+
+
+def _seq_logprob_chunked_batch(
+    model, seqs: list[list[int]], prompt_lens: list[int], pad_id: int, chunk: int = 256
+) -> tuple[list[Any], list[int]]:
+    """Exact right-padded batched completion-only log-probs with chunked lm_head CE."""
+    import torch  # type: ignore[import-not-found]
+    import torch.nn.functional as F  # type: ignore[import-not-found]
+    from torch.utils.checkpoint import checkpoint  # type: ignore[import-not-found]
+
+    if not seqs:
+        return [], []
+    if len(seqs) == 1 or (_BATCH_LP_STATE["checked"] and not _BATCH_LP_STATE["ok"]):
+        pairs = [_seq_logprob_chunked(model, s, p, chunk=chunk) for s, p in zip(seqs, prompt_lens)]
+        return [x[0] for x in pairs], [x[1] for x in pairs]
+    backbone, lm_head, softcap = _unwrap_backbone_and_lm_head(model)
+    if backbone is None or lm_head is None:
+        pairs = [_seq_logprob_chunked(model, s, p, chunk=chunk) for s, p in zip(seqs, prompt_lens)]
+        return [x[0] for x in pairs], [x[1] for x in pairs]
+    dev = model.get_input_embeddings().weight.device
+    bsz = len(seqs)
+    max_l = max(len(s) for s in seqs)
+    ids = torch.full((bsz, max_l), int(pad_id), dtype=torch.long, device=dev)
+    for bi, s in enumerate(seqs):
+        ids[bi, : len(s)] = torch.tensor(s, dtype=torch.long, device=dev)
+    try:
+        out = backbone(input_ids=ids, use_cache=False, return_dict=True)
+        h = getattr(out, "last_hidden_state", None)
+    except TypeError:
+        h = None
+    if h is None:
+        pairs = [_seq_logprob_chunked(model, s, p, chunk=chunk) for s, p in zip(seqs, prompt_lens)]
+        return [x[0] for x in pairs], [x[1] for x in pairs]
+
+    def _ce_chunk(hc, tc):
+        lg = lm_head(hc).float()
+        if softcap:
+            sc = float(softcap)
+            lg = sc * torch.tanh(lg / sc)
+        return -F.cross_entropy(lg, tc, reduction="sum")
+
+    lps: list[Any] = []
+    nts: list[int] = []
+    for bi, (s, p_len) in enumerate(zip(seqs, prompt_lens)):
+        start = max(0, p_len - 1)
+        n_tok = max(0, len(s) - 1 - start)
+        if n_tok == 0:
+            lps.append(torch.zeros((), dtype=torch.float32, device=dev))
+            nts.append(0)
+            continue
+        h_comp = h[bi, start : start + n_tok, :]
+        t_comp = ids[bi, start + 1 : start + 1 + n_tok].to(h_comp.device)
+        assert h_comp.shape[0] == n_tok and t_comp.shape[0] == n_tok, (h_comp.shape, t_comp.shape, n_tok)
+        total_lp = None
+        use_ckpt = torch.is_grad_enabled() and h_comp.requires_grad
+        for st in range(0, n_tok, chunk):
+            en = min(st + chunk, n_tok)
+            ch_lp = checkpoint(_ce_chunk, h_comp[st:en], t_comp[st:en], use_reentrant=False) if use_ckpt else _ce_chunk(h_comp[st:en], t_comp[st:en])
+            total_lp = ch_lp if total_lp is None else (total_lp + ch_lp)
+        lps.append(total_lp)
+        nts.append(n_tok)
+    fb = _check_batch_lp_parity(model, seqs, prompt_lens, lps, pad_id, chunk=chunk)
+    return fb if fb is not None else (lps, nts)
+
+
+def _check_batch_lp_parity(model, seqs, prompt_lens, lps, pad_id, chunk: int = 256):
+    """One-shot CUDA right-pad parity gate on the shortest sequence in the first batch."""
+    import torch  # type: ignore[import-not-found]
+
+    dev = model.get_input_embeddings().weight.device
+    if _BATCH_LP_STATE["checked"] or torch.is_grad_enabled() or dev.type != "cuda" or len(seqs) < 2:
+        return None
+    _BATCH_LP_STATE["checked"] = True
+    chk_i = min(range(len(seqs)), key=lambda i: len(seqs[i]))
+    ref_lp, ref_nt = _seq_logprob_chunked(model, seqs[chk_i], prompt_lens[chk_i], chunk=chunk)
+    diff_pt = abs(float((lps[chk_i].detach() - ref_lp.detach()).item())) / max(1, ref_nt)
+    if not math.isfinite(diff_pt) or diff_pt >= 0.05:
+        print(f"[V3-BATCH-LP] WARN parity failed diff_per_tok={diff_pt:.5f}; falling back to B=1", flush=True)
+        _BATCH_LP_STATE["ok"] = False
+        pairs = [_seq_logprob_chunked(model, s, p, chunk=chunk) for s, p in zip(seqs, prompt_lens)]
+        return [x[0] for x in pairs], [x[1] for x in pairs]
+    max_l = max(len(s) for s in seqs)
+    print(f"[V3-BATCH-LP] parity PASS | B={len(seqs)} shortest={len(seqs[chk_i])}/{max_l} diff_per_tok={diff_pt:.5f}", flush=True)
+    return None
+
+
 def _load_v3_model(args: argparse.Namespace):
     import torch  # type: ignore[import-not-found]
     import transformers  # type: ignore[import-not-found]
     from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training  # type: ignore[import-not-found]
     from transformers import AutoTokenizer, BitsAndBytesConfig  # type: ignore[import-not-found]
+
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
 
     spec = V3_ARCH_SPECS[args.arch]
     tok = AutoTokenizer.from_pretrained(args.model_id, trust_remote_code=True)
@@ -725,7 +816,10 @@ def generate_batched_rollouts(
     eff_batch_tokens, eff_kv_tokens = int(max_batch_tokens), int(max_kv_tokens)
     if dev.type == "cuda":
         vram_gib = torch.cuda.get_device_properties(dev).total_memory / (1024**3)
-        if vram_gib >= 60.0:
+        if vram_gib >= 72.0:
+            eff_batch_tokens = max(eff_batch_tokens, 131072)
+            eff_kv_tokens = max(eff_kv_tokens, 1048576)
+        elif vram_gib >= 60.0:
             eff_batch_tokens = max(eff_batch_tokens, 98304)
             eff_kv_tokens = max(eff_kv_tokens, 655360)
         elif vram_gib >= 36.0:
@@ -806,7 +900,8 @@ def generate_batched_rollouts(
                     rem_cnt = tot_jobs - done_cnt
                     print(f"[ROLLOUT r{round_idx} st{si + 1}/{n_st} {done_cnt}/{tot_jobs}] batch={len(chunk)} st_cap={st_cap} active_left={rem_cnt} dt={b_dt:.1f}s tok/s={b_new / b_dt:.2f}", flush=True)
                     del gen, enc
-                    if is_long_pass or (dev.type == "cuda" and torch.cuda.memory_allocated(dev) > 55 * 1024**3):
+                    ec_thr = 68 * 1024**3 if (dev.type == "cuda" and torch.cuda.get_device_properties(dev).total_memory >= 72 * 1024**3) else 55 * 1024**3
+                    if is_long_pass or (dev.type == "cuda" and torch.cuda.memory_allocated(dev) > ec_thr):
                         torch.cuda.empty_cache()
 
             for cap in sorted(short_buckets.keys()):
@@ -833,6 +928,39 @@ def generate_batched_rollouts(
     dt = max(1e-3, time.time() - t0)
     stats = {"n_rollouts": len(results), "long_rollouts": len(long_jobs), "total_new_tokens": total_new, "wall_s": round(dt, 2), "tok_per_s": round(total_new / dt, 2)}
     return results, stats
+
+
+def _resolve_vram_batch_cfg(dev, args: argparse.Namespace) -> tuple[int, int, int]:
+    """Return (ref_batch_tokens, policy_batch_tokens, lm_head_chunk) scaled to GPU VRAM."""
+    import torch  # type: ignore[import-not-found]
+
+    vram_gib = (torch.cuda.get_device_properties(dev).total_memory / (1024**3)) if dev.type == "cuda" else 0.0
+    ref_arg = int(getattr(args, "ref_batch_tokens", 0) or 0)
+    pol_arg = int(getattr(args, "policy_batch_tokens", 0) or 0)
+    lm_arg = int(getattr(args, "lm_head_chunk", 0) or 0)
+    ref_toks = ref_arg if ref_arg > 0 else (24576 if vram_gib >= 72.0 else (12288 if vram_gib >= 60.0 else 0))
+    pol_toks = pol_arg if pol_arg > 0 else (16384 if vram_gib >= 72.0 else (8192 if vram_gib >= 60.0 else 0))
+    lm_chunk = lm_arg if lm_arg > 0 else (512 if vram_gib >= 60.0 else 256)
+    return ref_toks, pol_toks, lm_chunk
+
+
+def _pack_len_batches(items: list[dict[str, Any]], max_toks: int, max_items: int = 8) -> list[list[dict[str, Any]]]:
+    """Group length-sorted items into right-padded microbatches bounded by padded token budget."""
+    if max_toks <= 0:
+        return [[it] for it in items]
+    ordered = sorted(items, key=lambda x: len(x["prompt_ids"]) + len(x["comp_ids"]))
+    batches: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    for it in ordered:
+        ln = len(it["prompt_ids"]) + len(it["comp_ids"])
+        cand_max = max(len(cur[-1]["prompt_ids"]) + len(cur[-1]["comp_ids"]), ln) if cur else ln
+        if cur and (len(cur) >= max_items or (len(cur) + 1) * cand_max > max_toks):
+            batches.append(cur)
+            cur = []
+        cur.append(it)
+    if cur:
+        batches.append(cur)
+    return batches
 
 
 def run_rlvr_round(
@@ -886,7 +1014,7 @@ def run_rlvr_round(
     rsi_passes = max(0, int(getattr(args, "rsi_passes", 2)))
     if rsi_passes > 0 or getattr(args, "compiler_repair", False):
         n_passes = max(1, rsi_passes)
-        frontier_fail = [r for r in rollouts if r["r_verify"] < 0.90][: max(6, args.rollout_batch_size)]
+        frontier_fail = [r for r in rollouts if r["r_verify"] < 0.90][: max(6, min(args.rollout_batch_size, 64))]
         for rpass in range(1, n_passes + 1):
             if not frontier_fail:
                 break
@@ -988,52 +1116,96 @@ def run_rlvr_round(
             item["is_ssopd_teacher"] = (t_idx is not None and i == t_idx)
             active_items.append(item)
 
-    # Cache π_old (current policy) & π_ref (disabled LoRA = V2 anchor) log-probs once
+    # Cache π_old (current policy) & π_ref (disabled LoRA = V2 anchor) log-probs once (batched + OOM auto-halve)
     model.eval()
+    dev = model.get_input_embeddings().weight.device
+    pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0))
+    ref_toks, pol_toks, lm_chunk = _resolve_vram_batch_cfg(dev, args)
+    print(f"[V3-BATCH-CFG r{round_idx}] ref_toks={ref_toks} pol_toks={pol_toks} lm_chunk={lm_chunk}", flush=True)
     t_ref0 = time.time()
     n_act = len(active_items)
-    with torch.no_grad():
-        for idx, it in enumerate(active_items, 1):
-            seq = it["prompt_ids"] + it["comp_ids"]
-            p_len = len(it["prompt_ids"])
-            lp_old, n_tok = _seq_logprob_chunked(model, seq, p_len)
-            it["lp_old"] = lp_old.detach()
-            it["n_tok"] = max(1, n_tok)
-            with model.disable_adapter():
-                lp_ref, _ = _seq_logprob_chunked(model, seq, p_len)
-            it["lp_ref"] = lp_ref.detach()
-            if idx % 24 == 0 or idx == n_act:
-                print(f"[REF-CACHE r{round_idx} {idx}/{n_act} dt={time.time() - t_ref0:.1f}s]", flush=True)
+    done_ref = 0
+    next_log = 24
 
-    # Policy gradient + SSOPD + k3-KL optimization epochs
+    def _run_ref_batch(chunk_items: list[dict[str, Any]]) -> None:
+        seqs = [it["prompt_ids"] + it["comp_ids"] for it in chunk_items]
+        p_lens = [len(it["prompt_ids"]) for it in chunk_items]
+        try:
+            lps_old, nts_old = _seq_logprob_chunked_batch(model, seqs, p_lens, pad_id, chunk=lm_chunk)
+            with model.disable_adapter():
+                lps_ref, _ = _seq_logprob_chunked_batch(model, seqs, p_lens, pad_id, chunk=lm_chunk)
+        except torch.cuda.OutOfMemoryError:
+            if len(chunk_items) <= 1:
+                raise
+            torch.cuda.empty_cache()
+            mid = len(chunk_items) // 2
+            print(f"[REF-CACHE r{round_idx}] OOM on B={len(chunk_items)}; halving -> {mid}+{len(chunk_items) - mid}", flush=True)
+            _run_ref_batch(chunk_items[:mid])
+            _run_ref_batch(chunk_items[mid:])
+            return
+        for it, lp_o, nt_o, lp_r in zip(chunk_items, lps_old, nts_old, lps_ref):
+            it["lp_old"] = lp_o.detach()
+            it["n_tok"] = max(1, nt_o)
+            it["lp_ref"] = lp_r.detach()
+
+    with torch.no_grad():
+        for chunk_items in _pack_len_batches(active_items, ref_toks, max_items=8):
+            _run_ref_batch(chunk_items)
+            done_ref += len(chunk_items)
+            if done_ref >= next_log or done_ref == n_act:
+                print(f"[REF-CACHE r{round_idx} {done_ref}/{n_act} dt={time.time() - t_ref0:.1f}s]", flush=True)
+                next_log = done_ref + 24
+
+    # Policy gradient + SSOPD + k3-KL optimization epochs (length-bucketed microbatches + OOM auto-halve)
     model.train()
     losses, kls = [], []
     accum = max(1, args.grad_accum)
     t_pol0 = time.time()
     n_b = (len(active_items) + accum - 1) // accum
+    cur_pol_toks = pol_toks
     for ep in range(args.policy_epochs):
-        random.shuffle(active_items)
-        opt.zero_grad(set_to_none=True)
-        for bi, off in enumerate(range(0, len(active_items), accum), 1):
-            batch = active_items[off : off + accum]
-            if not batch:
-                continue
+        sorted_items = sorted(active_items, key=lambda x: len(x["prompt_ids"]) + len(x["comp_ids"]))
+        opt_batches = [sorted_items[off : off + accum] for off in range(0, len(sorted_items), accum) if sorted_items[off : off + accum]]
+        random.shuffle(opt_batches)
+        for bi, batch in enumerate(opt_batches, 1):
             tot_tok = sum(it["n_tok"] for it in batch)
-            b_loss = 0.0
-            b_kl = 0.0
-            for it in batch:
-                seq = it["prompt_ids"] + it["comp_ids"]
-                lp_new, n_tok = _seq_logprob_chunked(model, seq, len(it["prompt_ids"]))
-                t = compute_gspo_cispo_terms(
-                    lp_new, it["lp_old"], it["lp_ref"], max(1, n_tok),
-                    it["advantage"], kl_beta=args.kl_beta,
-                )
-                loss_i = (t["pg_sum"] + t["kl_sum"]) / float(max(1, tot_tok))
-                if it["is_ssopd_teacher"] and args.opd_alpha > 0.0:
-                    loss_i = loss_i + args.opd_alpha * (-lp_new / float(max(1, n_tok))) / float(len(batch))
-                loss_i.backward()
-                b_loss += float(loss_i.item())
-                b_kl += float(t["kl_per_tok"].item()) / float(len(batch))
+
+            def _run_opt_batch(max_tok_cap: int) -> tuple[float, float]:
+                opt.zero_grad(set_to_none=True)
+                loc_loss = 0.0
+                loc_kl = 0.0
+                for mb in _pack_len_batches(batch, max_tok_cap, max_items=len(batch)):
+                    seqs = [it["prompt_ids"] + it["comp_ids"] for it in mb]
+                    p_lens = [len(it["prompt_ids"]) for it in mb]
+                    lps_new, nts_new = _seq_logprob_chunked_batch(model, seqs, p_lens, pad_id, chunk=lm_chunk)
+                    mb_loss = None
+                    for it, lp_new, n_tok in zip(mb, lps_new, nts_new):
+                        t = compute_gspo_cispo_terms(
+                            lp_new, it["lp_old"], it["lp_ref"], max(1, n_tok),
+                            it["advantage"], kl_beta=args.kl_beta,
+                        )
+                        loss_i = (t["pg_sum"] + t["kl_sum"]) / float(max(1, tot_tok))
+                        if it["is_ssopd_teacher"] and args.opd_alpha > 0.0:
+                            loss_i = loss_i + args.opd_alpha * (-lp_new / float(max(1, n_tok))) / float(len(batch))
+                        mb_loss = loss_i if mb_loss is None else (mb_loss + loss_i)
+                        loc_loss += float(loss_i.detach().item())
+                        loc_kl += float(t["kl_per_tok"].detach().item()) / float(len(batch))
+                    if mb_loss is not None:
+                        mb_loss.backward()
+                return loc_loss, loc_kl
+
+            while True:
+                try:
+                    b_loss, b_kl = _run_opt_batch(cur_pol_toks)
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    opt.zero_grad(set_to_none=True)
+                    torch.cuda.empty_cache()
+                    if cur_pol_toks <= 0:
+                        raise
+                    next_cap = 0 if cur_pol_toks <= 2048 else (cur_pol_toks // 2)
+                    print(f"[POLICY r{round_idx}] OOM at pol_toks={cur_pol_toks}; retrying whole batch at {next_cap}", flush=True)
+                    cur_pol_toks = next_cap
             if use_qat and float(getattr(args, "s7_reg_beta", 0.0)) > 0.0:
                 from tools.feq_v3_inventions import compute_s7_block_reg_loss
                 s7_l = compute_s7_block_reg_loss(model, beta=float(args.s7_reg_beta))
@@ -1309,6 +1481,19 @@ def _validate_pipeline(cache_dir: str | None = None) -> int:
     g_p = mlm_f.emb.weight.grad.detach().clone()
     g_diff = float((g_p - g_f).abs().max().item())
     assert nt_p == 4 and abs(float((lp_p - lp_f2).item())) < 1e-5 and g_diff < 1e-5, (lp_p, lp_f2, g_diff)
+    # Verify right-padded B=2 batched logprob matches individual B=1 fwd & bwd grads exactly
+    s_pair, pl_pair = [[1, 3, 5, 7, 9, 11], [2, 4, 6, 8]], [2, 2]
+    mlm_f.zero_grad(set_to_none=True)
+    lp_s0, nt_s0 = _seq_logprob_chunked(mlm_p, s_pair[0], pl_pair[0], chunk=2)
+    lp_s1, nt_s1 = _seq_logprob_chunked(mlm_p, s_pair[1], pl_pair[1], chunk=2)
+    (lp_s0 + lp_s1).backward()
+    g_seq = mlm_f.emb.weight.grad.detach().clone()
+    mlm_f.zero_grad(set_to_none=True)
+    lps_bt, nts_bt = _seq_logprob_chunked_batch(mlm_p, s_pair, pl_pair, pad_id=0, chunk=2)
+    (lps_bt[0] + lps_bt[1]).backward()
+    g_bt = mlm_f.emb.weight.grad.detach().clone()
+    bt_gdiff = float((g_bt - g_seq).abs().max().item())
+    assert nts_bt == [nt_s0, nt_s1] and abs(float((lps_bt[0] - lp_s0).item())) < 1e-5 and abs(float((lps_bt[1] - lp_s1).item())) < 1e-5 and bt_gdiff < 1e-5, (nts_bt, bt_gdiff)
     # Verify per-sequence BoolTensor loop stopper (detect_repetition_loop returns LoopTrip | None)
     class _MockTok:
         eos_token_id = 0
@@ -1355,6 +1540,9 @@ def main() -> int:
     ap.add_argument("--rollout-batch-size", type=int, default=8)
     ap.add_argument("--policy-epochs", type=int, default=2)
     ap.add_argument("--grad-accum", type=int, default=8)
+    ap.add_argument("--ref-batch-tokens", type=int, default=0)
+    ap.add_argument("--policy-batch-tokens", type=int, default=0)
+    ap.add_argument("--lm-head-chunk", type=int, default=0)
     ap.add_argument("--lr", type=float, default=1e-5)
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--lora-alpha", type=int, default=64)

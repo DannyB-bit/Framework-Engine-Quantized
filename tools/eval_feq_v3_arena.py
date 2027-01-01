@@ -144,9 +144,14 @@ def eval_backend_hf_gpu(
     _set_eval_cache(model, True)
     dev = model.get_input_embeddings().weight.device
     eff_batch_tokens, eff_kv_tokens = int(max_batch_tokens), int(max_kv_tokens)
-    if dev.type == "cuda" and torch.cuda.get_device_properties(dev).total_memory >= 60 * 1024**3:
-        eff_batch_tokens = max(eff_batch_tokens, 32768)
-        eff_kv_tokens = max(eff_kv_tokens, 393216)
+    if dev.type == "cuda":
+        _vram_b = torch.cuda.get_device_properties(dev).total_memory
+        if _vram_b >= 72 * 1024**3:
+            eff_batch_tokens = max(eff_batch_tokens, 131072)
+            eff_kv_tokens = max(eff_kv_tokens, 1048576)
+        elif _vram_b >= 60 * 1024**3:
+            eff_batch_tokens = max(eff_batch_tokens, 65536)
+            eff_kv_tokens = max(eff_kv_tokens, 524288)
     pad_id = int(tok.pad_token_id if tok.pad_token_id is not None else (tok.eos_token_id or 0))
     eos_ids = _collect_eos_ids(tok, model)
 
