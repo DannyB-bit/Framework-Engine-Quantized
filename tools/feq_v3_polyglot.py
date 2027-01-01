@@ -27,14 +27,14 @@ from pathlib import Path
 from typing import Any
 
 BLOOD_V029_SPEC_PROMPT = (
-    "Blood v0.0.29-feq.4 Syntax Reference (MIT DannyB-bit/blood — 84 merged/rebased PRs + P1 fixes #13023/#12971/#9960/#3068/#3911/#8515 + #2585/#7804/#5817 + pkg/{actor,im,asn1}):\n"
+    "Blood v0.0.30-feq.1 Syntax Reference (MIT DannyB-bit/blood — v0.0.30 + 84 merged/rebased PRs + P1 fixes #13023/#12971/#9960/#3068/#3911/#8515 + #2585/#7804/#5817 + pkg/{actor,im,asn1}):\n"
     "- Visibility: `pub` exported, `priv` hidden (no bare new items); `@sealed` closes `trait`/`service`/`struct`.\n"
     "- Types: `@derive(Copy)` / `linear struct`; mutability: `let i: u64 = 0; i += 1` (NOT `let mut`).\n"
     "- Loops: `loop (i: u64 = 0) { ... continue(i + 1) }` (NOT `recur(..)`).\n"
     "- Arenas & Layers: `provide { std.mem.Arena } { .. }`; omit `?` inside `provide { Layer(...) }` (implicit propagation, #2585 fixed).\n"
     "- Methods: `s.len()`, `v.len()`, `m.len()`, `get_view` / `get_cloned`; FFI: `Ffi.links`; Logs: `std.Log.Sim`.\n"
     "- Variants/Errors: `.Some(x)`, `.None`, `.Ok(x)`, `.Err(e)`; `f()?`, `f() catch { E { .. } => v }`, `f() ?? v`.\n"
-    "- Verified v0.0.29-feq.4 semantics: `std.ffi.CStr` is `@repr(transparent) pub struct CStr { priv addr: u64 }` (8-byte pointer ABI in `Ptr<CStr>`, `@repr(C)` structs, `extern service`, `@export`); `@inline` `f(cb) ?? d` / `try f(cb)` (#13023), `v.clone()[f(mut v)]` (#12971), unqualified `fn scope(...)` (#3911), and file-private `priv` companions (#8515) all work natively.\n"
+    "- Verified v0.0.30-feq.1 semantics: `std.ffi.CStr` is `@repr(transparent) pub struct CStr { priv addr: u64 }` (8-byte pointer ABI in `Ptr<CStr>`, `@repr(C)` structs, `extern service`, `@export`); `@inline` `f(cb) ?? d` / `try f(cb)` (#13023), `v.clone()[f(mut v)]` (#12971), unqualified `fn scope(...)` (#3911), and file-private `priv` companions (#8515) all work natively; do NOT rebind a borrowed/lent local while an inline slot borrow derived from it is still live, and do NOT return/store a `view buf<T>` formed from a lent local (`view_escapes`).\n"
     "- Design idioms: use `Channel.recv_timeout` / `Receiver.recv_timeout` for zero-drop timed channel receives (#4415); inside `defer`, `fails { E }` `?` propagates on normal exit and stops later statements in that block (handle with `catch`/`??` when later cleanup must still run, #9334).\n"
     "- Entry: `pub fn main() -> u8` (exit code); args: `std.os.args()[0]`; gates: `blood check`, `blood lint`, `blood test`, `blood build`.\n"
 )

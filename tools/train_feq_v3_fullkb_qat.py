@@ -4,7 +4,7 @@
 Runs between Round 8 and Round 9 (Cell 2B) to absorb ALL extracted knowledge at
 parallel teacher-forcing speed (~10,000+ tok/s vs ~200 tok/s RLVR rollouts):
   1. All 26,925 zero-leak concepts + 17,207 cleaned code blocks across 96 tracks (roadmap_canon_corpus.jsonl)
-  2. Full DannyB-bit/blood v0.0.29-feq.4 docs, specs, stdlib, pkg, compiler, and examples (.md, .blood, .toml)
+  2. Full DannyB-bit/blood v0.0.30-feq.1 docs, specs, stdlib, pkg, compiler, and examples (.md, .blood, .toml)
   3. Full Framework-Engine-Quantized source (feq/*.{h,c,py}, docs/*.md, tools/*.py)
 Trained under FEQ-QAT-STE (Q4_256_FWHT) + S^7 reg + Q4 error loss + k3-KL anchor.
 """
@@ -38,7 +38,7 @@ _FEQ_EXTS = {".c", ".h", ".py", ".md"}
 
 
 def is_clean_blood_kb_path(rel_posix: str) -> bool:
-    """Allow only clean DannyB-bit/blood v0.0.29-feq.4 sources (zero broken/refusal fixtures)."""
+    """Allow only clean DannyB-bit/blood v0.0.30-feq.1 sources (zero broken/refusal fixtures)."""
     parts = Path(rel_posix).parts
     if not parts or any(p in _BLOOD_SKIP_DIRS for p in parts):
         return False
