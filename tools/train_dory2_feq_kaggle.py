@@ -37,12 +37,20 @@ from tools.feq_v3_verifiers import shape_group_rewards
 
 
 def _load_dory_tok(hf_dir: Path, cfg: dict):
-    from transformers import AutoTokenizer  # type: ignore[import-not-found]
-    tok = AutoTokenizer.from_pretrained(str(hf_dir), trust_remote_code=False)
+    from transformers import PreTrainedTokenizerFast  # type: ignore[import-not-found]
+    tok = PreTrainedTokenizerFast(tokenizer_file=str(hf_dir / "tokenizer.json"))
+    st_p = hf_dir / "special_tokens_map.json"
+    if st_p.is_file():
+        st = json.loads(st_p.read_text(encoding="utf-8"))
+        for k in ("bos_token", "eos_token", "pad_token", "unk_token"):
+            v = st.get(k)
+            if isinstance(v, dict):
+                v = v.get("content")
+            if isinstance(v, str) and v:
+                setattr(tok, k, v)
     tok.eos_token_id = int(cfg.get("eos_token_id", 11))
     tok.bos_token_id = int(cfg.get("bos_token_id", 1))
-    if tok.pad_token_id is None:
-        tok.pad_token_id = int(cfg.get("pad_token_id", tok.eos_token_id))
+    tok.pad_token_id = int(cfg.get("pad_token_id", tok.eos_token_id))
     return tok
 
 
