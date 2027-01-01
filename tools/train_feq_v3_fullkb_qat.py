@@ -3,8 +3,8 @@
 
 Runs between Round 8 and Round 9 (Cell 2B) to absorb ALL extracted knowledge at
 parallel teacher-forcing speed (~10,000+ tok/s vs ~200 tok/s RLVR rollouts):
-  1. All 26,925 zero-leak concepts + 28,617 code blocks (roadmap_canon_corpus.jsonl)
-  2. Full MIT anomalyco/blood docs, specs, stdlib, and examples (.md, .blood)
+  1. All 26,925 zero-leak concepts + 17,207 cleaned code blocks across 96 tracks (roadmap_canon_corpus.jsonl)
+  2. Full DannyB-bit/blood v0.0.29-feq.4 docs, specs, stdlib, pkg, compiler, and examples (.md, .blood, .toml)
   3. Full Framework-Engine-Quantized source (feq/*.{h,c,py}, docs/*.md, tools/*.py)
 Trained under FEQ-QAT-STE (Q4_256_FWHT) + S^7 reg + Q4 error loss + k3-KL anchor.
 """
@@ -38,7 +38,7 @@ _FEQ_EXTS = {".c", ".h", ".py", ".md"}
 
 
 def is_clean_blood_kb_path(rel_posix: str) -> bool:
-    """Allow only clean Blood v0.0.29-feq.1 sources (zero broken/refusal fixtures)."""
+    """Allow only clean DannyB-bit/blood v0.0.29-feq.4 sources (zero broken/refusal fixtures)."""
     parts = Path(rel_posix).parts
     if not parts or any(p in _BLOOD_SKIP_DIRS for p in parts):
         return False
@@ -69,6 +69,37 @@ def _read_text_safe(p: Path, max_bytes: int = 120_000) -> str:
         return ""
 
 
+def _extract_canon_record_text(rec: dict[str, Any]) -> str:
+    """Extract FEQ-CanonFact/v1 document text, preferring canon_dsl over legacy keys."""
+    for key in ("canon_dsl", "text", "content"):
+        val = rec.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    parts: list[str] = []
+    if rec.get("track"):
+        parts.append(f"@TRACK: {str(rec['track']).strip()}")
+    if rec.get("concept"):
+        parts.append(f"@CONCEPT: {str(rec['concept']).strip()}")
+    outline = rec.get("outline")
+    if isinstance(outline, list) and outline:
+        parts.append("@OUTLINE: " + " ; ".join(str(x).strip() for x in outline if str(x).strip()))
+    facts = rec.get("facts")
+    if isinstance(facts, list) and facts:
+        parts.append("@FACTS:")
+        parts.extend(f"- {str(x).strip()}" for x in facts if str(x).strip())
+    code_blocks = rec.get("code_blocks")
+    if isinstance(code_blocks, list):
+        for cb in code_blocks:
+            if isinstance(cb, dict):
+                code = str(cb.get("code") or "").strip()
+                lang = str(cb.get("lang") or "").strip()
+            else:
+                code, lang = str(cb).strip(), ""
+            if code:
+                parts.append(f"@CODE[{lang}]:\n{code}")
+    return "\n".join(parts).strip()
+
+
 def load_fullkb_buckets(
     canon_corpus_jsonl: str | Path | None = None,
     blood_repo_dir: str | Path | None = None,
@@ -77,19 +108,28 @@ def load_fullkb_buckets(
     """Collect clean docs into stratified buckets so no source can starve another."""
     buckets: dict[str, list[str]] = {"canon": [], "blood_core": [], "blood_ext": [], "feq": []}
     counts = {"canon": 0, "blood": 0, "blood_core": 0, "blood_ext": 0, "feq": 0}
-    if canon_corpus_jsonl and Path(canon_corpus_jsonl).is_file():
-        with Path(canon_corpus_jsonl).open("r", encoding="utf-8", errors="ignore") as fh:
+    if canon_corpus_jsonl:
+        cp = Path(canon_corpus_jsonl)
+        if not cp.is_file():
+            raise FileNotFoundError(f"Fail-closed: missing --canon-corpus-jsonl={canon_corpus_jsonl}")
+        with cp.open("r", encoding="utf-8", errors="ignore") as fh:
             for ln in fh:
                 ln = ln.strip()
                 if not ln:
                     continue
                 rec = json.loads(ln)
-                txt = str(rec.get("text") or rec.get("content") or "").strip()
+                txt = _extract_canon_record_text(rec) if isinstance(rec, dict) else ""
                 if len(txt) >= 24:
                     buckets["canon"].append(txt)
                     counts["canon"] += 1
-    if blood_repo_dir and Path(blood_repo_dir).is_dir():
+        if counts["canon"] == 0:
+            raise RuntimeError(
+                f"Fail-closed: --canon-corpus-jsonl={canon_corpus_jsonl} yielded 0 documents (check schema keys)."
+            )
+    if blood_repo_dir:
         root = Path(blood_repo_dir)
+        if not root.is_dir():
+            raise RuntimeError(f"Fail-closed: --blood-repo-dir={blood_repo_dir} yielded 0 clean Blood documents.")
         for p in sorted(root.rglob("*")):
             if not p.is_file():
                 continue
@@ -103,8 +143,12 @@ def load_fullkb_buckets(
                 buckets[key].append(f"@BLOOD_SPEC path={rel}\n{txt}")
                 counts[key] += 1
                 counts["blood"] += 1
-    if feq_repo_dir and Path(feq_repo_dir).is_dir():
+        if counts["blood"] == 0:
+            raise RuntimeError(f"Fail-closed: --blood-repo-dir={blood_repo_dir} yielded 0 clean Blood documents.")
+    if feq_repo_dir:
         root = Path(feq_repo_dir)
+        if not root.is_dir():
+            raise RuntimeError(f"Fail-closed: --feq-repo-dir={feq_repo_dir} yielded 0 FEQ documents.")
         for sub in ("feq", "docs", "tools"):
             sd = root / sub
             if not sd.is_dir():
@@ -118,6 +162,8 @@ def load_fullkb_buckets(
                 if txt:
                     buckets["feq"].append(f"@FEQ_ENGINE path={p.relative_to(root).as_posix()}\n{txt}")
                     counts["feq"] += 1
+        if counts["feq"] == 0:
+            raise RuntimeError(f"Fail-closed: --feq-repo-dir={feq_repo_dir} yielded 0 FEQ documents.")
     return buckets, counts
 
 
@@ -326,7 +372,18 @@ def _self_test() -> int:
     with tempfile.TemporaryDirectory() as td:
         tp = Path(td)
         cj = tp / "canon.jsonl"
-        cj.write_text(json.dumps({"text": "CONCEPT rust ownership borrow checker invariant rules " * 4}) + "\n", encoding="utf-8")
+        rec_dsl = {
+            "canon_id": "abc", "track": "rust", "concept": "Ownership",
+            "outline": ["Ownership"], "facts": ["Single owner per value"],
+            "code_blocks": [{"lang": "rust", "code": "fn main() { let x = 1; }"}],
+            "canon_dsl": "@TRACK: rust\n@CONCEPT: Ownership\n@FACTS:\n- Single owner per value\n@CODE[rust]:\nfn main() { let x = 1; }",
+        }
+        rec_struct = {
+            "track": "systems", "concept": "Mutex",
+            "facts": ["Mutual exclusion lock for shared memory"],
+            "code_blocks": [{"lang": "c", "code": "pthread_mutex_lock(&m);"}],
+        }
+        cj.write_text(json.dumps(rec_dsl) + "\n" + json.dumps(rec_struct) + "\n", encoding="utf-8")
         bd = tp / "blood"
         (bd / "std").mkdir(parents=True)
         (bd / "compiler" / "check").mkdir(parents=True)
@@ -339,7 +396,14 @@ def _self_test() -> int:
         fd = tp / "feq"; (fd / "feq").mkdir(parents=True)
         (fd / "feq" / "fwht.c").write_text("void fwht256(float *x) { /* normalized butterfly transform */ }\n" * 3, encoding="utf-8")
         docs, cnt = load_fullkb_documents(cj, bd, fd)
-        _chk("Gate 1 three_source_loader", cnt == {"canon": 1, "blood": 2, "feq": 1} and len(docs) == 4, str(cnt))
+        bad_cj = tp / "bad_canon.jsonl"
+        bad_cj.write_text(json.dumps({"bad_key": "nope"}) + "\n", encoding="utf-8")
+        bad_fc = False
+        try:
+            load_fullkb_documents(bad_cj, None, None)
+        except RuntimeError:
+            bad_fc = True
+        _chk("Gate 1 three_source_loader", cnt == {"canon": 2, "blood": 2, "feq": 1} and len(docs) == 5 and bad_fc, f"{cnt} bad_fc={bad_fc}")
 
     class _MockTok:
         eos_token_id = 2
